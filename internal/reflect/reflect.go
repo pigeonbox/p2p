@@ -57,8 +57,19 @@ func Serve(ctx context.Context, conn *net.UDPConn, log *slog.Logger) {
 			// 照常活着(HTTP/信令/中继全绿)但打洞前提(reflectOwn)全网失效、
 			// 直到重启才恢复 ⇒ 不留痕就成查不到原因的黑洞。对齐 relay.Serve
 			// 「异常退出必打日志」的口径(p2p#39)。
+			// 关机路径：ctx 取消是设计内退出，保持静默（原语义）。
+			if ctx.Err() != nil {
+				return
+			}
+			// p2p#39：非超时读错误（EMFILE/ENOBUFS/套接字瞬时错误）此前直接
+			// return 且零日志——Serve 无返回值、调用方是 p2pd 的 GoSafeLabeled
+			// 闭包拿不到 error ⇒ 反射器静默停摆：p2pd 照常 /health 200，
+			// 全网客户端 reflectOwn 失败退化为「仅 LAN + 中继」，日志零线索。
+			// 对照 relay.Serve 返回 error、调用方有 logger.Error("中继异常退出")。
+			// ⇒ 不许静默：留 Error 后再退（是否要退、要不要重试可另议）。
 			if log != nil {
-				log.Error("UDP 反射器异常退出(打洞前提失效,重启后恢复)", "err", err)
+				log.Error("UDP 反射器异常退出(打洞前提失效:客户端将退化为仅 LAN/中继,重启 p2pd 恢复)",
+					"err", err)
 			}
 			return
 		}
