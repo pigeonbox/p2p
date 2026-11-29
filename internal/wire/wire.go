@@ -150,8 +150,9 @@ func New(rw io.ReadWriter, key [32]byte, isSender bool) (*Conn, error) {
 	return newConn(rw, key, isSender, nextEpoch())
 }
 
-// newConn 以指定 epoch 构造（epoch=0 即 v2~v4 的旧形态：nonce[1:4] 恒零），
-// 供互操作回归测试构造「旧端」用。
+// newConn 以指定 epoch 构造（epoch=0 即 v2~v4 的旧形态：nonce[1:4] 恒零；
+// 2026-11-30 起异版对端在协商层即被拒，帧层不再承担新旧端互操作义务，
+// 该参数仅供测试注入固定 epoch）。
 func newConn(rw io.ReadWriter, key [32]byte, isSender bool, epoch uint32) (*Conn, error) {
 	aead, err := chacha20poly1305.New(key[:])
 	if err != nil {
@@ -205,7 +206,9 @@ func (c *Conn) WriteMsg(msgType byte, body []byte) error {
 	nonce[0] = c.dirTag
 	// epoch 落在 nonce[1:4]（v2~v4 恒零的空闲位）：同一密钥下的不同承载
 	// （中继腿 / 直连腿）由此获得不相交的 nonce 空间——修 (key, nonce) 重用。
-	// 帧格式不变（nonce 仍是 12B 且逐字节在帧内传输）⇒ 新旧端互操作不受影响。
+	// 帧格式自 v2 起未变（nonce 仍是 12B 且逐字节在帧内传输）。**注意**：
+	// 「与旧端互通」这件事已随 v5 删除版本兼容逻辑而退役——异版对端在
+	// 协商层就被可读拒绝（internal/client/protocol.go），帧层只服务同版双端。
 	nonce[epochOffset+0] = byte(c.epoch >> 16)
 	nonce[epochOffset+1] = byte(c.epoch >> 8)
 	nonce[epochOffset+2] = byte(c.epoch)

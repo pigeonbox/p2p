@@ -71,6 +71,9 @@ type manifestMsg struct {
 	Files     []manifestEntry `json:"files"`
 	Compress  bool            `json:"compress,omitempty"`
 	HashAfter bool            `json:"hash_after,omitempty"`
+	// More 本帧之后还有 manifest 分片(v5)。omitempty ⇒ 单片时不出该字段,
+	// 与 v4 出帧逐字节一致;接收侧读到 false 即收齐。
+	More bool `json:"more,omitempty"`
 }
 
 type acceptMsg struct {
@@ -205,7 +208,46 @@ func sanitizeRel(name string) (string, error) {
 	return clean, nil
 }
 
-// sendAll v4 发送主流程。
+// manifestPartTarget 单条 manifest 明文的目标上限(wire.MaxMessageSize 是
+// 1MB 硬顶,取一半给 JSON 结构与字段前缀留余量)。分片后文件数与单帧上限
+// 解耦——这是 v5 相对 v4 的实质增益。
+const manifestPartTarget = 512 << 10
+
+// splitManifestEntries 按**序列化后的真实字节**把条目切成多片。
+// 逐条 marshal 求长(含转义)而非估算——估算漏了转义就会让单片超限。
+// 单条即便超限也独占一片不拆(拆了接收侧也拼不回去),交由 WriteMsg 的
+// 帧上限报错。
+func splitManifestEntries(entries []manifestEntry) [][]manifestEntry {
+	if len(entries) == 0 {
+		return nil
+	}
+	const overhead = 256 // {"files":[…],"compress":true,"hash_after":true} 的结构开销+余量
+	var (
+		parts [][]manifestEntry
+		cur   []manifestEntry
+		size  = overhead
+	)
+	for _, e := range entries {
+		b, err := json.Marshal(e)
+		if err != nil {
+			// 条目本身编不出来(类型不可能,防御)⇒ 独占一片,后续 WriteMsg 兜底
+			b = nil
+		}
+		es := len(b) + 1 // + 逗号
+		if len(cur) > 0 && size+es > manifestPartTarget {
+			parts = append(parts, cur)
+			cur, size = nil, overhead
+		}
+		cur = append(cur, e)
+		size += es
+	}
+	if len(cur) > 0 {
+		parts = append(parts, cur)
+	}
+	return parts
+}
+
+// sendAll 发送主流程(v5:manifest 分片)。
 func sendAll(getX srcGetter, paths []string, progress func(sent, total int64), boundary func() bool) (int, error) {
 	entries, absPaths, total, err := collectFiles(paths)
 	if err != nil {
@@ -215,9 +257,21 @@ func sendAll(getX srcGetter, paths []string, progress func(sent, total int64), b
 	useHashAfter := total >= hashAfterMinTotal
 
 	x := getX()
-	meta, _ := json.Marshal(manifestMsg{Files: entries, Compress: useCompress, HashAfter: useHashAfter})
-	if err := x.ctrl.WriteMsg(wire.MsgManifest, meta); err != nil {
-		return 0, fmt.Errorf("manifest 发送: %w", err)
+	// v5 实质增益:manifest 按 512KB 目标分片发送,文件数不再受 wire 单帧
+	// 1MB 上限约束(v4 是单帧装全量清单 ⇒ 大目录会撞 MaxMessageSize)。
+	// 协商已强制双端同版 ⇒ 这里**无需按 agreed 分流**——删掉版本兼容逻辑
+	// 换来的正是这个简化。单片时 more 不出字段,出帧与 v4 逐字节一致。
+	parts := splitManifestEntries(entries)
+	for i, part := range parts {
+		meta, _ := json.Marshal(manifestMsg{
+			Files:     part,
+			Compress:  useCompress,
+			HashAfter: useHashAfter,
+			More:      i < len(parts)-1,
+		})
+		if err := x.ctrl.WriteMsg(wire.MsgManifest, meta); err != nil {
+			return 0, fmt.Errorf("manifest 发送(%d/%d): %w", i+1, len(parts), err)
+		}
 	}
 	msgType, body, err := x.ctrl.ReadMsg()
 	if err != nil {
@@ -477,21 +531,38 @@ func awaitSwappedCarrier(getX srcGetter, old *xport) (*xport, error) {
 	return fresh, nil
 }
 
-// recvAll v4 接收主流程。choose 非 nil 时由调用方决定接受哪些文件(部分接受)。
+// recvAll 接收主流程(v5:manifest 可能分片)。choose 非 nil 时由调用方
+// 决定接受哪些文件(部分接受)。
 func recvAll(getX srcGetter, dir string, choose func(mf manifestMsg) []manifestEntry, progress func(got, total int64)) ([]string, error) {
 	x := getX()
-	msgType, body, err := x.ctrl.ReadMsg()
-	if err != nil {
-		return nil, fmt.Errorf("manifest 接收: %w", err)
-	}
-	if msgType != wire.MsgManifest {
-		return nil, fmt.Errorf("期望 manifest 帧,得到 type=%d", msgType)
-	}
+	// 读到 more=false 为止。单片时循环体只跑一次,与 v4 行为一致;条目
+	// 逐片累积后再统一验(跨片重复 ID 也在同一 seen 表里查得出)。
+	// 累积上限在环内就地判——不让对端用无尽分片把内存拖爆。
 	var mf manifestMsg
-	if err := json.Unmarshal(body, &mf); err != nil {
-		return nil, fmt.Errorf("manifest 解析: %w", err)
+	for part := 0; ; part++ {
+		msgType, body, err := x.ctrl.ReadMsg()
+		if err != nil {
+			return nil, fmt.Errorf("manifest 接收: %w", err)
+		}
+		if msgType != wire.MsgManifest {
+			return nil, fmt.Errorf("期望 manifest 帧,得到 type=%d", msgType)
+		}
+		var seg manifestMsg
+		if err := json.Unmarshal(body, &seg); err != nil {
+			return nil, fmt.Errorf("manifest 解析: %w", err)
+		}
+		if part == 0 {
+			mf.Compress, mf.HashAfter = seg.Compress, seg.HashAfter
+		}
+		mf.Files = append(mf.Files, seg.Files...)
+		if len(mf.Files) > maxManifestFiles {
+			return nil, fmt.Errorf("manifest 非法: %d 个文件", len(mf.Files))
+		}
+		if !seg.More {
+			break
+		}
 	}
-	if len(mf.Files) == 0 || len(mf.Files) > maxManifestFiles {
+	if len(mf.Files) == 0 {
 		return nil, fmt.Errorf("manifest 非法: %d 个文件", len(mf.Files))
 	}
 	seen := map[int]bool{}
@@ -604,7 +675,7 @@ func recvAll(getX srcGetter, dir string, choose func(mf manifestMsg) []manifestE
 	// final 是强制协议帧：读不到即失败（2026-10-26 审计 P2 修复——此前
 	// err != nil 时直接 return out, nil，把「对端在最后一个 ack 之后崩溃/
 	// 断链」吞成成功，调用方无法区分「对端确认完成」与「链路中途断了」）。
-	msgType, _, err = x.ctrl.ReadMsg()
+	msgType, _, err := x.ctrl.ReadMsg()
 	if err != nil {
 		return out, fmt.Errorf("final 接收: %w", err)
 	}

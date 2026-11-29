@@ -5,8 +5,11 @@ package wire
 //     Poly1305 一次性密钥复用（可伪造任意合法帧）；
 //   - P2:帧层无重放窗口（nonce 明文在帧内，接收侧不校验序号）。
 //
-// 帧格式未变（nonce 仍 12B、逐字节在帧内传输）⇒ 与 v2~v4 旧端互操作不受
-// 影响——由 TestLegacyPeerInterop 机械验证（故无需 N-1 双格式实现）。
+// 帧格式未变（nonce 仍 12B、逐字节在帧内传输）⇒ epoch 只占 nonce 的空闲
+// 字节，不参与帧布局。**2026-11-30 起 v5 删除全部版本兼容逻辑**：异版对端
+// 在协商层就被可读拒绝（internal/client/protocol.go），帧层不再承载
+// 「新旧端互操作」的义务——原 TestLegacyPeerInterop（新旧端互通的机械证据）
+// 随之退役；nonce 布局与 epoch 分离的守卫由本文件其余用例承担。
 
 import (
 	"bytes"
@@ -72,56 +75,6 @@ func TestLegsNonceSpaceDisjoint(t *testing.T) {
 	if binary.BigEndian.Uint64(n1[4:]) != 0 || binary.BigEndian.Uint64(n2[4:]) != 0 {
 		t.Fatal("首帧序号应为 0（nonce[4:12] 仍是序号位）")
 	}
-}
-
-// TestLegacyPeerInterop 新旧端互操作：epoch 只改 nonce 的空闲字节，帧格式
-// 未变 ⇒ v2~v4 旧端（epoch 恒零）仍能与新端互通，反之亦然。
-// 这就是「不需要 N-1 双格式实现」的机械证据。
-func TestLegacyPeerInterop(t *testing.T) {
-	key := [32]byte{43}
-
-	t.Run("旧端→新端", func(t *testing.T) {
-		var buf bytes.Buffer
-		legacy, err := newConn(&nopWriteReader{buf: &buf}, key, true, 0)
-		if err != nil {
-			t.Fatalf("构造旧端: %v", err)
-		}
-		if err := legacy.WriteMsg(MsgMeta, []byte(`{"name":"legacy.bin"}`)); err != nil {
-			t.Fatalf("旧端写帧: %v", err)
-		}
-		// 旧端帧的 epoch 字节必须恒零（与历史实现逐字节一致）
-		if !bytes.Equal(frameNonce(buf.Bytes())[1:4], []byte{0, 0, 0}) {
-			t.Fatalf("旧端 epoch 字节应恒零: %x", frameNonce(buf.Bytes())[1:4])
-		}
-		newSide, err := New(roRW{bytes.NewReader(buf.Bytes())}, key, false)
-		if err != nil {
-			t.Fatalf("构造新端: %v", err)
-		}
-		typ, body, err := newSide.ReadMsg()
-		if err != nil || typ != MsgMeta || string(body) != `{"name":"legacy.bin"}` {
-			t.Fatalf("新端读旧端帧: typ=%d body=%q err=%v", typ, body, err)
-		}
-	})
-
-	t.Run("新端→旧端", func(t *testing.T) {
-		var buf bytes.Buffer
-		fresh, err := New(&nopWriteReader{buf: &buf}, key, true)
-		if err != nil {
-			t.Fatalf("构造新端: %v", err)
-		}
-		if err := fresh.WriteMsg(MsgMeta, []byte(`{"name":"fresh.bin"}`)); err != nil {
-			t.Fatalf("新端写帧: %v", err)
-		}
-		// 旧端实现：只校验 nonce[0] 方向标签 + AEAD，epoch 字节不参与判定
-		legacy, err := newConn(roRW{bytes.NewReader(buf.Bytes())}, key, false, 0)
-		if err != nil {
-			t.Fatalf("构造旧端: %v", err)
-		}
-		typ, body, err := legacy.ReadMsg()
-		if err != nil || typ != MsgMeta || string(body) != `{"name":"fresh.bin"}` {
-			t.Fatalf("旧端读新端帧: typ=%d body=%q err=%v", typ, body, err)
-		}
-	})
 }
 
 // TestReplayFrameRejected 同一帧字节二次喂入必须被拒（重放窗口）。
