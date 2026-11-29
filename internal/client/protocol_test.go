@@ -24,50 +24,59 @@ func mustFrame(t *testing.T, v versionFrame) []byte {
 	return b
 }
 
-// 本端帧形态锁:floor==proto 时省略,与 v0.6.x 线上帧逐字节一致——存量
-// fleet 零 wire 变化的前提。protoVersion 升版时此断言须同步重审。
-func TestNegotiateOutboundFrameCompat(t *testing.T) {
+// 本端出帧形态锁:v5 严格等值 ⇒ 只有 proto 一个字段,恒为 {"proto":5}。
+// 升版时本断言须同步改(它就是「协商帧长什么样」的唯一真相)。
+func TestNegotiateOutboundFrameForm(t *testing.T) {
 	f := &fakeExch{peer: mustFrame(t, versionFrame{Proto: protoVersion})}
-	if _, err := negotiateVersion(f); err != nil {
+	if err := negotiateVersion(f); err != nil {
 		t.Fatalf("同版协商失败: %v", err)
 	}
-	if got := string(f.sent); got != `{"proto":4}` {
-		t.Fatalf("本端帧形态漂移: got %s", got)
+	if got := string(f.sent); got != `{"proto":5}` {
+		t.Fatalf("本端出帧形态漂移: got %s", got)
 	}
 }
 
-func TestNegotiateSameVersionWithFloor(t *testing.T) {
-	agreed, err := negotiateVersion(&fakeExch{peer: mustFrame(t, versionFrame{Proto: 4, Floor: 4})})
-	if err != nil || agreed != 4 {
-		t.Fatalf("agreed=%d err=%v", agreed, err)
+// 同版必过——严格等值的正例。
+func TestNegotiateSameVersion(t *testing.T) {
+	if err := negotiateVersion(&fakeExch{peer: mustFrame(t, versionFrame{Proto: 5})}); err != nil {
+		t.Fatalf("同版应通过: %v", err)
 	}
 }
 
-// 未来双格式端(能讲 v4):本端必须放行,由对端降级到 agreed——区间协商
-// 的核心目标(高版本端负责降级,NAS 钉版旧端不升级也能互操作)。
-func TestNegotiateNewerDowngradablePeer(t *testing.T) {
-	agreed, err := negotiateVersion(&fakeExch{peer: mustFrame(t, versionFrame{Proto: 5, Floor: 4})})
-	if err != nil || agreed != 4 {
-		t.Fatalf("agreed=%d err=%v", agreed, err)
-	}
-}
-
+// 异版一律可读拒绝(2026-11-30 删净版本兼容逻辑后的核心行为):
+//   - v4 = 存量 fleet(NAS/desktop 钉版)⇒ 必须被拒,且错误带升级指引;
+//   - v6 = 更高版本 ⇒ 同样拒(本端不降级,也不假装能讲);
+//   - 带 floor 的帧 = 旧协议形态 ⇒ 只读 proto 判同异,floor 字段被忽略。
 func TestNegotiateIncompatiblePeers(t *testing.T) {
 	cases := []struct {
-		name string
-		peer versionFrame
+		name  string
+		frame string
+		ver   string // 错误须点名的对端版本
 	}{
-		{"新端不可降级", versionFrame{Proto: 5, Floor: 5}},
-		{"新端无floor视作不可降级", versionFrame{Proto: 5}},
-		{"floor声明越界", versionFrame{Proto: 5, Floor: 9}},
-		{"v3过旧", versionFrame{Proto: 3}},
-		{"v3双格式本端讲不了", versionFrame{Proto: 3, Floor: 3}},
+		{"v4 存量端", `{"proto":4}`, "对端 v4"},
+		{"v4 存量端带 floor 形态", `{"proto":4,"floor":4}`, "对端 v4"},
+		{"v3 过旧", `{"proto":3}`, "对端 v3"},
+		{"v6 更高版本", `{"proto":6}`, "对端 v6"},
+		{"v5 但带 floor(旧形态)", `{"proto":5,"floor":4}`, ""}, // proto 同版 ⇒ 其实会过,见下
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := negotiateVersion(&fakeExch{peer: mustFrame(t, tc.peer)})
+			err := negotiateVersion(&fakeExch{peer: []byte(tc.frame)})
+			if tc.ver == "" {
+				// proto 同版:floor 是被忽略的未知字段,协商必须通过
+				if err != nil {
+					t.Fatalf("同版(忽略 floor)应通过: %v", err)
+				}
+				return
+			}
 			if err == nil {
-				t.Fatal("应报错却成功")
+				t.Fatal("异版应报错却放行")
+			}
+			if !strings.Contains(err.Error(), "传输协议版本不兼容") {
+				t.Fatalf("错误须可读(版本不兼容): %v", err)
+			}
+			if !strings.Contains(err.Error(), tc.ver) {
+				t.Fatalf("错误未点名对端版本(缺 %q): %v", tc.ver, err)
 			}
 			if !strings.Contains(err.Error(), "github.com/pigeonbox/p2p/releases") {
 				t.Fatalf("错误须带下载指引: %v", err)
@@ -78,73 +87,57 @@ func TestNegotiateIncompatiblePeers(t *testing.T) {
 
 // v2 及以下(无协商帧)保持可读报错。
 func TestNegotiateLegacyNoFrame(t *testing.T) {
-	_, err := negotiateVersion(&fakeExch{peer: []byte(`{"hello":"world"}`)})
+	err := negotiateVersion(&fakeExch{peer: []byte(`{"hello":"world"}`)})
 	if err == nil || !strings.Contains(err.Error(), "不支持协议协商") {
 		t.Fatalf("err=%v", err)
 	}
 }
 
-// TestProtoFloorNeedsDowngradePath protoFloor < protoVersion 时必须已落地
-// 「按 agreed 选帧格式」的降级路径——否则 floor 只是注释里的承诺:判定会
-// 放行低版本对端,本端却仍用高版本帧格式 ⇒ 静默不兼容。
-//
-// 这条守卫就是「下次按注释改常量不会静默失效」的机械保证:
-// 下一个实施者把 protoFloor 调到 4 会先撞红本断言。
-func TestProtoFloorNeedsDowngradePath(t *testing.T) {
-	if protoFloor < protoVersion && !frameFormatDowngradeImplemented {
-		t.Fatalf("protoFloor=v%d < protoVersion=v%d,但未实现「按 agreed 选帧格式」的降级路径 ⇒ N-1 兼容窗口是空承诺",
-			protoFloor, protoVersion)
-	}
-}
-
-// TestDecideVersionFloorSemantics 判定规则必须以 floor 为准（不是 proto）:
-// 本端 v5(floor=4) 对 v4 对端 ⇒ 放行 agreed=4;对 v3 对端 ⇒ 拒。
-func TestDecideVersionFloorSemantics(t *testing.T) {
+// checkVersion 纯函数:严格等值,双向文案都读得通(对端更旧指对端,
+// 本端更旧指本端——「较旧的一端」在两个方向上都指向正确对象)。
+func TestCheckVersionStrictEquality(t *testing.T) {
 	cases := []struct {
-		name                   string
-		localProto, localFloor int
-		peerProto, peerFloor   int
-		wantAgreed             int
-		wantErr                bool
+		name    string
+		local   int
+		peer    int
+		wantErr bool
+		// wantMistaken 对端版本须出现在错误里
+		wantMention string
 	}{
-		{"同版", 4, 4, 4, 4, 4, false},
-		{"过旧对端", 4, 4, 3, 3, 0, true},
-		{"v5 本端 floor=4 放行 v4 对端", 5, 4, 4, 4, 4, false},
-		{"v5 本端 floor=4 拒 v3 对端", 5, 4, 3, 3, 0, true},
-		{"v4 本端对 v5 不可降级对端", 4, 4, 5, 5, 0, true},
-		{"v4 本端对 v5 可降级对端", 4, 4, 5, 4, 4, false},
-		{"对端无 floor 按其 proto", 5, 4, 4, 0, 4, false},
+		{"同版", 5, 5, false, ""},
+		{"对端更旧(v4 存量)", 5, 4, true, "本端 v5,对端 v4"},
+		{"对端更旧(v3)", 5, 3, true, "本端 v5,对端 v3"},
+		{"本端更旧(未来 v6 对端)", 5, 6, true, "本端 v5,对端 v6"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			agreed, err := decideVersion(tc.localProto, tc.localFloor, tc.peerProto, tc.peerFloor)
+			err := checkVersion(tc.local, tc.peer)
 			if tc.wantErr {
 				if err == nil {
-					t.Fatalf("应报错却成功(agreed=%d)", agreed)
+					t.Fatal("应报错却通过")
+				}
+				if !strings.Contains(err.Error(), tc.wantMention) {
+					t.Fatalf("错误须点名双方版本(缺 %q): %v", tc.wantMention, err)
 				}
 				if !strings.Contains(err.Error(), "github.com/pigeonbox/p2p/releases") {
 					t.Fatalf("错误须带下载指引: %v", err)
 				}
 				return
 			}
-			if err != nil || agreed != tc.wantAgreed {
-				t.Fatalf("agreed=%d err=%v,期望 agreed=%d", agreed, err, tc.wantAgreed)
+			if err != nil {
+				t.Fatalf("同版应通过: %v", err)
 			}
 		})
 	}
 }
 
-// 错误文案必须打印**真实 floor**（此前印「不可降级」与事实相反）。
-func TestVersionErrorMentionsRealFloor(t *testing.T) {
-	_, err := decideVersion(5, 4, 3, 3)
-	if err == nil {
-		t.Fatal("应报错")
+// 负对照:把 checkVersion 改回「区间协商」(min + floor 下限)⇒ 本用例必须红。
+// 它钉住「v5 起不再放行任何异版对端」这条硬切断,防止兼容逻辑被悄悄加回来。
+func TestNoVersionCompatSneaksBack(t *testing.T) {
+	if err := checkVersion(5, 4); err == nil {
+		t.Fatal("v4 对端必须被拒——放行即说明版本兼容逻辑又被加回来了")
 	}
-	msg := err.Error()
-	if !strings.Contains(msg, "可低至 v4") {
-		t.Fatalf("错误文案未打印本端真实 floor: %q", msg)
-	}
-	if strings.Contains(msg, "不可降级") {
-		t.Fatalf("错误文案仍印「不可降级」: %q", msg)
+	if err := checkVersion(5, 6); err == nil {
+		t.Fatal("更高版本对端也必须被拒——本端不做降级、也不冒充能讲")
 	}
 }
