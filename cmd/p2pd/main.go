@@ -24,6 +24,7 @@ import (
 	"github.com/oekit/core/lifecycle"
 	"github.com/oekit/core/version"
 	"github.com/pigeonbox/p2p/internal/config"
+	"github.com/pigeonbox/p2p/internal/logx"
 	"github.com/pigeonbox/p2p/internal/registry"
 	"github.com/pigeonbox/p2p/internal/server"
 	"github.com/pigeonbox/p2p/internal/store/memory"
@@ -217,6 +218,7 @@ func main() {
 	logger.Info("p2pd 已启动",
 		"version", version.Version, "commit", version.BuildCommit,
 		"port", cfg.Server.Port,
+		"log_level", cfg.Log.Level, // 排障第一现场:确认生效级别(缺省 info)
 		"tls", cfg.Server.TLSCert != "",
 		"registration_mode", cfg.Registration.Mode,
 		"admin_enabled", cfg.Admin.Password != "",
@@ -227,19 +229,22 @@ func main() {
 		"snapshot", cfg.Store.SnapshotPath,
 	)
 
-	// 优雅停机编排(kit/shutdown):teardown(取消根 ctx→清扫/反射器/中继/快照退出)
-	// 先于 http 排水执行;每个资源独立超时预算,panic 隔离不中断剩余清理。
-	mgr := lifecycle.New(10 * time.Second)
+	// 优雅停机编排(core/lifecycle 相位制,core#265):teardown(取消根 ctx→
+	// 清扫/反射器/中继/快照退出)先于一切 closer;http 排水落 PhaseClose;
+	// 最终快照落 PhaseFinal——HTTP 排水(在途写)之后才拍最终态,顺序从
+	// 「FIFO 惯例」升级为结构保证。每个资源独立超时预算,panic 隔离。
+	// WithLogger 把「resource closed/close failed」接入 p2pd 结构化日志。
+	mgr := lifecycle.New(10*time.Second, lifecycle.WithLogger(logger))
 	mgr.AddTeardown(stop)
 	if cfg.Store.SnapshotPath != "" {
-		mgr.Add("snapshot", func(context.Context) error {
+		mgr.AddInPhase(lifecycle.PhaseFinal, "snapshot", func(context.Context) error {
 			if err := saveSnapshot(memStore, cfg.Store.SnapshotPath); err != nil {
 				logger.Warn("停机快照落盘失败", "path", cfg.Store.SnapshotPath, "err", err)
 			}
 			return nil
 		}, 5*time.Second)
 	}
-	mgr.Add("http", func(ctx context.Context) error { return httpSrv.Shutdown(ctx) }, 10*time.Second)
+	mgr.AddInPhase(lifecycle.PhaseClose, "http", func(ctx context.Context) error { return httpSrv.Shutdown(ctx) }, 10*time.Second)
 	shutdownDone := make(chan struct{})
 	async.GoSafeLabeled("p2pd-shutdown-watch", func() {
 		mgr.Listen(os.Interrupt, syscall.SIGTERM)
@@ -320,16 +325,12 @@ func registrationToken(cfg *config.Config) string {
 }
 
 func newLogger(level string) *slog.Logger {
-	var lv slog.Level
-	switch level {
-	case "debug":
-		lv = slog.LevelDebug
-	case "warn":
-		lv = slog.LevelWarn
-	case "error":
-		lv = slog.LevelError
-	default:
+	// 合法值已由 config.validate 把关(非法值启动即拒);此处解析失败属防御
+	// 路径,回退 info 并留告警——绝不静默吞(p2p#38:静默回退 = 拼错零告警)。
+	lv, err := logx.Parse(level)
+	if err != nil {
 		lv = slog.LevelInfo
+		fmt.Fprintln(os.Stderr, "⚠", err, "——按 info 输出")
 	}
 	return slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: lv}))
 }

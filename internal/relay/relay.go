@@ -10,15 +10,20 @@ package relay
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/oekit/concurrency/async"
 	"github.com/oekit/concurrency/loop"
+	"github.com/oekit/pkg/contextx"
+	"github.com/oekit/pkg/convert"
 	"golang.org/x/time/rate"
 )
 
@@ -81,6 +86,10 @@ func Serve(ctx context.Context, ln net.Listener, p Params) error {
 	if p.MaxActiveChannels <= 0 {
 		p.MaxActiveChannels = maxActiveChannels
 	}
+	log := p.Log
+	if log == nil {
+		log = slog.Default()
+	}
 	s := &server{
 		waiting:        make(map[string]net.Conn),
 		since:          make(map[string]time.Time),
@@ -93,13 +102,14 @@ func Serve(ctx context.Context, ln net.Listener, p Params) error {
 		idleTimeout:    p.IdleTimeout,
 		maxLifetime:    p.MaxChannelLifetime,
 		maxActive:      p.MaxActiveChannels,
-		log:            p.Log,
+		log:            log,
 	}
 	// 等待超时清扫（收编 oekit/concurrency/loop.Run 2026-11-03：周期任务+
 	// ctx 停机+逐轮 panic 收编恰是 loop 的形状，ticker/select 手搓壳退役；
 	// loop 内部每轮 async.RunSafeLabeled，与原 GoSafeLabeled 同级防护）
 	loop.Run(ctx, loop.Config{Interval: 10 * time.Second, Name: "relay-housekeeping"}, func(context.Context) {
 		s.mu.Lock()
+		reaped := 0
 		for tok, c := range s.waiting {
 			if time.Since(s.since[tok]) > s.waitingTimeout {
 				_ = c.Close()
@@ -108,9 +118,14 @@ func Serve(ctx context.Context, ln net.Listener, p Params) error {
 				// 超时清扫 = 连接真正消失 ⇒ 此时才归还 per-IP 槽位
 				s.releaseIPLocked(s.waitingIP[tok])
 				delete(s.waitingIP, tok)
+				reaped++
 			}
 		}
 		s.mu.Unlock()
+		// 排障:「对方说连了中继但一直没数据」先看等待方是否被清扫。
+		if reaped > 0 {
+			s.debug("中继等待超时清扫", "reaped", reaped, "waiting_timeout", s.waitingTimeout.String())
+		}
 	})
 	async.GoSafeLabeled("relay-listener-close", func() {
 		<-ctx.Done()
@@ -168,11 +183,34 @@ func (s *server) releaseIP(ip string) {
 	s.mu.Unlock()
 }
 
+// debug/warn/info 排障打点的 nil-safe 入口:生产路径经 Serve 必有 Log,
+// 但单测白盒直构 server 不带 Log——新增打点统一走这里,不必每次判空。
+func (s *server) debug(msg string, args ...any) {
+	if s.log != nil {
+		s.log.Debug(msg, args...)
+	}
+}
+
+func (s *server) warn(msg string, args ...any) {
+	if s.log != nil {
+		s.log.Warn(msg, args...)
+	}
+}
+
+func (s *server) info(msg string, args ...any) {
+	if s.log != nil {
+		s.log.Info(msg, args...)
+	}
+}
+
 func (s *server) handle(ctx context.Context, conn net.Conn) {
 	ip := remoteIP(conn)
 	s.mu.Lock()
 	if s.perIP[ip] >= s.maxConnsPerIP {
 		s.mu.Unlock()
+		// 排障:随机 token 灌满等待槽的 DoS 面是否正在发生。Debug 级——
+		// 攻击时高频,不给默认级别添噪;token 绝不入日志(bearer 凭据)。
+		s.debug("中继拒绝:单 IP 并发达上限", "ip", ip, "max", s.maxConnsPerIP)
 		_ = conn.Close()
 		return
 	}
@@ -199,6 +237,8 @@ func (s *server) handle(ctx context.Context, conn net.Conn) {
 	// 逐字节读首行:bufio 会预读多字节,把客户端紧随其后的首帧吞进缓冲
 	token, ok := readLine(conn, maxTokenLen)
 	if !ok {
+		// 排障:「中继连不上」区分握手失败(错协议/超时)与后续配对失败。
+		s.debug("中继握手失败:首行缺失或非法", "ip", ip)
 		_ = conn.Close()
 		return
 	}
@@ -207,6 +247,8 @@ func (s *server) handle(ctx context.Context, conn net.Conn) {
 	s.mu.Lock()
 	if len(s.waiting) >= s.maxWaiting {
 		s.mu.Unlock()
+		// 容量告警:等待槽满=新配对进不来,运维须扩容或查异常占用。
+		s.warn("中继拒绝:等待配对槽已满", "ip", ip, "max", s.maxWaiting)
 		_ = conn.Close()
 		return
 	}
@@ -216,6 +258,7 @@ func (s *server) handle(ctx context.Context, conn net.Conn) {
 		// 配对连接**,先到的等待方留在 waiting 由超时清扫/下一端配对回收。
 		if s.active >= s.maxActive {
 			s.mu.Unlock()
+			s.warn("中继拒绝:活动信道已达上限", "ip", ip, "active", s.active, "max", s.maxActive)
 			_ = conn.Close()
 			return
 		}
@@ -226,6 +269,9 @@ func (s *server) handle(ctx context.Context, conn net.Conn) {
 		delete(s.waitingIP, token)
 		s.releaseIPLocked(peerIP) // 对端已出队配对 ⇒ 归还它占的槽位
 		s.mu.Unlock()
+		// 排障:「走没走中继」的服务端第一现场。只记两端 IP——token 是
+		// bearer 凭据绝不入日志,IP 是运维自有数据(对齐 nginx access log 口径)。
+		s.info("中继配对成功", "client", ip, "waiting", peerIP, "active", s.active)
 		// 配对成功:互为管道(单信道限速),任一端断开即双向关闭
 		// (数据面面向不可信对端,panic 只许死信道不许带崩进程——GoSafe 收编;
 		//  wg.Done 留在闭包内,panic 展开时仍先于 recover 执行,配对汇合语义不变)
@@ -236,6 +282,8 @@ func (s *server) handle(ctx context.Context, conn net.Conn) {
 	s.since[token] = time.Now()
 	s.waitingIP[token] = ip
 	s.mu.Unlock()
+	// 排障:亮码后「卡在等待对方」的服务端视角。
+	s.debug("中继进入等待配对", "ip", ip)
 	// 槽位随 waiting 条目走：由配对分支或超时清扫归还（见上方 release 注释）。
 	release = false
 }
@@ -250,16 +298,47 @@ func (s *server) pair(ctx context.Context, conn, peer net.Conn) {
 		s.active--
 		s.mu.Unlock()
 	}()
-	ctl := &pipeCtl{idle: s.idleTimeout, expireAt: time.Now().Add(s.maxLifetime)}
+	start := time.Now()
+	ctl := &pipeCtl{idle: s.idleTimeout, expireAt: start.Add(s.maxLifetime)}
 	ctl.refresh(conn, peer) // 初始 deadline:配对后首字节前也受空闲约束
 	var wg sync.WaitGroup
 	lim := newBucket(s.bytesPerSec)
+	errs := make(chan error, 2)
 	wg.Add(2)
-	async.GoSafeLabeled("relay-pipe", func() { defer wg.Done(); pipe(ctx, conn, peer, lim, ctl) })
-	async.GoSafeLabeled("relay-pipe", func() { defer wg.Done(); pipe(ctx, peer, conn, lim, ctl) })
+	async.GoSafeLabeled("relay-pipe", func() { defer wg.Done(); errs <- pipe(ctx, conn, peer, lim, ctl) })
+	async.GoSafeLabeled("relay-pipe", func() { defer wg.Done(); errs <- pipe(ctx, peer, conn, lim, ctl) })
 	wg.Wait()
+	close(errs)
+	var firstErr error
+	for err := range errs {
+		if err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
 	_ = conn.Close()
 	_ = peer.Close()
+	// 排障:「中继传输中途断了」——区分空闲超时/生命周期到期/对端断开,
+	// 是判定「谁先走的」与治理参数是否过紧的第一现场。
+	s.debug("中继管道结束", "reason", pipeCloseReason(firstErr),
+		"elapsed", time.Since(start).Round(time.Millisecond).String(), "active", s.active)
+}
+
+// pipeCloseReason 把管道退出错误翻译成排障文案。
+func pipeCloseReason(err error) string {
+	if err == nil {
+		return "正常结束"
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return "空闲或生命周期超时"
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, net.ErrClosed) || errors.Is(err, syscall.ECONNRESET) {
+		return "对端断开"
+	}
+	if contextx.IsCanceled(err) {
+		return "进程停机"
+	}
+	return err.Error()
 }
 
 // pipeCtl 配对后管道的超时治理(p2p#49):空闲超时 + 最长生命周期。
@@ -282,7 +361,8 @@ func (c *pipeCtl) refresh(conns ...net.Conn) {
 }
 
 // pipe 单向搬运;限速桶按方向共享(双向合计不超过单信道额度)。
-func pipe(ctx context.Context, dst, src net.Conn, lim *rate.Limiter, ctl *pipeCtl) {
+// 返回退出原因(读写错误/超时/ctx 取消),供 pair 归类打点;nil=对端正常收尾。
+func pipe(ctx context.Context, dst, src net.Conn, lim *rate.Limiter, ctl *pipeCtl) error {
 	buf := make([]byte, pipeBufSize)
 	for {
 		n, err := src.Read(buf)
@@ -290,15 +370,15 @@ func pipe(ctx context.Context, dst, src net.Conn, lim *rate.Limiter, ctl *pipeCt
 			ctl.refresh(src, dst) // 有字节=信道活跃,续空闲期
 			if lim != nil {
 				if werr := lim.WaitN(ctx, n); werr != nil {
-					return
+					return werr
 				}
 			}
 			if _, werr := dst.Write(buf[:n]); werr != nil {
-				return
+				return werr
 			}
 		}
 		if err != nil {
-			return
+			return err
 		}
 	}
 }
@@ -334,13 +414,9 @@ func newBucket(bytesPerSec int64) *rate.Limiter {
 	return rate.NewLimiter(rate.Limit(bytesPerSec), int(bytesPerSec)) // 1s 突发
 }
 
-// remoteIP 取对端 IP（去端口；解析失败回退整串）。
+// remoteIP 取对端 IP（去端口；解析失败回退整串，pkg/convert.HostOnly 单源）。
 func remoteIP(conn net.Conn) string {
-	addr := conn.RemoteAddr().String()
-	if host, _, err := net.SplitHostPort(addr); err == nil {
-		return host
-	}
-	return addr
+	return convert.HostOnly(conn.RemoteAddr().String())
 }
 
 func isHex(s string) bool {

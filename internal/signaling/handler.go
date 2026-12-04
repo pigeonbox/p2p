@@ -2,7 +2,6 @@ package signaling
 
 import (
 	"encoding/json"
-	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -12,6 +11,7 @@ import (
 
 	"github.com/oekit/concurrency/async"
 	"github.com/oekit/network/wsutil"
+	"github.com/oekit/pkg/convert"
 	"github.com/pigeonbox/p2p/internal/registry"
 )
 
@@ -114,24 +114,31 @@ func (h *Hub) handle(w http.ResponseWriter, r *http.Request) {
 	conn.SetReadLimit(int64(h.cfg.MaxFrameBytes)*2 + 4096)
 	var hf helloFrame
 	if err := conn.ReadJSON(&hf); err != nil || hf.Type != "hello" {
+		// 排障:「对端说信令被拒」的服务端第一现场。hello 缺失多为客户端
+		// 版本/网络问题,Warn 足够(不逐帧 Debug 防刷屏)。
+		h.log.Warn("信令拒绝:hello 缺失或非法", "ip", convert.HostOnly(r.RemoteAddr))
 		deny(conn, closeBadHello, "hello 缺失或非法")
 		return
 	}
 	pub, err := registry.ParseNodeID(hf.NodeID)
 	if err != nil {
+		h.log.Warn("信令拒绝:node_id 非法", "ip", convert.HostOnly(r.RemoteAddr))
 		deny(conn, closeDenied, "node_id 非法")
 		return
 	}
 	if err := registry.VerifySignature(pub, BuildJoinPayload(hf.NodeID, hash, hf.TS), hf.Sig); err != nil {
+		h.log.Warn("信令拒绝:签名校验失败", "node_id", hf.NodeID, "ip", convert.HostOnly(r.RemoteAddr), "hash8", shortHash(hash))
 		deny(conn, closeDenied, "签名校验失败")
 		return
 	}
 	if err := registry.CheckTimestamp(hf.TS, h.now()); err != nil {
+		h.log.Warn("信令拒绝:时间戳过期(时钟漂移?)", "node_id", hf.NodeID, "ip", convert.HostOnly(r.RemoteAddr), "ts", hf.TS)
 		deny(conn, closeDenied, "时间戳过期")
 		return
 	}
 	// 节点须处于有效租约内（准入门槛=与注册 API 同级的身份约束）
 	if _, err := h.reg.GetNode(r.Context(), hf.NodeID); err != nil {
+		h.log.Warn("信令拒绝:节点未注册或租约已过期", "node_id", hf.NodeID, "ip", convert.HostOnly(r.RemoteAddr))
 		deny(conn, closeDenied, "节点未注册或租约已过期")
 		return
 	}
@@ -140,11 +147,12 @@ func (h *Hub) handle(w http.ResponseWriter, r *http.Request) {
 	// hello 帧在 ±MaxClockSkew 窗口内重放会以受害者身份占槽(真身接入即
 	// 4002 busy),这里按 ts 去重直接拒(4003)。帧格式不动。
 	if !h.markHello(hf.NodeID, hash, hf.TS, h.now()) {
+		h.log.Warn("信令拒绝:接入凭据重放", "node_id", hf.NodeID, "ip", convert.HostOnly(r.RemoteAddr), "hash8", shortHash(hash))
 		deny(conn, closeDenied, "接入凭据已使用(重放拒绝)")
 		return
 	}
 
-	p := &peer{nodeID: hf.NodeID, conn: conn, writeWait: h.cfg.WriteWait, ip: hostOf(r.RemoteAddr)}
+	p := &peer{nodeID: hf.NodeID, conn: conn, writeWait: h.cfg.WriteWait, ip: convert.HostOnly(r.RemoteAddr)}
 	// 出站管道在 peer 进入会话**之前**就建好。
 	//
 	// 顺序很重要：peer 一旦进了 session，janitor 与 broadcast 就可能从别的
@@ -160,6 +168,10 @@ func (h *Hub) handle(w http.ResponseWriter, r *http.Request) {
 	if jerr != nil {
 		h.rollbackHello(hf.NodeID, hash, hf.TS) // p2p#47:未准入不消耗凭据
 		h.metrics.SignalingJoin("busy")
+		// 排障:配额拒绝(信道占用/单节点/全局/单 IP)是「对方接入失败」的
+		// 服务端根因,带原因与 hash 前缀供与客户端时间线对齐。
+		h.log.Warn("信令拒绝:配额或占用", "reason", jerr.Error(),
+			"node_id", hf.NodeID, "ip", p.ip, "hash8", shortHash(hash))
 		// 顺序要紧：**先写协议要求的关闭码，再收工出站管道**。
 		//
 		// closePeer 会唤醒关闭序列，它也会往这条连接写一个 CloseNormalClosure
@@ -175,11 +187,15 @@ func (h *Hub) handle(w http.ResponseWriter, r *http.Request) {
 	switch outcome {
 	case JoinWaiting:
 		h.metrics.SignalingJoin("waiting")
+		// 排障:「亮码后卡在等待对方」的服务端第一现场(对方从未接入)。
+		h.log.Debug("信令进入等待配对", "node_id", p.nodeID, "ip", p.ip, "hash8", shortHash(hash))
 		enqueue(p, serverFrame{Type: "waiting"})
 	case JoinPaired:
 		h.metrics.SignalingJoin("paired")
 		other := sess.other(p)
 		if other != nil {
+			// 排障:「走没走信令配对」的服务端确认点(与客户端 PAKE 时间线对齐)。
+			h.log.Info("信令配对成功", "a", p.nodeID, "b", other.nodeID, "hash8", shortHash(hash))
 			enqueue(p, serverFrame{Type: "paired", PeerID: other.nodeID})
 			enqueue(other, serverFrame{Type: "paired", PeerID: p.nodeID})
 		}
@@ -196,14 +212,6 @@ func (h *Hub) handle(w http.ResponseWriter, r *http.Request) {
 	// 所以它不必与帧写出争那把「唯一写者」的锁。
 	async.GoSafeLabeled("signaling-ping", func() { h.pingPump(p) })
 	async.GoSafeLabeled("signaling-read", func() { h.readPump(sess, p) })
-}
-
-// hostOf 从 remote addr 提取 IP(去端口;解析失败回退整串)。
-func hostOf(addr string) string {
-	if host, _, err := net.SplitHostPort(addr); err == nil {
-		return host
-	}
-	return addr
 }
 
 func deny(conn *websocket.Conn, code int, msg string) {
@@ -231,10 +239,14 @@ func (h *Hub) readPump(sess *session, p *peer) {
 		}
 		var cf clientFrame
 		if err := json.Unmarshal(raw, &cf); err != nil || cf.Type != "data" {
+			// 排障:「传输中途信道被断」——协议违规是服务端主动断的一类,
+			// Debug 级(客户端 bug 才触发,不进缺省面)。
+			h.log.Debug("信令断开:非 data 帧", "node_id", p.nodeID, "hash8", shortHash(sess.hash))
 			enqueue(p, serverFrame{Type: "error", Message: "仅接受 data 帧"})
 			return
 		}
 		if len(cf.Payload) > h.cfg.MaxFrameBytes {
+			h.log.Debug("信令断开:帧超限", "node_id", p.nodeID, "size", len(cf.Payload), "max", h.cfg.MaxFrameBytes)
 			enqueue(p, serverFrame{Type: "error", Message: "帧超限"})
 			return
 		}

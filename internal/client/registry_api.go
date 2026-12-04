@@ -24,7 +24,12 @@ type registryAPI struct {
 }
 
 func newRegistryAPI(base string) *registryAPI {
-	return &registryAPI{base: trimRight(base), http: &http.Client{Timeout: 10 * time.Second}}
+	return &registryAPI{base: trimRight(base), http: &http.Client{
+		Timeout: 10 * time.Second,
+		// 429 Retry-After 捕获(httpjson 单源):ctx 带 sink 时把服务端建议
+		// 回写给 retry.DelayHint;无 sink 时透传零开销(响应体不改写)。
+		Transport: httpjson.RetryAfterTransport{},
+	}}
 }
 
 func trimRight(s string) string {

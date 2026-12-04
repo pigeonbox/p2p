@@ -9,7 +9,7 @@
 
 **Standalone device-to-device transfer**: passphrase-derived identity (PAKE), no accounts, no same-LAN requirement — UDP hole-punching first, encrypted-relay fallback, QUIC multi-stream resumable transfers. Works entirely on its own; optionally serves as the direct-transfer engine of PigeonBox.
 
-产品定位、与 PigeonBox 的边界与拆分路线见 [docs/PRODUCT.md](./docs/PRODUCT.md)。
+产品定位、与 PigeonBox 的边界与拆分路线见 [docs/PRODUCT.md](./docs/PRODUCT.md)；连不上/直传异常按症状查 [docs/TROUBLESHOOTING.md](./docs/TROUBLESHOOTING.md)（含 `p2pc doctor` 环境自检）。
 
 ## 三个组件
 
@@ -49,6 +49,12 @@ p2pc recv 4823 --registry http://home.enjoye.top:56788
 # 反向:接收方亮码(对方输码推送过来)
 p2pc recv --pair --registry http://home.enjoye.top:56788
 # 对方: p2pc send 报告.pdf --code 5566
+
+# 环境自检(密钥/注册中心/反射器/中继逐项探测;--json 机读,退出码 1=有阻断)
+p2pc doctor --registry http://home.enjoye.top:56788
+
+# 排障(缺省 info;开 debug 看协商/注册链/打洞/中继全过程,stderr 落)
+p2pc send 报告.pdf --log-level debug
 ```
 
 CLI 缺省 registry 是 `http://127.0.0.1:12346`（本机自建场景）；`--registry` 传裸域名自动走 DNS SRV（`_p2pc._tcp.<域>`）发现，多源 failover 用 `--registries`（或 `PB_P2P_REGISTRIES`）。
@@ -57,7 +63,7 @@ CLI 缺省 registry 是 `http://127.0.0.1:12346`（本机自建场景）；`--re
 
 ```bash
 ./p2pc-web-x86_64-unknown-linux-gnu                       # 默认 127.0.0.1:12348,自动开浏览器
-./p2pc-web-x86_64-unknown-linux-gnu --out ~/下载 --no-open # 另有 --addr --max-upload --relay --no-punch
+./p2pc-web-x86_64-unknown-linux-gnu --out ~/下载 --no-open # 另有 --addr --max-upload --relay --no-punch --log-level
 ```
 
 自建注册中心（可选，不自建则用公共节点）：
@@ -140,7 +146,7 @@ make smoke                          # 冒烟:注册/公告/解析/信令/直传�
 | `PB_P2P_RELAY_WAITING_TIMEOUT` | `60s` | 中继等待配对超时 |
 | `PB_P2P_STORE_SNAPSHOT_PATH` | — | 快照文件路径（空=纯内存；设置后周期+停机落盘、重启恢复） |
 | `PB_P2P_METRICS_STRICT` | `false` | true=未配置管理口令时 `/metrics` 直接 404（公共部署加固） |
-| `PB_P2P_LOG_LEVEL` | `info` | debug / info / warn / error |
+| `PB_P2P_LOG_LEVEL` | `info` | 日志级别 debug / info / warn / error（三端共用：p2pd `log.level`、p2pc/p2pc-web `--log-level` 缺省；非法值启动即拒） |
 | `PB_P2P_CODE` | — | p2pc 客户端(v0.6.2 起):`p2pc recv -` 从 env 读取口令,argv 不留码,防同机 ps 可见 |
 | `PB_P2P_DIRECT_FAST_PUNCH_BUDGET` | `1.5s` | p2pc 直传:快打洞预算(直连尝试多久后回退中继) |
 | `PB_P2P_DIRECT_PUNCH_BUDGET` | `4s` | p2pc 直传:长打洞兜底预算(回退路径里「无中继可用」时的直连尝试时长) |

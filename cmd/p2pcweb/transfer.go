@@ -21,6 +21,7 @@ import (
 	"github.com/oekit/concurrency/async"
 
 	"github.com/pigeonbox/p2p/internal/client"
+	"github.com/pigeonbox/p2p/internal/logx"
 )
 
 // ErrBusy 已有传输进行中。
@@ -64,6 +65,7 @@ type Manager struct {
 	running   bool
 	role      string // send | recv | send-pair | recv-pair
 	code      string
+	logLevel  string   // 传输子进程日志级别(透传 --log-level;空=不传,子进程走缺省/env)
 	donePath  string   // 首个落盘路径（兼容字段）
 	donePaths []string // 全部落盘路径
 	cleanup   func()
@@ -123,6 +125,9 @@ func (m *Manager) Start(kind, registry, code, path, outDir, relay string, noPunc
 	// 信道取走文件）。口令经 PB_P2P_CODE 环境变量传给子进程（env 仅进程属主
 	// 可读），子进程侧由 resolveChildCode 解析（2026-10-26 审计 P1）。
 	args := []string{"--transfer-child=" + kind, "--registry=" + registry}
+	if m.logLevel != "" {
+		args = append(args, "--log-level="+m.logLevel)
+	}
 	if kind == "send" || kind == "send-pair" {
 		args = append(args, "--path="+path)
 	} else {
@@ -369,8 +374,13 @@ func resolveChildCode(flagCode string) string {
 // runTransferChild 隐藏子模式：跑阻塞式 client，日志经 prettyHandler 转
 // 人类可读行（去 time=/level= 噪音）供父进程捕获转发界面，进度走独立标记
 // 行，结尾输出 DONE/ERROR 标记行。返回进程退出码。
+// 日志级别由 --log-level 旗标传入(父进程校验后透传;缺省 info/env)。
 func runTransferChild(o *options) int {
-	slog.SetDefault(slog.New(&prettyHandler{w: os.Stdout}))
+	lv, err := logx.Parse(o.logLevel)
+	if err != nil {
+		return childFail(err) // 理论不可达:main 已在分发前校验
+	}
+	slog.SetDefault(slog.New(&prettyHandler{w: os.Stdout, level: lv}))
 	o.code = resolveChildCode(o.code)
 	c, err := client.New(client.Options{Registry: o.registry, RelayAddr: o.relay, DisablePunch: o.noPunch})
 	if err != nil {
@@ -474,12 +484,14 @@ func compactMarkerArg(name string) string {
 // prettyHandler 子进程日志整形：普通记录输出「· 消息  k=v」，警告/错误加
 // ⚠/✗ 前缀；「传输进度」记录不进日志面，改写为进度标记行由父进程结构化
 // 消费（界面渲染进度条而非滚日志）。
+// level 控制启用的最低级别(零值 = LevelInfo,与历史缺省一致)。
 type prettyHandler struct {
-	w  io.Writer
-	mu sync.Mutex
+	w     io.Writer
+	mu    sync.Mutex
+	level slog.Level
 }
 
-func (h *prettyHandler) Enabled(_ context.Context, l slog.Level) bool { return l >= slog.LevelInfo }
+func (h *prettyHandler) Enabled(_ context.Context, l slog.Level) bool { return l >= h.level }
 
 func (h *prettyHandler) Handle(_ context.Context, r slog.Record) error {
 	var b strings.Builder
@@ -501,6 +513,8 @@ func (h *prettyHandler) Handle(_ context.Context, r slog.Record) error {
 			b.WriteString("✗ ")
 		case r.Level >= slog.LevelWarn:
 			b.WriteString("⚠ ")
+		case r.Level < slog.LevelInfo:
+			b.WriteString("∴ ") // debug:排障细节,与信息行区分
 		default:
 			b.WriteString("· ")
 		}

@@ -3,6 +3,7 @@ package client
 import (
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -20,7 +21,9 @@ type channel struct {
 var errPeerLeft = errors.New("信令对端已离开")
 
 // joinChannel 接入口令信道。deadline 内未配对报错。
-func joinChannel(registryBase, code string, id *nodeIdentity, timeout time.Duration) (*channel, error) {
+// log 用于排障打点(可 nil):waiting 帧是「服务端已收妥、对方还没来」的
+// 确认——卡在等待时它区分「接入失败」与「对端未上线」。
+func joinChannel(log *slog.Logger, registryBase, code string, id *nodeIdentity, timeout time.Duration) (*channel, error) {
 	hash := registry.CodeHash(code)
 	wsURL := toWSURL(registryBase) + "/v1/channel/" + hash
 	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
@@ -38,6 +41,7 @@ func joinChannel(registryBase, code string, id *nodeIdentity, timeout time.Durat
 	}
 
 	ch := &channel{conn: conn}
+	waitingLogged := false
 	for ch.peerID == "" {
 		var f struct {
 			Type    string `json:"type"`
@@ -50,7 +54,12 @@ func joinChannel(registryBase, code string, id *nodeIdentity, timeout time.Durat
 		}
 		switch f.Type {
 		case "waiting":
-			// 继续等对方
+			// 排障:「亮码后一直等」的第一现场——服务端已收妥本端,差对端。
+			// 只记首帧(waiting 可能重复到),不刷屏。
+			if !waitingLogged && log != nil {
+				waitingLogged = true
+				log.Debug("信道已接入,等待对方上线", "registry", registryBase, "timeout", timeout.String())
+			}
 		case "paired":
 			ch.peerID = f.PeerID
 		case "error":

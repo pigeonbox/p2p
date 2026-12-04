@@ -1,0 +1,206 @@
+package client
+
+// 排障自检(doctor):密钥/注册中心/反射器/中继逐项只读探测。
+//
+// 与真实传输路径共用地址推导(expandFirst/registryBases/hostOf/relayAddr 同式)
+// ——自检结论必须等价于「此刻发起一次传输会用到什么」,口径漂移的自检比没有
+// 更害人。只读:不创建密钥、不注册节点、不发公告(密钥目录可写性用临时探针
+// 文件验证,随即删除)。
+
+import (
+	"crypto/ed25519"
+	"encoding/hex"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/oekit/pkg/convert"
+	"github.com/pigeonbox/p2p/internal/reflect"
+)
+
+// 自检结论级别。
+const (
+	CheckOK   = "ok"   // 正常
+	CheckWarn = "warn" // 降级:功能可用但有损失
+	CheckFail = "fail" // 阻断:直传无法进行
+)
+
+// Check 排障自检单项结果(doctor 的输出单元)。
+type Check struct {
+	Name   string `json:"name"`         // key|registry|reflector|relay|crossnet
+	Status string `json:"status"`       // ok|warn|fail
+	Detail string `json:"detail"`       // 人类可读结论(含排障指引)
+	MS     int64  `json:"ms,omitempty"` // 网络探测耗时(ms)
+}
+
+// Diagnose 逐项探测直传环境。timeout 为单项网络超时(<=0 取 3s)。
+// 返回顺序固定:key → registry → reflector → relay →(直连与中继双失效时)
+// crossnet。任一 fail 即直传不可用(doctor 以退出码 1 上报);warn 降级可用。
+func Diagnose(opt Options, timeout time.Duration) []Check {
+	if timeout <= 0 {
+		timeout = 3 * time.Second
+	}
+	if opt.NodeKeyPath == "" {
+		opt.NodeKeyPath = DefaultNodeKeyPath()
+	}
+	// CLI 旗标的逗号形态与 New 同式拆入 Registries(doctor 不走 New——
+	// 不创建密钥/不注册,但 --registries 的探测口径必须与传输一致)。
+	for _, r := range strings.Split(opt.RegistriesJoined, ",") {
+		if r = strings.TrimSpace(r); r != "" {
+			opt.Registries = append(opt.Registries, r)
+		}
+	}
+	checks := []Check{checkKey(opt.NodeKeyPath)}
+
+	// 注册中心:全部基址逐一探测。全通 ok;部分通 warn(failover 仍可用);
+	// 全断 fail(公告/解析/信道全断,传输必败)。relay_port 取主基址——与生产
+	// discoverRelayPort(expandFirst(主 registry))同源。
+	bases := registryBases(opt)
+	relayPort := 0
+	switch len(bases) {
+	case 0:
+		checks = append(checks, Check{
+			Name: "registry", Status: CheckFail,
+			Detail: fmt.Sprintf("注册中心地址无法解析(为空或域名 DNS 不通): %q", opt.Registry),
+		})
+	default:
+		var ok, degraded int
+		var lines []string
+		for i, b := range bases {
+			start := time.Now()
+			h, err := fetchHealth(b, timeout)
+			ms := time.Since(start).Milliseconds()
+			if err != nil {
+				lines = append(lines, fmt.Sprintf("%s ✗ %v", b, err))
+				continue
+			}
+			ok++
+			if i == 0 {
+				relayPort = h.RelayPort
+			}
+			// 服务器自报非 ok 状态(如 degraded)降级为 warn;老服务器无该
+			// 字段(空串)不惩罚——生产也只读 relay_port。
+			if h.Status != "" && h.Status != "ok" {
+				degraded++
+			}
+			lines = append(lines, fmt.Sprintf("%s ✓ status=%s version=%s relay_port=%d (%dms)",
+				b, h.Status, h.Version, h.RelayPort, ms))
+		}
+		c := Check{Name: "registry", Status: CheckOK, Detail: strings.Join(lines, "; ")}
+		switch {
+		case ok == 0:
+			c.Status = CheckFail
+		case ok < len(bases) || degraded > 0:
+			c.Status = CheckWarn
+		}
+		checks = append(checks, c)
+	}
+
+	// 反射器:生产 reflectOwn 的地址推导(展开后 host:port)。失败=拿不到
+	// 公网候选,跨网直连退化为 LAN/中继 —— warn(传输仍有兜底)。
+	refBase := opt.Registry
+	if len(bases) > 0 {
+		refBase = bases[0]
+	}
+	reflector := checkReflector(refBase, timeout)
+	checks = append(checks, reflector)
+
+	relay := checkRelay(opt, relayPort, timeout)
+	checks = append(checks, relay)
+
+	// 合成判定:直连前提与兜底同时失效 ⇒ 跨网传输必然失败(同网段仍可走
+	// LAN 直连,不判死)。单项都只是 warn,组合起来才是阻断——单看各项
+	// 容易漏掉「两头都断」的必败态。
+	if reflector.Status != CheckOK && relay.Status != CheckOK {
+		checks = append(checks, Check{
+			Name: "crossnet", Status: CheckFail,
+			Detail: "反射器与中继均不可达——跨网传输将失败(同网段仍可走 LAN 直连)",
+		})
+	}
+	return checks
+}
+
+// checkKey 节点密钥三态:存在且格式正确(ok)/缺失但目录可写(ok,首用自建)/
+// 损坏(warn,自动重生成=节点身份变更)。目录不可创建/不可写 → fail。
+func checkKey(path string) Check {
+	start := time.Now()
+	ms := func() int64 { return time.Since(start).Milliseconds() }
+	b, err := os.ReadFile(path)
+	switch {
+	case err == nil:
+		seed, derr := hex.DecodeString(strings.TrimSpace(string(b)))
+		if derr != nil || len(seed) != ed25519.SeedSize {
+			return Check{Name: "key", Status: CheckWarn, MS: ms(),
+				Detail: fmt.Sprintf("密钥 %s 已损坏(首次使用将自动重生成,节点身份会变更)", path)}
+		}
+		return Check{Name: "key", Status: CheckOK, MS: ms(),
+			Detail: fmt.Sprintf("密钥 %s 就绪(ed25519 seed %d 字节)", path, len(seed))}
+	case !os.IsNotExist(err):
+		return Check{Name: "key", Status: CheckFail, MS: ms(),
+			Detail: fmt.Sprintf("密钥 %s 不可读: %v", path, err)}
+	}
+	// 缺失:目录可写性探针——与生产 loadOrCreateNodeKey 同路径 MkdirAll,
+	// 探针文件随即删除(不创建密钥本身)。
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return Check{Name: "key", Status: CheckFail, MS: ms(),
+			Detail: fmt.Sprintf("密钥目录 %s 不可创建: %v", dir, err)}
+	}
+	tmp, terr := os.CreateTemp(dir, ".doctor-key-*")
+	if terr != nil {
+		return Check{Name: "key", Status: CheckFail, MS: ms(),
+			Detail: fmt.Sprintf("密钥目录 %s 不可写: %v", dir, terr)}
+	}
+	_ = os.Remove(tmp.Name())
+	return Check{Name: "key", Status: CheckOK, MS: ms(),
+		Detail: fmt.Sprintf("密钥 %s 尚未生成(首次使用自动创建),目录可写", path)}
+}
+
+// checkReflector 单发反射查询——地址推导与生产 reflectOwn 一致(展开后
+// host:port);单发不重试:自检要快,且反射器按源 IP 限流,不该烧重试额度。
+func checkReflector(base string, timeout time.Duration) Check {
+	addr := hostOf(base)
+	start := time.Now()
+	ms := func() int64 { return time.Since(start).Milliseconds() }
+	sock, err := net.ListenUDP("udp", &net.UDPAddr{})
+	if err != nil {
+		return Check{Name: "reflector", Status: CheckFail, MS: ms(),
+			Detail: fmt.Sprintf("UDP 套接字不可用: %v", err)}
+	}
+	defer func() { _ = sock.Close() }()
+	pub, err := reflect.Query(sock, addr, timeout)
+	if err != nil {
+		return Check{Name: "reflector", Status: CheckWarn, MS: ms(),
+			Detail: fmt.Sprintf("反射器 %s 不可达: %v ——无公网候选,跨网直连退化为 LAN/中继(查 reflector.enabled 与 UDP 出站)", addr, err)}
+	}
+	return Check{Name: "reflector", Status: CheckOK, MS: ms(),
+		Detail: fmt.Sprintf("反射器 %s 可达,公网映射 %s", addr, pub)}
+}
+
+// checkRelay TCP 连通性探测。地址推导与 relayAddr 逐字同式:显式 --relay
+// 优先;否则 registry host 去端口 + /health 自发现端口,回退 12347。
+func checkRelay(opt Options, relayPort int, timeout time.Duration) Check {
+	start := time.Now()
+	ms := func() int64 { return time.Since(start).Milliseconds() }
+	addr := opt.RelayAddr
+	if addr == "" {
+		host := convert.HostOnly(hostOf(opt.Registry))
+		port := relayPort
+		if port <= 0 {
+			port = 12347
+		}
+		addr = net.JoinHostPort(host, strconv.Itoa(port))
+	}
+	conn, err := net.DialTimeout("tcp", addr, timeout)
+	if err != nil {
+		return Check{Name: "relay", Status: CheckWarn, MS: ms(),
+			Detail: fmt.Sprintf("中继 %s 不可达: %v ——打洞失败时无兜底(查 relay.enabled/防火墙)", addr, err)}
+	}
+	_ = conn.Close()
+	return Check{Name: "relay", Status: CheckOK, MS: ms(),
+		Detail: fmt.Sprintf("中继 %s 可连通", addr)}
+}

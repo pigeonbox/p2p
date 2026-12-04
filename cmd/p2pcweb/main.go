@@ -29,6 +29,7 @@ import (
 
 	"github.com/oekit/concurrency/async"
 	"github.com/oekit/core/version"
+	"github.com/pigeonbox/p2p/internal/logx"
 )
 
 // options 全部旗标（服务模式与传输子模式共用一套）。
@@ -42,6 +43,7 @@ type options struct {
 	token      string // 显式访问令牌（无头部署/测试；空=随机或令牌文件）
 	tokenFile  string // 持久化令牌路径：有则读、无则生成写入（NAS 跨重启稳定）
 	configFile string // 配置文件显式路径（空=os.UserConfigDir；NAS 服务用户家目录常不可写）
+	logLevel   string // 传输子进程日志级别(缺省 info;env PB_P2P_LOG_LEVEL)
 	// 传输子模式专用
 	child    string
 	registry string
@@ -74,12 +76,19 @@ func main() {
 	fs.StringVar(&o.token, "token", "", "访问令牌（缺省随机生成；会出现在 ps/命令历史中，生产请用 --token-file）")
 	fs.StringVar(&o.tokenFile, "token-file", "", "持久化令牌文件（有则读、无则生成写入 0600；NAS 等无头部署跨重启稳定）")
 	fs.StringVar(&o.configFile, "config-file", "", "配置文件显式路径（缺省走系统配置目录；NAS 服务用户家目录常不可写，落数据卷）")
+	fs.StringVar(&o.logLevel, "log-level", logx.FromEnv(), "传输子进程日志级别 debug|info|warn|error（缺省 info；env PB_P2P_LOG_LEVEL）")
 	fs.StringVar(&o.child, "transfer-child", "", "内部用:传输子模式(send|recv)，勿手动调用")
 	fs.StringVar(&o.registry, "registry", "", "传输子模式:p2pd 基址")
 	fs.StringVar(&o.path, "path", "", "传输子模式:发送文件路径")
 	fs.StringVar(&o.code, "code", "", "传输子模式:直传口令")
 	fs.Usage = usage
 	if err := fs.Parse(os.Args[1:]); err != nil {
+		os.Exit(2)
+	}
+	// 旗标级校验:非法级别在启动/子模式分发前即拒(exit 2,与旗标错误同码),
+	// 不静默回退——排障者会以为级别已生效。
+	if _, err := logx.Parse(o.logLevel); err != nil {
+		fmt.Fprintln(os.Stderr, "✗", err)
 		os.Exit(2)
 	}
 	if fs.NArg() > 0 {
@@ -133,6 +142,7 @@ func runServer(o *options) error {
 		pairs:     pairs,
 		sessions:  newSessionStore(),
 	}
+	s.mgr.logLevel = o.logLevel // 透传 --log-level 给传输子进程
 	if err := os.MkdirAll(s.outDir, 0o755); err != nil {
 		logf("⚠ 接收目录不可创建 %s: %v（传输时会再报错）", s.outDir, err)
 	}
@@ -237,6 +247,7 @@ func usage() {
 
 用法:
   p2pc-web [--addr 127.0.0.1:12348] [--out 目录] [--max-upload 字节] [--no-open]
+           [--log-level debug|info|warn|error]
 
 说明:
   本机起回环 HTTP 服务，浏览器打开启动时打印的地址（不含访问令牌）即界面:
@@ -244,6 +255,8 @@ func usage() {
   首次进入用启动时打印的一次性配对码换取会话 Cookie；无头部署请用
   --token-file 持久化令牌，并在页面里输入该令牌。
   需要可达的 p2pd 注册中心（默认 http://127.0.0.1:12346）。
+  --log-level 控制传输子进程日志级别（缺省 info；env PB_P2P_LOG_LEVEL；
+  网页日志面板可见——排障时开 debug 看协商/打洞/中继全过程）。
   纯静态 Go 二进制——无 webkit2gtk-4.1 的老底座桌面（统信 UOS V20/
   麒麟 V10 SP1 等）同样可运行。
 `)
