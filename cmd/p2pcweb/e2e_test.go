@@ -51,6 +51,8 @@ func TestMain(m *testing.M) {
 				o.outDir = strings.TrimPrefix(b, "--out=")
 			case strings.HasPrefix(b, "--relay="):
 				o.relay = strings.TrimPrefix(b, "--relay=")
+			case strings.HasPrefix(b, "--log-level="):
+				o.logLevel = strings.TrimPrefix(b, "--log-level=")
 			case b == "--no-punch":
 				o.noPunch = true
 			}

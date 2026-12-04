@@ -87,7 +87,9 @@ const (
 // ⇒ 失败要重试（桶按 10/s 回落，短退避即可命中）；且失败**必须留日志**
 // （原实现完全静默降级 ⇒ 「直连不可用」变成查不到原因的黑洞）。
 func reflectOwn(sock *net.UDPConn, registryBase string) (*net.UDPAddr, error) {
-	addr := hostOf(registryBase)
+	// 裸域名先经 expandFirst 补 scheme/端口:直接 hostOf 会得到无端口 host,
+	// reflect.Query 的 ResolveUDPAddr 报 missing port ⇒ 恒失败(公网候选全丢)。
+	addr := hostOf(expandFirst(registryBase))
 	var lastErr error
 	for attempt := 1; attempt <= reflectAttempts; attempt++ {
 		pub, err := reflect.Query(sock, addr, reflectQueryBudget)
@@ -252,7 +254,16 @@ func punchDual(sock4, sock6 *net.UDPConn, peer *candInfo, k [32]byte, budget tim
 			addr, err := punchOne(sock, &p, k, budget)
 			if err == nil {
 				resCh <- res{v6: v6, addr: addr}
+				return
 			}
+			// 排障:「打洞失败(双族均未通)」时区分两族各自死因——
+			// 无候选(对端候选缺)vs 预算内没收到探针(NAT 不可达)。
+			fam := "v4"
+			if v6 {
+				fam = "v6"
+			}
+			log.Debug("单族打洞失败", "fam", fam, "err", err,
+				"targets_public", p.UDPPublic != "", "targets_lan", len(p.UDPLAN))
 		})
 	}
 	run(false, sock4, nil)

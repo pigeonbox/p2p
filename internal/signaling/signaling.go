@@ -14,6 +14,7 @@ package signaling
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"strconv"
 	"sync"
 	"time"
@@ -41,6 +42,10 @@ type Config struct {
 	// UnpairedTTL 未配对会话短 TTL(p2p#46:配对通常秒级,未配对会话按此
 	// 提前回收;0 或 >SessionTTL 时 janitor 退回 SessionTTL)。
 	UnpairedTTL time.Duration
+	// Log 排障日志(nil=slog.Default())。记 hello 拒绝/配额/配对/离开——
+	// 「对端拒绝接入」的服务端第一现场。code_hash 只记前 8 位(对齐
+	// requestLogMW 的 P3 脱敏口径,全文可被用于定向阻断配对)。
+	Log *slog.Logger
 }
 
 // DefaultConfig 默认参数。
@@ -76,6 +81,7 @@ type Hub struct {
 	reg     *registry.Service
 	metrics Metrics
 	now     func() time.Time
+	log     *slog.Logger
 
 	mu       sync.Mutex
 	sessions map[string]*session // code_hash → session
@@ -85,6 +91,15 @@ type Hub struct {
 	nonceMu   sync.Mutex
 	nonceSeen map[string]time.Time
 	nonceOps  int
+}
+
+// shortHash code_hash 排障脱敏:只留前 8 位(对齐 requestLogMW redactPath——
+// 全文可被用于定向阻断配对/离线枚举,前缀足够定位信道)。
+func shortHash(hash string) string {
+	if len(hash) <= 8 {
+		return hash
+	}
+	return hash[:8] + "…"
 }
 
 // NewHub 构造信令中心；ctx 结束时停止清扫协程（连接不强制断开，随进程退出）。
@@ -102,11 +117,16 @@ func NewHub(ctx context.Context, cfg Config, reg *registry.Service, m Metrics) *
 	if m == nil {
 		m = noopMetrics{}
 	}
+	log := cfg.Log
+	if log == nil {
+		log = slog.Default()
+	}
 	h := &Hub{
 		cfg:      cfg,
 		reg:      reg,
 		metrics:  m,
 		now:      time.Now,
+		log:      log,
 		sessions: make(map[string]*session),
 	}
 	h.janitor(ctx) // loop.Run 自持 goroutine（GoSafeLabeled），非阻塞
@@ -306,6 +326,12 @@ func (h *Hub) leave(sess *session, p *peer) {
 
 	callLeaveAfterDetach() // 测试缝:p2p#40 判据注入点(生产恒空)
 
+	// 排障:「传输中途对端消失」——leave 是 readPump 断开的统一出口,
+	// Debug 级(每次断连一条,不进缺省面)。peer_left 是否送达对端由 other
+	// 是否非空体现(旧客户端收不到时对端会留在会话等补位/超时回收)。
+	h.log.Debug("信令对端离开", "node_id", p.nodeID, "ip", p.ip,
+		"hash8", shortHash(sess.hash), "peer_left_sent", other != nil)
+
 	if other != nil {
 		enqueue(other, serverFrame{Type: "peer_left"})
 		// 不再 closePeer(other)：对端保留在会话内等补位
@@ -374,6 +400,10 @@ func (h *Hub) janitor(ctx context.Context) {
 			}
 		}
 		h.mu.Unlock()
+		// 排障:「会话莫名断开」区分主动离开(有 leave 日志)与 TTL 兜底回收。
+		if len(expired) > 0 {
+			h.log.Debug("信令会话超时回收", "n", len(expired), "ttl_floor", ttlFloor.String())
+		}
 		for _, sess := range expired {
 			h.metrics.SignalingSessions(-1)
 			sess.broadcast(serverFrame{Type: "error", Message: "会话超时"})
@@ -459,8 +489,11 @@ func enqueue(p *peer, f serverFrame) {
 //
 // 它只让出站管道收工：管道会把队列里剩下的帧冲刷完，然后由 handler 里那条
 // 关闭序列去握手并关连接。顺序不能反——冲刷要在连接还活着时做。
+//
+// wsutil v0.14.0 起 Outbox.Close 统一 Close(ctx) error 仓规(错误恒 nil):
+// 关闭语义是「关 done,写协程冲刷由 Wait() 承载」,与 ctx 无关 ⇒ Background。
 func closePeer(p *peer) {
-	p.outbox.Close()
+	_ = p.outbox.Close(context.Background())
 }
 
 // ---- 小件 ----

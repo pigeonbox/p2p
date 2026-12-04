@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/pigeonbox/p2p/internal/logx"
 	"github.com/spf13/viper"
 )
 
@@ -470,6 +471,16 @@ func (c *Config) validate() error {
 	// TLS:要么都配要么都不配;证书文件存在性由启动时加载报错(此处只查形态)
 	if (c.Server.TLSCert == "") != (c.Server.TLSKey == "") {
 		return fmt.Errorf("server.tls_cert 与 server.tls_key 必须同时设置(或同时留空走明文)")
+	}
+	// log.level 合法值校验:此前 newLogger 对未知值静默回退 info ⇒ 拼错级别
+	// 零告警地"生效"(p2p#38 同款死配置事故面)。启动期拒绝 + 点名允许值。
+	// 归一(大小写/空白)后写回,下游 newLogger 拿到规范值。
+	c.Log.Level = strings.ToLower(strings.TrimSpace(c.Log.Level))
+	if c.Log.Level == "" {
+		c.Log.Level = logx.Default
+	}
+	if _, err := logx.Parse(c.Log.Level); err != nil {
+		return fmt.Errorf("log.level 非法(允许 debug|info|warn|error): %q", c.Log.Level)
 	}
 	return nil
 }

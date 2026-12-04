@@ -32,9 +32,10 @@ type uiSample struct {
 
 // uiHandler 终端整形 handler（仅 TTY 构造）。
 type uiHandler struct {
-	w   io.Writer
-	mu  *sync.Mutex
-	dir string // ⇡ send | ⇣ recv（原位行方向符号）
+	w     io.Writer
+	mu    *sync.Mutex
+	dir   string     // ⇡ send | ⇣ recv（原位行方向符号）
+	level slog.Level // 低于此级别的记录被丢弃;零值 = LevelInfo(缺省)
 
 	active     bool // 进度行在屏上（后续输出须先清行）
 	lastGot    int64
@@ -44,11 +45,12 @@ type uiHandler struct {
 }
 
 // newUIHandler stderr 为 TTY 时返回整形 handler；否则 (nil, nil)。
-func newUIHandler(w *os.File) (slog.Handler, func()) {
+// level 经 --log-level/PB_P2P_LOG_LEVEL 解析(logx),缺省 info。
+func newUIHandler(w *os.File, level slog.Level) (slog.Handler, func()) {
 	if w == nil || !term.IsTerminal(int(w.Fd())) {
 		return nil, nil
 	}
-	h := &uiHandler{w: w, mu: &sync.Mutex{}}
+	h := &uiHandler{w: w, mu: &sync.Mutex{}, level: level}
 	return h, h.clear
 }
 
@@ -73,7 +75,8 @@ func (h *uiHandler) clear() {
 	}
 }
 
-func (h *uiHandler) Enabled(_ context.Context, l slog.Level) bool { return l >= slog.LevelInfo }
+// Enabled 按 level 过滤(缺省零值 = LevelInfo,测试直接构造的 handler 行为不变)。
+func (h *uiHandler) Enabled(_ context.Context, l slog.Level) bool { return l >= h.level }
 
 func (h *uiHandler) Handle(_ context.Context, r slog.Record) error {
 	h.mu.Lock()
@@ -105,6 +108,8 @@ func (h *uiHandler) Handle(_ context.Context, r slog.Record) error {
 		b.WriteString("✗ ")
 	case r.Level >= slog.LevelWarn:
 		b.WriteString("⚠ ")
+	case r.Level < slog.LevelInfo:
+		b.WriteString("∴ ") // debug:排障细节,与信息行区分
 	default:
 		b.WriteString("· ")
 	}

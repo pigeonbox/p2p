@@ -63,6 +63,26 @@ func TestPrettyHandler(t *testing.T) {
 	}
 }
 
+// TestPrettyHandlerLevelFilter 级别过滤:缺省(零值=Info)丢 debug;显式
+// Debug 级放行且用 ∴ 前缀——--log-level debug 的网页日志面板排障面。
+func TestPrettyHandlerLevelFilter(t *testing.T) {
+	var buf bytes.Buffer
+	h := &prettyHandler{w: &buf} // 零值 level = Info
+	log := slog.New(h)
+	log.Debug("协商帧详情")
+	if strings.Contains(buf.String(), "协商帧详情") {
+		t.Fatalf("缺省 Info 级应过滤 debug 记录: %q", buf.String())
+	}
+
+	var buf2 bytes.Buffer
+	h2 := &prettyHandler{w: &buf2, level: slog.LevelDebug}
+	log2 := slog.New(h2)
+	log2.Debug("协商帧详情")
+	if !strings.Contains(buf2.String(), "∴ 协商帧详情") {
+		t.Fatalf("Debug 级应输出 debug 记录且带 ∴ 前缀: %q", buf2.String())
+	}
+}
+
 // TestPipeProgressRouting 喂混合行,断言 progress 结构化事件与日志事件分流。
 func TestPipeProgressRouting(t *testing.T) {
 	m := NewManager()

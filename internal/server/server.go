@@ -7,15 +7,17 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"github.com/oekit/concurrency/async"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/oekit/concurrency/async"
 	"github.com/oekit/concurrency/ratelimit"
+	"github.com/oekit/pkg/convert"
 	"github.com/pigeonbox/p2p/internal/config"
 	"github.com/pigeonbox/p2p/internal/registry"
 	"github.com/pigeonbox/p2p/internal/signaling"
@@ -27,17 +29,31 @@ const maxBodyBytes = 64 << 10 // 64KB,所有请求体上限
 // limiterIdleTTL 按键限流条目的空闲回收阈值(闲置超此值的 key 被清理)。
 const limiterIdleTTL = 30 * time.Minute
 
+// limitedKeyed 限流器 + 429 的 Retry-After 建议。
+// 建议间隔由平均速率推出(ceil(1/rate) 秒后桶里必有新令牌),供客户端退避
+// 单源采信(httpjson sink + retry.DelayHint);缺失=客户端只能盲退避,服务端
+// 的限流窗口被 400~600ms 固定节奏持续撞击。
+type limitedKeyed struct {
+	*ratelimit.KeyedLimiter
+	retryAfter string // 秒(字符串,直接进响应头)
+}
+
 // newKeyedLimiter 构造按键令牌桶(kit/ratelimit,空闲键自动回收)。
 // 生命周期跟随 ctx:ctx 结束时停掉清理协程——与信令/清扫协程同寿命。
-func newKeyedLimiter(ctx context.Context, r rate.Limit, burst int) *ratelimit.KeyedLimiter {
+func newKeyedLimiter(ctx context.Context, r rate.Limit, burst int) *limitedKeyed {
 	kl := ratelimit.NewKeyedLimiter(func() ratelimit.Limiter {
 		return ratelimit.NewTokenBucket(r, burst)
 	}, limiterIdleTTL)
 	async.GoSafeLabeled("server-limiter-close", func() {
 		<-ctx.Done()
-		kl.Close()
+		// concurrency v0.42.0 起 Close 统一 Close(ctx) error 仓规(错误恒 nil)。
+		_ = kl.Close(ctx)
 	})
-	return kl
+	secs := 1
+	if r > 0 && r < 1 {
+		secs = int(math.Ceil(1 / float64(r)))
+	}
+	return &limitedKeyed{KeyedLimiter: kl, retryAfter: strconv.Itoa(secs)}
 }
 
 // Params 装配参数。
@@ -61,16 +77,16 @@ type Server struct {
 	hub     *signaling.Hub // M3 信令（signaling.enabled=false 时为 nil）
 	pairing *registry.PairingService
 
-	resolveLim *ratelimit.KeyedLimiter // 读路径(resolve/node 查询)
-	writeLim   *ratelimit.KeyedLimiter // 写路径(register/announce/信道接入)
-	adminLim   *ratelimit.KeyedLimiter // 管理端
+	resolveLim *limitedKeyed // 读路径(resolve/node 查询)
+	writeLim   *limitedKeyed // 写路径(register/announce/信道接入)
+	adminLim   *limitedKeyed // 管理端
 	// resolveHashLim per-hash 维度限流:per-IP 限不住 IP 池对热点 code_hash
 	// 的选择明文枚举/定向阻断观测,双键叠加(IP 10x, hash 1x)。
-	resolveHashLim *ratelimit.KeyedLimiter
+	resolveHashLim *limitedKeyed
 	// pairClaimLim 配对 claim per-IP 限流(≈30/min):错码不可归因到会话(p2p#48
 	// 后与 registry.Claim 的 per-node 配额双层并守,IP 池枚举不再只靠本层),
 	// per-IP 是 4 位码枚举的主防线。
-	pairClaimLim *ratelimit.KeyedLimiter
+	pairClaimLim *limitedKeyed
 }
 
 // New 构造 Server。ctx 用于限流器/信令清扫协程的生命周期。
@@ -99,6 +115,7 @@ func New(ctx context.Context, p Params) *Server {
 			MaxTotalSessions:   p.Config.Signaling.MaxTotalSessions,
 			MaxUnpairedPerIP:   p.Config.Signaling.MaxUnpairedPerIP,
 			UnpairedTTL:        p.Config.Signaling.UnpairedTTL,
+			Log:                log, // 排障:hello 拒绝/配额/配对/离开落 p2pd 结构化日志
 		}, p.Service, m)
 	}
 	return &Server{
@@ -181,7 +198,7 @@ func (s *Server) Handler() http.Handler {
 }
 
 // route 注册路由:指标(外层,含 429)→ 限流(内层)→ 业务 handler。
-func (s *Server) route(mux *http.ServeMux, pattern, name string, l *ratelimit.KeyedLimiter, h http.HandlerFunc) {
+func (s *Server) route(mux *http.ServeMux, pattern, name string, l *limitedKeyed, h http.HandlerFunc) {
 	mux.HandleFunc(pattern, s.withMetrics(name, s.withLimit(l, h)))
 }
 
@@ -501,13 +518,9 @@ func trustedIP(cidrs []string, ipStr string) bool {
 	return false
 }
 
-// remoteIP 去端口的直连对端地址。
+// remoteIP 去端口的直连对端地址(pkg/convert.HostOnly 单源,收编本仓第 4 份同型逻辑)。
 func remoteIP(r *http.Request) string {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil {
-		return r.RemoteAddr
-	}
-	return host
+	return convert.HostOnly(r.RemoteAddr)
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

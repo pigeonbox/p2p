@@ -126,3 +126,31 @@ func TestHumanBytesAndMMSS(t *testing.T) {
 		t.Fatalf("fmtMMSS 异常: %q %q", fmtMMSS(5), fmtMMSS(75))
 	}
 }
+
+// TestUILevelFilter 级别过滤:缺省(零值=Info)丢 debug;显式 Debug 级放行
+// 且用 ∴ 前缀与信息行区分——--log-level debug 的排障面。
+func TestUILevelFilter(t *testing.T) {
+	h, buf := newTestUI() // 零值 level = Info
+	if h.Enabled(context.Background(), slog.LevelDebug) {
+		t.Fatal("缺省 Info 级应过滤 debug 记录")
+	}
+	if !h.Enabled(context.Background(), slog.LevelInfo) {
+		t.Fatal("Info 级应放行 info 记录")
+	}
+	rec := slog.NewRecord(time.Now(), slog.LevelDebug, "协商帧详情", 0)
+	if err := h.Handle(context.Background(), rec); err != nil {
+		t.Fatal(err)
+	}
+	// Handle 不做级别过滤(Enabled 已挡),直接调 Handle 仍输出——此处只验前缀
+	h.level = slog.LevelDebug
+	if !h.Enabled(context.Background(), slog.LevelDebug) {
+		t.Fatal("Debug 级应放行 debug 记录")
+	}
+	buf.Reset()
+	if err := h.Handle(context.Background(), rec); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(buf.String(), "∴ 协商帧详情") {
+		t.Errorf("debug 行应有 ∴ 前缀: %q", buf.String())
+	}
+}

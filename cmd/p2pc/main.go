@@ -26,6 +26,7 @@ import (
 	"github.com/oekit/concurrency/async"
 	"github.com/oekit/core/version"
 	"github.com/pigeonbox/p2p/internal/client"
+	"github.com/pigeonbox/p2p/internal/logx"
 )
 
 // flagSet 薄包装:统一错误输出行为。
@@ -59,6 +60,8 @@ func main() {
 		directoryCmd(os.Args[2:])
 	case "mailbox":
 		mailboxCmd(os.Args[2:])
+	case "doctor":
+		doctorCmd(os.Args[2:])
 	case "-h", "--help", "help":
 		usage()
 	case "-v", "--version", "version":
@@ -76,18 +79,23 @@ func usage() {
   p2pc send <文件|目录>... [--registry URL] [--code 口令] [--relay HOST:PORT]
                   [--key PATH] [--no-punch] [--quiet] [--json]
                   [--invite-to NODE_ID] [--invite-note 附言] [--invite-name 显示名]
-                  [--pair] [--yes]                        配对码模式(亮四位定时码)
+                  [--pair] [--yes] [--log-level 级别]   配对码模式(亮四位定时码)
   p2pc recv <口令|配对码> [--registry URL] [--out DIR] [--yes] [--json]
                   [--relay HOST:PORT] [--key PATH] [--no-punch] [--quiet]
-                  [--pair]                                --pair 且无码=反向亮码
+                  [--pair] [--log-level 级别]           --pair 且无码=反向亮码
                   （口令传 "-" 时从 PB_P2P_CODE 环境变量读取——argv 不留码,
                     服务进程调用方(server supervisor)的硬化通道）
   p2pc directory [--registry URL]                  列在线名录(JSON)
   p2pc mailbox [--registry URL] [--key PATH] [--watch] [--interval 5s]
                   [--discoverable] [--name 显示名]  弹出/轮询密封邀请(NDJSON)
+  p2pc doctor [--registry URL] [--key PATH] [--relay HOST:PORT] [--json]
+                  [--timeout 3s]              直传环境自检(密钥/注册中心/
+                  反射器/中继;退出码 1=有阻断项)
 
 说明:
   --registry   p2pd 注册中心基址(默认 http://127.0.0.1:12346)
+  --log-level  日志级别 debug|info|warn|error(缺省 info;env PB_P2P_LOG_LEVEL
+               可改缺省;debug 开排障细节——协商版本/注册链/中继发现等)
   口令格式     XXXX-XXXX-XXXX(send 自动生成;recv 原样输入,含连字符)
   配对码模式   --pair 亮 4 位数字定时码(5 分钟失效,对方输入即连,免抄 12 位
                口令);recv/send 侧 4-8 位纯数字自动按配对码认领(反向配对的
@@ -117,7 +125,36 @@ func commonFlags(fs *flagSet) *client.Options {
 	fs.BoolVar(&opt.DisablePunch, "no-punch", false, "跳过打洞直接走中继")
 	fs.BoolVar(&opt.NoRelay, "no-relay", false, "仅直连:跳过中继兜底,打洞失败即报错")
 	fs.BoolVar(&opt.Quiet, "quiet", false, "静默模式")
+	// 缺省读 PB_P2P_LOG_LEVEL(与 p2pd 的 log.level 同 env,一个变量管两端);
+	// 非法值在 setupLogger 按旗标错误 exit 2,不静默回退。
+	fs.StringVar(&logLevel, "log-level", logx.FromEnv(), "日志级别 debug|info|warn|error(缺省 info;env PB_P2P_LOG_LEVEL)")
 	return opt
+}
+
+// logLevel --log-level 旗标值(commonFlags 注册;缺省 info/env)。
+var logLevel string
+
+// setupLogger 解析 --log-level 并安装 slog 默认 handler。
+// pretty=true 且 stderr 是 TTY 时走 uiHandler(原位进度整形),否则文本 handler
+// (格式与 slog 缺省一致,仅按级别过滤)。必须先于 client.New——client 构造时
+// 捕获 slog.Default(),装晚了会经 log→slog 桥接双烤出怪行。
+// 非法级别 exit 2(与旗标错误同码),不静默回退。
+func setupLogger(level string, pretty bool, dir string) {
+	lv, err := logx.Parse(level)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "✗", err)
+		os.Exit(2)
+	}
+	if pretty {
+		if h, _ := newUIHandler(os.Stderr, lv); h != nil {
+			if dir != "" {
+				h.(*uiHandler).setDirection(dir)
+			}
+			slog.SetDefault(slog.New(h))
+			return
+		}
+	}
+	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: lv})))
 }
 
 func send(args []string) {
@@ -157,12 +194,7 @@ func send(args []string) {
 	// 终端人性化输出（TTY 限定;--json/管道不受影响,2026-10-16 易用性）。
 	// 必须先于 client.New:client 构造时捕获 slog.Default(),装晚了旧默认
 	// handler 经 log→slog 桥接双烤出一层「· INFO …」怪行。
-	if !jsonOut {
-		if h, _ := newUIHandler(os.Stderr); h != nil {
-			h.(*uiHandler).setDirection("send")
-			slog.SetDefault(slog.New(h))
-		}
-	}
+	setupLogger(logLevel, !jsonOut, "send")
 	c, err := client.New(*opt)
 	if err != nil {
 		failJSON(err)
@@ -327,12 +359,7 @@ func receive(args []string) {
 	}
 
 	// 终端人性化输出（TTY 限定;--json/管道不受影响;先于 client.New,理由同 send）
-	if !jsonOut {
-		if h, _ := newUIHandler(os.Stderr); h != nil {
-			h.(*uiHandler).setDirection("recv")
-			slog.SetDefault(slog.New(h))
-		}
-	}
+	setupLogger(logLevel, !jsonOut, "recv")
 	if !*yes {
 		opt.ChooseFiles = chooseInteractively
 	}
@@ -391,6 +418,8 @@ func directoryCmd(args []string) {
 	if err := fs.Parse(args); err != nil {
 		os.Exit(2)
 	}
+	// JSON 走 stdout ⇒ 日志恒落 stderr 文本面(无 TTY 整形),级别随 --log-level。
+	setupLogger(logLevel, false, "")
 	peers, err := client.DirectoryPeers(*opt)
 	if err != nil {
 		fail(err)
@@ -411,6 +440,8 @@ func mailboxCmd(args []string) {
 	if err := parseArgs(fs.FlagSet, args); err != nil {
 		os.Exit(2)
 	}
+	// NDJSON 走 stdout ⇒ 日志恒落 stderr 文本面,级别随 --log-level。
+	setupLogger(logLevel, false, "")
 	err := client.RunMailbox(client.MailboxOptions{
 		Options:      *opt,
 		Watch:        *watch,

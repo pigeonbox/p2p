@@ -180,7 +180,8 @@ func NewPairingService(ctx context.Context, cfg PairingConfig, nodes nodeLeaser)
 		}, claimNodeIdleTTL),
 	}
 	async.GoSafeLabeled("pairing-janitor", func() {
-		defer s.claimLim.Close() // ctx 结束时停掉限流键清扫协程（同 server 侧口径）
+		// concurrency v0.42.0 起 Close(ctx) error(错误恒 nil);ctx 结束即清扫停.
+		defer func() { _ = s.claimLim.Close(ctx) }()
 		s.janitor(ctx)
 	})
 	return s

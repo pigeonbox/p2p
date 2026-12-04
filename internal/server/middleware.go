@@ -10,8 +10,6 @@ import (
 	"net/http"
 	"strings"
 	"time"
-
-	"github.com/oekit/concurrency/ratelimit"
 )
 
 var (
@@ -106,14 +104,17 @@ func (s *statusRecorder) statusLabel() string {
 	}
 }
 
-// withLimit 令牌桶限流包装;超限回 429。
-func (s *Server) withLimit(l *ratelimit.KeyedLimiter, h http.HandlerFunc) http.HandlerFunc {
+// withLimit 令牌桶限流包装;超限回 429 + Retry-After(客户端退避建议单源)。
+func (s *Server) withLimit(l *limitedKeyed, h http.HandlerFunc) http.HandlerFunc {
 	if l == nil {
 		return h
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !l.Allow(s.clientIP(r)) {
 			s.metrics.rateLimited.Inc()
+			// RFC 6585:429 可带 Retry-After;本仓客户端 resolveRetry 经
+			// httpjson sink + retry.DelayHint 采信(封顶 MaxDelay、不叠抖动)。
+			w.Header().Set("Retry-After", l.retryAfter)
 			writeErr(w, http.StatusTooManyRequests, errRateLimited)
 			return
 		}

@@ -32,10 +32,11 @@ func Serve(ctx context.Context, conn *net.UDPConn, log *slog.Logger) {
 	lim := ratelimit.NewKeyedLimiter(func() ratelimit.Limiter {
 		return ratelimit.NewTokenBucket(10, 20) // 每 IP 10/s 突发 20
 	}, 30*time.Minute)
-	defer lim.Close()
+	// concurrency v0.42.0 起 Close 统一 Close(ctx) error 仓规(错误恒 nil)。
+	defer func() { _ = lim.Close(ctx) }()
 	async.GoSafeLabeled("reflect-limiter-close", func() {
 		<-ctx.Done()
-		lim.Close()
+		_ = lim.Close(ctx)
 	})
 	buf := make([]byte, len(reqMagic)+8)
 	for {

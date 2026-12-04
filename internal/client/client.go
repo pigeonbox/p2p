@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -19,6 +20,8 @@ import (
 
 	"github.com/oekit/concurrency/async"
 	"github.com/oekit/concurrency/retry"
+	"github.com/oekit/pkg/convert"
+	"github.com/oekit/pkg/httpjson"
 	"github.com/pigeonbox/p2p/internal/directpolicy"
 	"github.com/pigeonbox/p2p/internal/registry"
 	"github.com/pigeonbox/p2p/internal/wire"
@@ -156,41 +159,63 @@ func (c *Client) relayAddr() string {
 	}
 	// registry 常带端口(http://host:22346),取主机后换中继端口
 	// ——直接拼接会得到 host:22346:12347(215 部署实测踩坑)。
-	host := hostOf(c.opt.Registry)
-	if h, _, err := net.SplitHostPort(host); err == nil {
-		host = h
-	}
+	// pkg/convert.HostOnly 单源(收编本仓 HostOnly 型逻辑):
+	host := convert.HostOnly(hostOf(c.opt.Registry))
 	// 中继端口经注册中心 /health 的 relay_port 自发现(服务器自报,端口拓扑任意);
 	// 老服务器无该字段 → 回退历史默认 12347。
 	port := 12347
+	source := "历史默认 12347"
 	if p := c.discoverRelayPort(); p > 0 {
 		port = p
+		source = "registry /health relay_port"
 	}
 	c.relayCache = net.JoinHostPort(host, strconv.Itoa(port))
+	// 排障:「连不上中继」先看这里——用的哪个端口、从哪发现的。
+	c.debug("中继地址发现", "addr", c.relayCache, "source", source, "registry", c.opt.Registry)
 	return c.relayCache
 }
 
-// discoverRelayPort GET {registry}/health 读 relay_port;失败返回 0(调用方回退默认)。
-func (c *Client) discoverRelayPort() int {
-	u := strings.TrimRight(c.opt.Registry, "/") + "/health"
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+// healthResp 注册中心 /health 自报(端口拓扑由服务器自报,客户端不硬编码)。
+type healthResp struct {
+	Status    string `json:"status"`
+	Version   string `json:"version"`
+	RelayPort int    `json:"relay_port"`
+}
+
+// fetchHealth GET {base}/health,带超时;非 200/解码失败报错。
+// discoverRelayPort 与排障自检(doctor)共用:自检探的必须是真实传输用的
+// 同一个端点,两套探法漂移会让自检结论与实际传输路径对不上。
+func fetchHealth(base string, timeout time.Duration) (healthResp, error) {
+	var h healthResp
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, strings.TrimRight(base, "/")+"/health", nil)
 	if err != nil {
-		return 0
+		return h, err
 	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return 0
+		return h, err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	var out struct {
-		RelayPort int `json:"relay_port"`
+	if resp.StatusCode != http.StatusOK {
+		return h, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
+	if err := json.NewDecoder(resp.Body).Decode(&h); err != nil {
+		return h, err
+	}
+	return h, nil
+}
+
+// discoverRelayPort GET {registry}/health 读 relay_port;失败返回 0(调用方回退默认)。
+// 裸域名先经 expandFirst 补 scheme/端口——直接拼 /health 无协议头必然失败,
+// 自发现形同虚设(恒回退 12347,非默认端口部署直连不到中继)。
+func (c *Client) discoverRelayPort() int {
+	h, err := fetchHealth(expandFirst(c.opt.Registry), 2*time.Second)
+	if err != nil {
 		return 0
 	}
-	return out.RelayPort
+	return h.RelayPort
 }
 
 // setupNode 注册节点租约；返回 best-effort 注销函数。
@@ -224,17 +249,42 @@ func (c *Client) setupNode(reg *registryAPI) func() {
 //     5s 超时溢出 deadline 的边界行为也一致);
 //   - Attempts 是安全兜底(理论上界 wait/最小退避+2),实际总是 deadline 门控先截停。
 //   - 行为差异:无。jitterDur 随之删除。
+//
+// 429 的 Retry-After 建议参与退避(httpjson sink → retry.DelayHint 单源,
+// 2026-12-05):传输层(httpjson.RetryAfterTransport)把建议写进 sink,仅当
+// **本轮**失败确为 429 才采信(门控),建议覆盖计算退避、受 MaxDelay 封顶、
+// 不叠抖动——服务端限流窗口的直接指令,客户端抖动会打乱窗口调度
+// (concurrency v0.43 DelayHint 三段契约)。复用同一 sink 跨尝试 ⇒ 每轮
+// 物理调用前 ClearRetryAfter,防上一轮旧窗口被当成本轮证据(httpx #496 纪律)。
 func (c *Client) resolveRetry(reg *registryAPI, code string, wait time.Duration) (string, error) {
 	deadline := time.Now().Add(wait)
-	id, err := retry.DoValue(context.Background(), retry.Config{
+	sinkCtx := httpjson.WithRetryAfterSink(context.Background())
+	id, err := retry.DoValue(sinkCtx, retry.Config{
 		Attempts:    int(wait/(400*time.Millisecond)) + 2,
 		Delay:       400 * time.Millisecond,
-		JitterRatio: 0.5, // =500ms±20% 均匀抖动(防雷群)
-		Retryable:   func(error) bool { return !time.Now().After(deadline) },
-	}, func(int) (string, error) {
-		actx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		MaxDelay:    2 * time.Second, // 服务端建议封顶(正常路径 400~600ms 远低于此)
+		JitterRatio: 0.5,             // =500ms±20% 均匀抖动(防雷群)
+		DelayHint: func(err error) (time.Duration, bool) {
+			var se *httpjson.StatusError
+			if errors.As(err, &se) && se.Code == http.StatusTooManyRequests {
+				if hint := httpjson.RetryAfterFrom(sinkCtx); hint > 0 {
+					c.debug("429 限流,按服务端建议退避", "hint", hint.String())
+					return hint, true
+				}
+			}
+			return 0, false
+		},
+		Retryable: func(error) bool { return !time.Now().After(deadline) },
+	}, func(attempt int) (string, error) {
+		httpjson.ClearRetryAfter(sinkCtx) // 本轮的限流建议只属于本轮
+		actx, cancel := context.WithTimeout(sinkCtx, 5*time.Second)
 		defer cancel()
-		return reg.resolve(actx, code)
+		id, err := reg.resolve(actx, code)
+		if err != nil {
+			// 排障:解析"卡住"时区分「一直404 等对方公告」与「网络不通」。
+			c.debug("解析未命中,窗口内重试", "base", reg.base, "attempt", attempt, "err", err)
+		}
+		return id, err
 	})
 	if err != nil {
 		return "", fmt.Errorf("解析: %w", err)
@@ -365,6 +415,17 @@ func (c *Client) buildCandidates(sock4, sock6 *net.UDPConn, mapped string) *cand
 		}
 	}
 	return ci
+}
+
+// debugCandidates 排障:候选交换后打双方候选摘要——「为何没直连」的第一
+// 现场(本端/对端各有几条 v4/v6 公网与 LAN 候选、有无端口映射)。
+// 地址本身不落日志(对端网络拓扑属隐私,计数已够判退化路径)。
+func (c *Client) debugCandidates(own, peer *candInfo) {
+	c.debug("候选交换完成",
+		"own_v4", len(own.UDPLAN), "own_pub4", own.UDPPublic != "", "own_mapped", own.UDPMapped != "",
+		"own_v6", len(own.UDPLAN6), "own_pub6", own.UDPPublic6 != "",
+		"peer_v4", len(peer.UDPLAN), "peer_pub4", peer.UDPPublic != "",
+		"peer_v6", len(peer.UDPLAN6), "peer_pub6", peer.UDPPublic6 != "")
 }
 
 // establish 传输承载建立(双角色状态机):
@@ -754,7 +815,7 @@ func (c *Client) Send(paths []string, code string) (string, error) {
 // sendChannel 信道段(公告/配对就绪后):接入→协商→PAKE→候选→承载→传输。
 // 配对码模式以兑换到的 secret 为 code 复用本段——数据面零协议分支。
 func (c *Client) sendChannel(paths []string, code string) (string, error) {
-	ch, err := joinChannel(c.opt.Registry, code, c.id, 10*time.Minute)
+	ch, err := joinChannel(c.log, c.opt.Registry, code, c.id, 10*time.Minute)
 	if err != nil {
 		return "", err
 	}
@@ -763,6 +824,7 @@ func (c *Client) sendChannel(paths []string, code string) (string, error) {
 	if err := negotiateVersion(ch); err != nil {
 		return code, err
 	}
+	c.debug("协议版本协商通过", "proto", protoVersion)
 	c.log.Info("对端已接入,开始 PAKE")
 
 	session, err := runPake([]byte(code), true, ch.exchange())
@@ -785,6 +847,7 @@ func (c *Client) sendChannel(paths []string, code string) (string, error) {
 		_ = sock6.Close()
 		return code, err
 	}
+	c.debugCandidates(own, peer)
 
 	sw := &xswap{}
 	x, via, err := c.establish(sw, sock4, sock6, mapped, session, cert, peer, true, ch, c.opt.Registry)
@@ -833,7 +896,7 @@ func (c *Client) receiveFrom(regBase, code, dir, expectedPeer string) ([]string,
 	d := c.setupNode(reg)
 	defer d()
 
-	ch, err := joinChannel(regBase, code, c.id, 10*time.Minute)
+	ch, err := joinChannel(c.log, regBase, code, c.id, 10*time.Minute)
 	if err != nil {
 		return nil, err
 	}
@@ -845,6 +908,7 @@ func (c *Client) receiveFrom(regBase, code, dir, expectedPeer string) ([]string,
 	if err := negotiateVersion(ch); err != nil {
 		return nil, err
 	}
+	c.debug("协议版本协商通过", "proto", protoVersion)
 	c.log.Info("已配对且身份核对通过,开始 PAKE")
 
 	session, err := runPake([]byte(code), false, ch.exchange())
@@ -866,6 +930,7 @@ func (c *Client) receiveFrom(regBase, code, dir, expectedPeer string) ([]string,
 		_ = sock6.Close()
 		return nil, err
 	}
+	c.debugCandidates(own, peer)
 
 	sw := &xswap{}
 	x, via, err := c.establish(sw, sock4, sock6, mapped, session, cert, peer, false, ch, regBase)
@@ -914,3 +979,12 @@ func (discardHandler) Enabled(_ context.Context, _ slog.Level) bool  { return fa
 func (discardHandler) Handle(_ context.Context, _ slog.Record) error { return nil }
 func (h discardHandler) WithAttrs([]slog.Attr) slog.Handler          { return h }
 func (h discardHandler) WithGroup(string) slog.Handler               { return h }
+
+// debug 排障日志(Debug 级,--log-level debug 才可见)。c.log 可能为 nil
+// (零值 Client 见单测,如 var c Client 直调 resolveRetry),此时丢弃——
+// 新增排障打点统一走这里,不必每次判空。
+func (c *Client) debug(msg string, args ...any) {
+	if c.log != nil {
+		c.log.Debug(msg, args...)
+	}
+}

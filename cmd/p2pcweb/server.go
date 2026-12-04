@@ -6,11 +6,9 @@ package main
 
 import (
 	"archive/zip"
-	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"embed"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -25,6 +23,7 @@ import (
 
 	"github.com/oekit/concurrency/timewheel"
 	"github.com/oekit/core/version"
+	"github.com/oekit/pkg/stringx"
 	"github.com/pigeonbox/p2p/internal/client"
 )
 
@@ -247,12 +246,10 @@ func toShareJSON(s share) shareJSON {
 	}
 }
 
+// newToken 32 字符 hex 令牌(16 字节随机;oekit/pkg/stringx.RandomToken 单源,
+// 安全令牌不降级——熵源失败显式上抛)。
 func newToken() (string, error) {
-	b := make([]byte, 16)
-	if _, err := rand.Read(b); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(b), nil
+	return stringx.RandomToken(16, stringx.TokenHex)
 }
 
 // secureEqual 恒时比较(先双侧 SHA-256 定长化,消除长度侧信道;与
