@@ -62,25 +62,27 @@
   `TestNoVersionCompatSneaksBack`（负对照：把区间协商加回来必红）+
   `internal/interop` 同版必通/异版必拒两格。
 
-② 打包钉版与列车脱钩（待列车编排实施）。五处钉版点位与目标动作：
+② 打包钉版与列车脱钩（**已实施**，2026-12-05 核对）。钉版点位与实际状态：
 
-| 点位 | 现状 | 目标 |
+| 点位 | 原目标 | 实际状态（2026-12-05 核对） |
 |---|---|---|
-| server `.p2pc-version` / Dockerfile `ARG P2PC_VERSION` | 每列车随 bump 矩阵自动动 | 冻结在 v0.7.0；仅 p2p 出安全/相关 bug 修复时手动 bump |
-| fnos `DEPS.env P2PC_REF`（+sha256 校验） | 同上 | 同上 |
+| server `.p2pc-version` / Dockerfile `ARG P2PC_VERSION` | 冻结在 v0.7.0；仅 p2p 出安全/相关 bug 修复时手动 bump | **点位已退休**（3.0.0 起 server 镜像不再随包 p2pc） |
+| fnos `DEPS.env P2PC_REF`（+sha256 校验） | 同上 | 已脱钩：**冻结在 v0.10.0**（自列车 6.10.0 起）；仅显式 `--set p2pc_ref=` 手动 bump |
 | qnap `P2PC_REF` | 同上 | 同上 |
 | openwrt `P2PC_REF` | 同上 | 同上 |
-| desktop sidecar（CI 按 triple 拉 + bundle.externalBin） | 随列车同升 | 同上 |
+| desktop sidecar（CI 按 triple 拉 + bundle.externalBin） | 同上 | **点位已退休**（3.0.0 起 desktop 不再随包 p2pc sidecar） |
 
 实施要点：列车编排器（hub `release/train.yaml` + trainctl）把上述点位从自动 bump 矩阵移出，保留手动 bump 通道；sha256 校验、缺省优雅降级机制一律不动；`make train-verify` 对钉版一致性的断言保留（防幽灵版本的守卫仍需钉版点自洽）。收益：直传维护模式下 p2p 不再绑架列车节奏；过渡期互操作由 ① 保障。
 
-**Phase 3（v3.0.0 主波；细案见 hub `docs/specs/2026-10-16-two-app-split-design.md`，决策点 D1-D4 待拍板）**
+**Phase 3（已随 3.0.0 实施；细案见 hub `docs/specs/2026-10-16-two-app-split-design.md`，D1-D4 均已裁决）**
 两应用终态分拆（原 2.0.0 窗口已随 v2.0.1 发运，破坏性拆除顺延至下一主版本）：Box 侧整体拆除直传编排层——p2px supervisor / admin 8 直传端点 / MCP 4 工具 / CLI 5 子命令 / P2pTransfer 直传控制台 / SystemConfig `direct` 段 / 随包钉版 / desktop sidecar；联邦面与 p2pd 原样留守。**桥方向翻转**：不再是 Box 内嵌编排 p2pc，而是 Beam 作 Box 的 API 客户端——p2pcweb「投递到柜」（收件经 Box 公开 API 建分享拿取件码），Box 零 Beam 代码。Wave A 非破坏项（投递到柜 / NAS 内嵌 Beam 客户端 / desktop sidecar 冻结 / docs）随 2.0.x 列车先行。
+
+**实施状态（2026-12-05 核对）**：3.0.0 起 admin 直传端点 / MCP 直传工具 / `pb` 直传子命令 / `P2pTransfer` 控制台 / `p2p.direct` 段均已退役（NAS 三仓仍随带内嵌 Beam，入口 `/beam`；「投递到柜」随 v0.8.0 发货）。D1=NAS 继续随带（内嵌形态）、D2=desktop sidecar 摘除、D3=删而非「探测存活才暴露」、D4=repo 不改名（Wave C 缓）。
 
 ## 品牌约定
 
 - 品牌名 **PigeonBeam**，中文 **信鸽直传**（2026-10-16 选定）。`PigeonDrop` 已否决——pigeon drop 是知名诈骗手法名称（警方公告通用术语），检索污染严重。
-- **二进制名与协议名不改**：`p2pc` / `p2pc-web` / `p2pd` / wire v4 维持原名，打包钉版（`P2PC_REF` / `.p2pc-version` / triple 资产名）与既有文档不破坏。
+- **二进制名与协议名不改**：`p2pc` / `p2pc-web` / `p2pd` 维持原名；协议名 `wire` 不变（线上版本自 7.0.0 起为 v5），打包钉版（`P2PC_REF` / `.p2pc-version` / triple 资产名）与既有文档不破坏。
 - UI 呈现：p2pc-web 标题「PigeonBeam 信鸽直传」，副署 PigeonBox 生态；仓库名 `pigeonbox/p2p` 暂不改（Phase 3 后再评估）。
 
 ## 直传维护模式的本次豁免范围（p2p#51）
