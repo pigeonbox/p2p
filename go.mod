@@ -7,10 +7,10 @@ toolchain go1.27.4
 require (
 	github.com/gorilla/websocket v1.5.4-0.20250319132907-e064f32e3674
 	github.com/klauspost/compress v1.20.5
-	github.com/oekit/concurrency v0.43.0
-	github.com/oekit/core v0.21.0
-	github.com/oekit/network v0.14.1
-	github.com/oekit/pkg v0.69.0
+	github.com/oekit/concurrency v0.44.1
+	github.com/oekit/core v0.23.0
+	github.com/oekit/network v0.15.0
+	github.com/oekit/pkg v0.74.1
 	github.com/prometheus/client_golang v1.25.0
 	github.com/quic-go/quic-go v0.66.0
 	github.com/schollz/pake/v3 v3.2.1
@@ -28,7 +28,7 @@ require (
 	github.com/fsnotify/fsnotify v1.10.1 // indirect
 	github.com/go-viper/mapstructure/v2 v2.5.0 // indirect
 	github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 // indirect
-	github.com/oekit/logx v0.14.0 // indirect
+	github.com/oekit/logx v0.15.0 // indirect
 	github.com/pandatix/go-abnf v0.5.5 // indirect
 	github.com/pelletier/go-toml/v2 v2.4.3 // indirect
 	github.com/prometheus/client_model v0.6.3 // indirect
