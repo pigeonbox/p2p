@@ -18,6 +18,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/oagentkit/runtime/progress"
 	"github.com/oekit/concurrency/async"
 
 	"github.com/pigeonbox/p2p/internal/client"
@@ -71,40 +72,51 @@ type Manager struct {
 	donePaths   []string // 全部落盘路径
 	cleanup     func()
 
-	subMu sync.Mutex
-	subs  map[chan Event]struct{}
+	// bus 事件总线（oagentkit/runtime/progress，2026-12-09 收编手搓实现）：
+	// 泛型发布订阅，每订阅者 64 缓冲、满则丢弃、发布永不阻塞——与原手搓
+	// map+select 语义逐字一致，且 Dropped() 让「慢消费者丢行」从不可见变可观测。
+	// unsubs 记录每条订阅通道的退订函数（progress.Bus.Subscribe 的 ctx 取消态
+	// 退订不够用：本处订阅恒用 Background，退订必须显式调 cancel）。
+	bus    *progress.Bus[Event]
+	unsubs map[<-chan Event]func()
+
+	subMu sync.Mutex // 只保护 unsubs 的增删；Bus 自身并发安全
 }
 
-func NewManager() *Manager { return &Manager{subs: make(map[chan Event]struct{})} }
+func NewManager() *Manager {
+	return &Manager{
+		bus:    progress.NewBus[Event](),
+		unsubs: make(map[<-chan Event]func()),
+	}
+}
 
 func (m *Manager) Busy() bool   { m.mu.Lock(); defer m.mu.Unlock(); return m.running }
 func (m *Manager) Role() string { m.mu.Lock(); defer m.mu.Unlock(); return m.role }
 func (m *Manager) Code() string { m.mu.Lock(); defer m.mu.Unlock(); return m.code }
 
+// Dropped 事件总线的累计丢弃数（慢消费者导致的 Event 丢失量，SSE 面可观测）。
+func (m *Manager) Dropped() int64 { return m.bus.Dropped() }
+
 // Subscribe 订阅事件流。通道缓冲 64，慢消费者丢行不阻塞传输。
-func (m *Manager) Subscribe() chan Event {
-	ch := make(chan Event, 64)
+func (m *Manager) Subscribe() <-chan Event {
+	ch, cancel := m.bus.Subscribe(context.Background())
 	m.subMu.Lock()
-	m.subs[ch] = struct{}{}
+	m.unsubs[ch] = cancel
 	m.subMu.Unlock()
 	return ch
 }
 
-func (m *Manager) Unsubscribe(ch chan Event) {
+func (m *Manager) Unsubscribe(ch <-chan Event) {
 	m.subMu.Lock()
-	delete(m.subs, ch)
+	if cancel, ok := m.unsubs[ch]; ok {
+		cancel()
+		delete(m.unsubs, ch)
+	}
 	m.subMu.Unlock()
 }
 
 func (m *Manager) broadcast(ev Event) {
-	m.subMu.Lock()
-	defer m.subMu.Unlock()
-	for ch := range m.subs {
-		select {
-		case ch <- ev:
-		default:
-		}
-	}
+	m.bus.Publish(ev)
 }
 
 // Start 拉起传输子进程。kind=send|recv；cleanup 在进程退出后执行（临时文件清理）。

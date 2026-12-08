@@ -175,3 +175,18 @@ func TestApprovePairRequiresPendingRequest(t *testing.T) {
 		t.Fatalf("expired 后 ApprovePair 应被拒")
 	}
 }
+
+// TestManagerBusDroppedObservable 收编 oagentkit/runtime/progress.Bus 后，
+// 慢消费者积压超 64 缓冲不阻塞发布且 Dropped() 可观测计数 > 0。
+func TestManagerBusDroppedObservable(t *testing.T) {
+	m := NewManager()
+	ch := m.Subscribe()
+	defer m.Unsubscribe(ch)
+
+	for i := 0; i < 80; i++ {
+		m.broadcast(Event{Type: "log", Line: "flood"})
+	}
+	if d := m.Dropped(); d <= 0 {
+		t.Fatalf("期望慢消费者丢弃计数 > 0，实得 %d", d)
+	}
+}
