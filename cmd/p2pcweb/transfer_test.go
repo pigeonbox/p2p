@@ -126,3 +126,52 @@ func TestPipeProgressRouting(t *testing.T) {
 	case <-time.After(150 * time.Millisecond):
 	}
 }
+
+type nopWriteCloser struct{ bytes.Buffer }
+
+func (*nopWriteCloser) Close() error { return nil }
+
+// TestApprovePairRequiresPendingRequest 连续两次 ApprovePair、其间只有一个请求 ⇒
+// 第二次被拒，且后续新请求仍需新的裁决（p2p#81）。
+func TestApprovePairRequiresPendingRequest(t *testing.T) {
+	m := NewManager()
+	buf := &nopWriteCloser{}
+	m.mu.Lock()
+	m.running = true
+	m.stdin = buf
+	m.mu.Unlock()
+
+	// 无待裁决请求时必须拒绝，不向 stdin 写入多余裁决行
+	if err := m.ApprovePair(true); err == nil {
+		t.Fatalf("无待裁决请求时 ApprovePair 应返回错误")
+	}
+	if buf.Len() != 0 {
+		t.Fatalf("被拒后不应向 stdin 写入任何内容, got %q", buf.String())
+	}
+
+	// 收到第一条 PAIR-REQUEST → 首次 ApprovePair 成功，紧接第二次被拒
+	m.pipe(strings.NewReader("P2PCWEB-PAIR-REQUEST nodeA DeviceA\n"))
+	if err := m.ApprovePair(true); err != nil {
+		t.Fatalf("首个请求 ApprovePair 应成功: %v", err)
+	}
+	if err := m.ApprovePair(true); err == nil {
+		t.Fatalf("同一请求第二次 ApprovePair（双击）应被拒")
+	}
+	if buf.String() != "y\n" {
+		t.Fatalf("stdin 应只收到一行 y\\n, got %q", buf.String())
+	}
+
+	// 后续新请求到来后仍需独立裁决
+	m.pipe(strings.NewReader("P2PCWEB-PAIR-REQUEST nodeB DeviceB\n"))
+	if err := m.ApprovePair(false); err != nil {
+		t.Fatalf("第二个请求 ApprovePair(false) 应成功: %v", err)
+	}
+	if buf.String() != "y\nn\n" {
+		t.Fatalf("stdin 应按序收到 y\\nn\\n, got %q", buf.String())
+	}
+	// 请求已过期/拒绝时清除 pending 状态，不再放行迟到裁决
+	m.pipe(strings.NewReader("P2PCWEB-PAIR-REQUEST nodeC DeviceC\nP2PCWEB-PAIR-STATE expired\n"))
+	if err := m.ApprovePair(true); err == nil {
+		t.Fatalf("expired 后 ApprovePair 应被拒")
+	}
+}

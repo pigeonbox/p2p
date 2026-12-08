@@ -139,7 +139,7 @@ func main() {
 		}
 	}
 
-	// 加密中继（M3 打洞兜底;默认关）。
+	// 加密中继（M3 打洞兜底;默认开）。
 	if cfg.Relay.Enabled {
 		ln, err := net.Listen("tcp", fmt.Sprintf(":%d", cfg.Relay.Port))
 		if err != nil {

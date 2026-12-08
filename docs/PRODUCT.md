@@ -22,7 +22,7 @@
 | 模型 | 双方在线·配对·会话式 | 异步投递·口令取件 |
 | 集成 | 可选：装了才有，缺省优雅降级 | 主产品 |
 
-现状集成点（Phase 2 前全部保留）：core `p2px` supervisor（管理台直发/收件入柜）、server 镜像 `.p2pc-version` 随包、fnos/qnap/openwrt `P2PC_REF` 随包、desktop sidecar（bundle.externalBin）、MCP 七直传工具、`pb` CLI p2p 九子命令。
+现状集成点（Phase 3 已随 3.0.0 落地）：fnos/qnap/openwrt `P2PC_REF` 随包（应用内嵌 Beam 入口）与 `pb` CLI 的联邦四子命令（`peers` / `invites` / `accept` / `push`）；server 镜像随包 `.p2pc-version`、desktop sidecar、core `p2px` supervisor、admin 直传端点及 MCP 直传工具均已退役。
 
 ## 直传维护模式（冻结新特性）
 

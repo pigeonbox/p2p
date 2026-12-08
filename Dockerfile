@@ -5,7 +5,7 @@
 # GOPROXY 可用 --build-arg GOPROXY=... 覆盖(默认国内加速;海外 CI 传空走默认)。
 
 # ========== Stage 1: 构建 p2pd ==========
-FROM golang:1.26-alpine AS builder
+FROM golang:1.27-alpine AS builder
 
 ARG GOPROXY=https://goproxy.cn,direct
 ENV GOPROXY=${GOPROXY}
@@ -53,15 +53,22 @@ COPY --from=builder /out/p2pd ./
 COPY --from=builder /out/p2pc ./
 # 随镜像携带默认配置:裸 docker run 开箱可用;生产经 env/compose 覆盖。
 COPY configs/config.yaml ./configs/config.yaml
+COPY healthcheck.sh /app/healthcheck.sh
 
-RUN mkdir -p data && chown -R app:app /app
+RUN chmod 0755 /app/healthcheck.sh && mkdir -p data && chown -R app:app /app
 
 USER app
 
-EXPOSE 12346 12347/udp 12347
+# 构建期默认端口（与 configs/config.yaml server.port 一致，由 CI 门禁校验）。
+# 运行期监听端口可由 PB_P2P_SERVER_PORT / --config / CONFIG_PATH 覆盖；
+# UDP 地址反射器与 HTTP/WS 共用 server.port，中继走 TCP 12347（无 UDP 中继）。
+ARG PB_P2P_DEFAULT_PORT=12346
+ENV PB_P2P_DEFAULT_PORT=${PB_P2P_DEFAULT_PORT}
 
-# wget --spider 发 HEAD,/health 未注册 HEAD 恒 404 → 健康检查永不通过,须显式 GET
+EXPOSE ${PB_P2P_DEFAULT_PORT} ${PB_P2P_DEFAULT_PORT}/udp 12347
+
+# HEALTHCHECK 经脚本解析实际监听端口；禁止在 Dockerfile 写死端口字面量。
 HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
-    CMD wget -q -O /dev/null http://localhost:12346/health || exit 1
+    CMD ["/app/healthcheck.sh"]
 
 CMD ["./p2pd"]

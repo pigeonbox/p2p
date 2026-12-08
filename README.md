@@ -3,7 +3,7 @@
 [![CI](https://github.com/pigeonbox/p2p/actions/workflows/ci.yml/badge.svg)](https://github.com/pigeonbox/p2p/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/tag/pigeonbox/p2p?label=release)](https://github.com/pigeonbox/p2p/releases)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue)](./LICENSE)
-[![Go](https://img.shields.io/badge/Go-1.26-00ADD8?logo=go&logoColor=white)](https://go.dev)
+[![Go](https://img.shields.io/badge/Go-1.27-00ADD8?logo=go&logoColor=white)](https://go.dev)
 
 **PigeonBox 生态的设备直传独立应用**：任意两台设备之间端到端直传文件——口令即身份（PAKE）、无需账号、无需同网段，UDP 打洞优先、失败自动回落加密中继，QUIC 多流 + 断点续传 + sha256 校验。可完全独立使用；也可作为 [PigeonBox](https://github.com/pigeonbox/pigeonbox)（文件快递柜）的可选直传组件——装了就多一份设备直传能力，不装自动降级，主产品零依赖。
 
@@ -97,24 +97,23 @@ make smoke                          # 冒烟:注册/公告/解析/信令/直传�
 | 安全运营加固 + 传输协议 v3 | XFF 末段取 IP（可信反代网段）、resolve per-hash 限流（单口令枚举闸）、TLS 信令、公告快照持久化（重启消除失联窗口）、原生 fuzz×6；协议 v3=配对后显式版本协商（不一致给可读错误而非密码学报错）+ QUIC 大文件多流并行（每流独立派生密钥） | ✅ v0.5 |
 | **传输协议 v4（破坏性）** | 多文件 manifest 流（逐文件授权/部分接受/目录白名单消毒/zstd 压缩/单遍哈希）、IPv6 双栈、PCP·NAT-PMP·UPnP 端口映射、先通后优（中继先行+后台打洞升级直连）、DNS SRV 多注册中心+rendezvous 分片、中继默认开；**双端（p2pc/desktop）须同版** | ✅ v0.6 |
 | p2pc `--json` 事件流 | NDJSON 单行事件（code/done/error），供程序调用方解析；形态锁单测；缺省纯文本输出不变 | ✅ v0.6.3 |
-| **区间版本协商（N-1 兼容窗口）** | 协商帧 `{proto,floor}`：agreed=min(双方 proto) 且不低于双方 floor，高版本端降级；v4 线上帧逐字节不变；wire 破坏性变更自此必须带 N-1 双格式实现（见 docs/PRODUCT.md） | ✅ v0.7.1 |
+| ~~区间版本协商（N-1 兼容窗口）~~ | 2026-11-30 随协议 v5 废止（见 docs/PRODUCT.md）；协议协商已回归严格等值，异版对端直接返回可读版本错误 | 已废止（v5 起） |
+| **传输协议 v5（破坏性）** | 多文件 manifest 分片发送（解除单帧 1MB 与文件数耦合）；删除全部历史版本兼容逻辑，协商回归严格等值——**双端须同为 v5**（独立发布的 v0.13.0+ 为 v5，v4 存量随包不互通） | ✅ v0.13.0 |
 | **投递到柜（PigeonBox 桥）** | p2pc-web 接收完成后经 Box 公开 API（`/share/file/` + X-API-Key）转存为快递柜分享换取 6 位取件码；配置文件柜地址+API Key 即用，Box 侧零改动（Wave A1，见 docs/PRODUCT.md） | ✅ v0.8.0 |
 
 非目标：内容 DHT 去中心化、离线传输、文件中转存储。
 
 ## 网页模式（p2pc-web）
 
-面向无 webkit2gtk-4.1 的老底座桌面（统信 UOS V20 全系 / 银河麒麟 V10 SP1 等）的浏览器版客户端：单个纯静态二进制，本机起回环 HTTP 服务，浏览器即界面——设备直传收发（拖放上传/大字口令一键复制/传输进度与速度实时可视化/经中继·直连标识）、浏览器直下链接分享、文件柜快捷入口（内置 p2p，与 p2pc 同协议，破坏性变更双端须同版——当前为协议 v4）。
+面向无 webkit2gtk-4.1 的老底座桌面（统信 UOS V20 全系 / 银河麒麟 V10 SP1 等）的浏览器版客户端：单个纯静态二进制，本机起回环 HTTP 服务，浏览器即界面——设备直传收发（拖放上传/大字口令一键复制/传输进度与速度实时可视化/经中继·直连标识）、浏览器直下链接分享、文件柜快捷入口（内置 p2p，与 p2pc 同协议，破坏性变更双端须同版——当前为协议 v5）。
 
 安全：启动生成随机令牌，但**日志/URL 不打印长期令牌**——启动输出只有不含凭据的界面地址 + 60 秒有效、用后即焚的一次性配对码；浏览器用配对码换 HttpOnly/SameSite=Strict 会话 Cookie（长期令牌也可经 `--token-file` 在页面的登录表单中输入）。回环部署校验 Host 头防 DNS rebinding；上传流式落临时目录（保留原始文件名给对端），传输完即清理。六平台二进制随 Release 发布（资产名 `p2pc-web-<triple>`）。
 
 ### 分发面（p2pc 随包渠道）
 
-除本仓 Release 的独立二进制外，p2pc 还经以下渠道随包分发（版本均随发布列车对齐）：
+除本仓 Release 的独立二进制外，p2pc 还经以下渠道随包分发（版本经发布列车手动钉版管理，server 镜像与 desktop 客户端自 3.0.0 起不再随包 p2pc）：
 
-- **server 镜像**：Dockerfile 按架构内置 `/app/p2pc`（版本真相源为 server 仓 `.p2pc-version`，构建参数 `P2PC_VERSION` 缺省=优雅降级）；
-- **fnos / qnap / openwrt 安装包**：各自随包 p2pc 二进制，应用内开箱可用；
-- **core `p2px` supervisor**：standalone 部署模式下由 core 进程内调度（spawn p2pc 子进程做数据面），管理面 `/admin/p2p/*` 六端点（contracts `AdminP2PService`）。
+- **fnos / qnap / openwrt 安装包**：各自随包 p2pc 二进制（应用内嵌 Beam 入口），开箱可用。
 
 ## 配置
 
@@ -271,7 +270,7 @@ make smoke                          # 冒烟:注册/公告/解析/信令/直传�
 - **信令信道准入**：WS 接入须持节点 Ed25519 签名（channel-join 负载）+ 有效租约；帧限 16KB、会话 TTL/空闲上限、单节点与全局配额——不存在匿名可占的房间。
 - **配对码信任模型（如实声明）**：4 位码只作「门牌号+门铃」——房间号与 PAKE 密码均为亮码方登记的 60bit secret，码猜中（枚举防线=claim per-IP 限流+拒绝即烧码+一次性发放+接受门）也拿不到数据面。但**注册中心持有 secret**，理论上可冒充任一端——这是服务端签发短码的固有代价（与文件柜取件码同构）；今天的 12 位口令模型里注册中心零知识、不可 MITM，对端到端信任要求最高的场景请继续使用口令直传。二期扩展点：SAS 校验（PAKE 会话密钥派生 4 位指纹，双方屏显口头比对）。
 - **中继默认开启**但非开放代理:配对须 PAKE 派生令牌,无令牌连接 60s 超时即断,另有等待槽/单 IP/带宽三重上限(先通后优:中继上起传,后台打洞成功后文件边界自动升级直连)。
-- **传输协议版本协商(v4)**:多文件 manifest 流(逐文件授权/部分接受/目录白名单消毒/zstd 压缩/单遍哈希);多注册中心按 rendezvous hashing 零协调分片,失败顺延。
+- **传输协议版本校验（v5）**：配对后 PAKE 前双方严格等值比对协议版本，不一致给出可读错误而非密码学报错；支持多文件分片 manifest 流（逐文件授权/部分接受/目录白名单消毒/zstd 压缩/单遍哈希）；多注册中心按 rendezvous hashing 零协调分片，失败顺延。
 
 ## 生态导航
 

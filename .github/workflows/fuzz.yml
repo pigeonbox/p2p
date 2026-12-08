@@ -12,6 +12,7 @@ permissions:
 jobs:
   fuzz:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     env:
       # 显式 auto：覆盖 setup-go v7 强制的 GOTOOLCHAIN=local ⇒ 将来 go.mod 的
       # toolchain 地板再抬时，Go 能自动拉取而不是构建失败（2026-10-26 实测：
