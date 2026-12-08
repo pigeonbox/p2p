@@ -59,16 +59,17 @@ type Event struct {
 
 // Manager 单会话传输管理器。
 type Manager struct {
-	mu        sync.Mutex
-	cmd       *exec.Cmd
-	stdin     io.WriteCloser // 配对子进程裁决管道(非配对模式为 nil)
-	running   bool
-	role      string // send | recv | send-pair | recv-pair
-	code      string
-	logLevel  string   // 传输子进程日志级别(透传 --log-level;空=不传,子进程走缺省/env)
-	donePath  string   // 首个落盘路径（兼容字段）
-	donePaths []string // 全部落盘路径
-	cleanup   func()
+	mu          sync.Mutex
+	cmd         *exec.Cmd
+	stdin       io.WriteCloser // 配对子进程裁决管道(非配对模式为 nil)
+	running     bool
+	pairPending bool   // 是否有未决 PAIR-REQUEST 待网页裁决（p2p#81）
+	role        string // send | recv | send-pair | recv-pair
+	code        string
+	logLevel    string   // 传输子进程日志级别(透传 --log-level;空=不传,子进程走缺省/env)
+	donePath    string   // 首个落盘路径（兼容字段）
+	donePaths   []string // 全部落盘路径
+	cleanup     func()
 
 	subMu sync.Mutex
 	subs  map[chan Event]struct{}
@@ -167,8 +168,8 @@ func (m *Manager) Start(kind, registry, code, path, outDir, relay string, noPunc
 	if isPair {
 		startCode = "" // 配对码由子进程铸出后经 PAIR-CODE 标记行回传
 	}
-	m.cmd, m.stdin, m.running, m.role, m.code, m.donePath, m.donePaths, m.cleanup =
-		cmd, stdin, true, kind, startCode, "", nil, cleanup
+	m.cmd, m.stdin, m.running, m.pairPending, m.role, m.code, m.donePath, m.donePaths, m.cleanup =
+		cmd, stdin, true, false, kind, startCode, "", nil, cleanup
 	m.mu.Unlock()
 
 	if !isPair {
@@ -220,10 +221,18 @@ func (m *Manager) pipe(r io.Reader) {
 			continue
 		}
 		if from, name, ok := parsePairRequestLine(line); ok {
+			m.mu.Lock()
+			m.pairPending = true
+			m.mu.Unlock()
 			m.broadcast(Event{Type: "pair_request", From: from, Name: name})
 			continue
 		}
 		if state, ok := parsePairStateLine(line); ok {
+			if state == "denied" || state == "expired" {
+				m.mu.Lock()
+				m.pairPending = false
+				m.mu.Unlock()
+			}
 			m.broadcast(Event{Type: "pair_state", Line: state})
 			continue
 		}
@@ -240,12 +249,15 @@ func (m *Manager) setPairCode(code string, ttl int64) {
 }
 
 // ApprovePair 转发网页裁决到配对子进程（stdin 单行协议:y/n）。
+// 仅当存在未决 PAIR-REQUEST 时放行并消费待裁决状态，防止双击或无请求时向管道写入
+// 多余裁决行错配到下一个敲门请求（p2p#81）。
 func (m *Manager) ApprovePair(accept bool) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if !m.running || m.stdin == nil {
+	if !m.running || m.stdin == nil || !m.pairPending {
 		return errors.New("当前无待裁决的配对请求")
 	}
+	m.pairPending = false
 	ans := "n\n"
 	if accept {
 		ans = "y\n"
@@ -338,7 +350,7 @@ func (m *Manager) wait() {
 	cleanup := m.cleanup
 	path := m.donePath
 	paths := m.donePaths
-	m.running, m.role, m.code, m.donePath, m.donePaths, m.cleanup = false, "", "", "", nil, nil
+	m.running, m.pairPending, m.role, m.code, m.donePath, m.donePaths, m.cleanup = false, false, "", "", "", nil, nil
 	if m.stdin != nil {
 		_ = m.stdin.Close() // Wait 后子进程已退出,管道收尾(幂等)
 		m.stdin = nil
@@ -442,13 +454,15 @@ func runTransferChild(o *options) int {
 		fmt.Println(doneMarker + " " + strings.Join(files, "\x1f"))
 	case "recv-pair-creator":
 		// 反向亮码收件:本端铸 4 位码等待对方敲码推送,接受门在本端(stdin 裁决)。
+		// 全程复用单个 bufio.Reader（与 send-pair 一致，p2p#81），避免单请求新建 reader
+		// 吞掉预读缓冲导致后续裁决错位。
+		rd := bufio.NewReader(os.Stdin)
 		files, err := c.ReceivePairedAsCreator(o.outDir, client.PairCallbacks{
 			OnCode: func(code string, ttl time.Duration) {
 				fmt.Printf("%s %s %d\n", pairCodeMarker, code, int64(ttl/time.Second))
 			},
 			OnRequest: func(req client.PairRequestView) bool {
 				fmt.Printf("%s %s %s\n", pairRequestMarker, req.NodeID, compactMarkerArg(req.Name))
-				rd := bufio.NewReader(os.Stdin)
 				line, rerr := rd.ReadString('\n')
 				if rerr != nil {
 					return false // stdin 断(父进程退出/kill)=放弃

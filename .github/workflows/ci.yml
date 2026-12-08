@@ -9,6 +9,7 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     env:
       # 显式 auto：覆盖 setup-go v7 强制的 GOTOOLCHAIN=local ⇒ 将来 go.mod 的
       # toolchain 地板再抬时，Go 能自动拉取而不是构建失败（2026-10-26 实测：
@@ -26,6 +27,12 @@ jobs:
       # train-advance 回调/资产完整性校验被改掉即红。
       - name: Release workflow 自愈校验
         run: bash scripts/check-release-workflow.sh
+      # Dockerfile Go 地板 & HEALTHCHECK/EXPOSE 一致性门禁（p2p#76 / p2p#77）。
+      - name: Dockerfile 门禁校验
+        run: bash scripts/check-healthcheck-port.sh
+      # 验证 Dockerfile 可在 HEAD 构建（p2p#76：拦截 golang 基础镜像滞后于 go.mod 的漂移）。
+      - name: Docker build 校验
+        run: docker build --target builder --build-arg GOPROXY=https://proxy.golang.org,direct .
       # gofmt 门禁（2026-10-22 补）：此前 core/server/p2p/contracts 四个 Go 仓的
       # CI 都没有 gofmt 步，.golangci.yml 也没开 gofmt linter —— 格式漂移无人拦
       # （core 仓 HEAD 上就压着 19 个漂移文件）。**发现即红，修法是 gofmt -w**，

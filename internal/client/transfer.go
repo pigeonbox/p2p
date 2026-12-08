@@ -118,11 +118,52 @@ type segMsg struct {
 
 var errPeerAborted = errors.New("对端中止传输")
 
+// maxZstdDecodeBytes 单帧 zstd 解压明文上限（p2p#78）：发送侧单块明文为
+// compressedChunkSize（256 KiB），留 8x 余量至 2 MiB，同时防高压缩比帧
+// 触发单帧数百 MB 内存峰值或越界落盘。
+const maxZstdDecodeBytes = 2 << 20
+
 // zstd 编解码器:EncodeAll/DecodeAll 无状态,进程级复用且并发安全。
 var (
 	zEnc, _ = zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1), zstd.WithEncoderLevel(zstd.SpeedFastest))
-	zDec, _ = zstd.NewReader(nil, zstd.WithDecoderConcurrency(1))
+	zDec, _ = zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(maxZstdDecodeBytes))
 )
+
+// decodeChunk 对收到的 chunk 帧做可选 zstd 解压并检查剩余字节上限（p2p#78）。
+// 双重防线：解码器 WithDecoderMaxMemory 截断百 MB 级解压炸弹；remaining 检查
+// 确保单帧绝不越界写入磁盘或超出文件/段声明长度。
+func decodeChunk(chunk []byte, compress bool, remaining int64) ([]byte, error) {
+	if compress {
+		plain, err := zDec.DecodeAll(chunk, nil)
+		if err != nil {
+			return nil, fmt.Errorf("chunk 解压: %w", err)
+		}
+		chunk = plain
+	}
+	if int64(len(chunk)) > remaining {
+		return nil, fmt.Errorf("chunk 越界: 明文 %d 字节超过剩余 %d 字节", len(chunk), remaining)
+	}
+	return chunk, nil
+}
+
+// hashFileSHA256 流式计算文件 sha256 并校验文件确为 expectSize 字节。
+func hashFileSHA256(filePath string, expectSize int64) (string, error) {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = f.Close() }()
+	h := sha256.New()
+	n, err := io.CopyN(h, f, expectSize)
+	if err != nil || n != expectSize {
+		return "", fmt.Errorf("大小不符或读取失败: %w", err)
+	}
+	var extra [1]byte
+	if rn, rerr := f.Read(extra[:]); rn != 0 || !errors.Is(rerr, io.EOF) {
+		return "", errors.New("文件大于预期")
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
 
 // transferOpts 传输选项(manifest 宣告,双方按此执行)。
 type transferOpts struct {
@@ -713,8 +754,22 @@ func recvOneFileMeta(x *xport, dir string, e manifestEntry, opts transferOpts, g
 	if resume {
 		if fi, err := os.Stat(work); err == nil && !fi.IsDir() && fi.Size() <= meta.Size {
 			offset = fi.Size()
-		} else if fi, err := os.Stat(out); err == nil && !fi.IsDir() && fi.Size() == meta.Size {
-			offset = fi.Size() // 已完整（改名前的历史残留场景）：零传输快进
+		} else if fi, err := os.Stat(out); err == nil && !fi.IsDir() && fi.Size() == meta.Size && meta.SHA256 != "" {
+			// 已完整（改名前的历史残留场景，p2p#80）：流式校验 out 整文件哈希，
+			// 匹配则直接发 offset=meta.Size + ack 零传输快进，不建 .part 也不覆盖 out；
+			// 哈希不符（同名不同内容）则回落 offset=0 全量重传。
+			if sum, serr := hashFileSHA256(out, meta.Size); serr == nil && sum == meta.SHA256 {
+				rd, _ := json.Marshal(readyMsg{Offset: meta.Size})
+				if err := x.ctrl.WriteMsg(wire.MsgReady, rd); err != nil {
+					return "", fmt.Errorf("ready 发送: %w", err)
+				}
+				got.Add(meta.Size)
+				ab, _ := json.Marshal(fileAckMsg{ID: e.ID, OK: true})
+				if err := x.ctrl.WriteMsg(wire.MsgFileAck, ab); err != nil {
+					return "", err
+				}
+				return out, nil
+			}
 		}
 	}
 	f, err := os.OpenFile(work, os.O_CREATE|os.O_WRONLY, 0o600)
@@ -758,19 +813,17 @@ func recvOneFileMeta(x *xport, dir string, e manifestEntry, opts transferOpts, g
 
 	var gotNow int64
 	writeChunk := func(chunk []byte) error {
-		if opts.Compress {
-			plain, derr := zDec.DecodeAll(chunk, nil)
-			if derr != nil {
-				return fmt.Errorf("chunk 解压: %w", derr)
-			}
-			chunk = plain
+		remain := meta.Size - offset - gotNow
+		decoded, derr := decodeChunk(chunk, opts.Compress, remain)
+		if derr != nil {
+			return derr
 		}
-		if _, err := f.Write(chunk); err != nil {
+		if _, err := f.Write(decoded); err != nil {
 			return err
 		}
-		hasher.Write(chunk)
-		gotNow += int64(len(chunk))
-		got.Add(int64(len(chunk)))
+		hasher.Write(decoded)
+		gotNow += int64(len(decoded))
+		got.Add(int64(len(decoded)))
 		return nil
 	}
 
@@ -1104,21 +1157,15 @@ func recvSegment(c *wire.Conn, f *os.File, start, end int64, opts transferOpts, 
 		if msgType != wire.MsgChunk {
 			return fmt.Errorf("期望 chunk 帧,得到 type=%d", msgType)
 		}
-		if opts.Compress {
-			plain, derr := zDec.DecodeAll(body, nil)
-			if derr != nil {
-				return fmt.Errorf("chunk 解压: %w", derr)
-			}
-			body = plain
+		decoded, derr := decodeChunk(body, opts.Compress, end-pos)
+		if derr != nil {
+			return derr
 		}
-		if _, err := f.WriteAt(body, pos); err != nil {
+		if _, err := f.WriteAt(decoded, pos); err != nil {
 			return err
 		}
-		pos += int64(len(body))
-		got.Add(int64(len(body)))
-		if pos > end {
-			return fmt.Errorf("段越界: 已写 %d 超过边界 %d", pos, end)
-		}
+		pos += int64(len(decoded))
+		got.Add(int64(len(decoded)))
 	}
 	if pos != end {
 		return fmt.Errorf("段不完整: %d/%d 字节", pos-start, end-start)
