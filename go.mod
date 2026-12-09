@@ -8,10 +8,10 @@ require (
 	github.com/gorilla/websocket v1.5.4-0.20250319132907-e064f32e3674
 	github.com/klauspost/compress v1.20.5
 	github.com/oagentkit/runtime v0.14.1
-	github.com/oekit/concurrency v0.44.1
+	github.com/oekit/concurrency v0.45.0
 	github.com/oekit/core v0.23.0
 	github.com/oekit/network v0.15.0
-	github.com/oekit/pkg v0.75.0
+	github.com/oekit/pkg v0.76.0
 	github.com/prometheus/client_golang v1.25.0
 	github.com/quic-go/quic-go v0.66.0
 	github.com/schollz/pake/v3 v3.2.1
