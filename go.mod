@@ -11,7 +11,7 @@ require (
 	github.com/oekit/concurrency v0.44.1
 	github.com/oekit/core v0.23.0
 	github.com/oekit/network v0.15.0
-	github.com/oekit/pkg v0.74.1
+	github.com/oekit/pkg v0.75.0
 	github.com/prometheus/client_golang v1.25.0
 	github.com/quic-go/quic-go v0.66.0
 	github.com/schollz/pake/v3 v3.2.1
