@@ -61,6 +61,21 @@ var (
 	maxManifestFiles    = 10000
 )
 
+// ctrlWaitBudget **控制面**帧等待上限（2026-12-11，p2p 间歇挂死止血）。
+//
+// 为什么只管控制面、不管数据面：控制面帧（manifest / meta / MsgSwap / final）
+// 是小帧、对端必在有限时间内回；数据面帧（chunk / seg）在大文件传输中可能
+// 持续很久，给它套固定 deadline 会误杀正常传输。
+//
+// 为什么不做得更小：控制面等待跨越「对端可能在写盘/解压」，且直连路径下
+// 对端可能正忙于大文件传输 ⇒ 预算要留足余量，但仍远小于「永久等待」。
+//
+// 录到的挂死：整包 -race 跑 7 次有 2 次挂死（4 分钟测试超时），栈显示
+// 发送侧在 listenFirst 等接收方拨入、接收侧在 recvAll 等 manifest ⇒ 双方
+// 承载路径不一致（协议级根因，需承载路径协商才能根治）。本预算把这类
+// 挂死变成**有明确超时的失败**，而不是整个进程/测试永久挂住。
+const ctrlWaitBudget = 60 * time.Second
+
 type manifestEntry struct {
 	ID   int    `json:"id"`
 	Name string `json:"name"` // 相对路径,/ 分隔
@@ -516,7 +531,8 @@ func streamChunks(ctrl *wire.Conn, f *os.File, from, to int64, opts transferOpts
 
 // awaitFileAck 等待单文件回执。
 func awaitFileAck(ctrl *wire.Conn, id int) error {
-	msgType, body, err := ctrl.ReadMsg()
+	// 控制面有界读（2026-12-11）：fileAck 是强制协议帧，对端必回。
+	msgType, body, err := ctrl.ReadMsgWithDeadline(ctrlWaitBudget)
 	if err != nil {
 		return fmt.Errorf("fileAck 接收: %w", err)
 	}
@@ -581,7 +597,10 @@ func recvAll(getX srcGetter, dir string, choose func(mf manifestMsg) []manifestE
 	// 累积上限在环内就地判——不让对端用无尽分片把内存拖爆。
 	var mf manifestMsg
 	for part := 0; ; part++ {
-		msgType, body, err := x.ctrl.ReadMsg()
+		// 控制面有界读（2026-12-11）：manifest 必在有限时间内回；此前
+		// 纯 io.ReadFull ⇒ 对端走岔承载路径时永久阻塞（实测整包 -race
+		// 7 次有 2 次挂死 4 分钟超时）。超时映射回既有文案，调用方语义不变。
+		msgType, body, err := x.ctrl.ReadMsgWithDeadline(ctrlWaitBudget)
 		if err != nil {
 			return nil, fmt.Errorf("manifest 接收: %w", err)
 		}
@@ -668,7 +687,7 @@ func recvAll(getX srcGetter, dir string, choose func(mf manifestMsg) []manifestE
 		// 承载**不由本地状态决定**：收到对端 MsgSwap 才换(2026-10-26 审计 P2
 		// 修复)——此前循环开头无条件 getX(),接收侧按本地 sw.cur 抢跑换源,
 		// 与发送侧换源时刻差一个调度片 ⇒ 双方读写不同流 ⇒ 60s 超时卡死。
-		nextType, nextBody, err := x.ctrl.ReadMsg()
+		nextType, nextBody, err := x.ctrl.ReadMsgWithDeadline(ctrlWaitBudget)
 		if err != nil {
 			close(stopProgress)
 			return out, fmt.Errorf("meta 接收: %w", err)
@@ -689,7 +708,7 @@ func recvAll(getX srcGetter, dir string, choose func(mf manifestMsg) []manifestE
 				return out, waitErr
 			}
 			x = swapped
-			nextType, nextBody, err = x.ctrl.ReadMsg()
+			nextType, nextBody, err = x.ctrl.ReadMsgWithDeadline(ctrlWaitBudget)
 			if err != nil {
 				close(stopProgress)
 				return out, fmt.Errorf("swap 后 meta 接收: %w", err)
@@ -716,7 +735,7 @@ func recvAll(getX srcGetter, dir string, choose func(mf manifestMsg) []manifestE
 	// final 是强制协议帧：读不到即失败（2026-10-26 审计 P2 修复——此前
 	// err != nil 时直接 return out, nil，把「对端在最后一个 ack 之后崩溃/
 	// 断链」吞成成功，调用方无法区分「对端确认完成」与「链路中途断了」）。
-	msgType, _, err := x.ctrl.ReadMsg()
+	msgType, _, err := x.ctrl.ReadMsgWithDeadline(ctrlWaitBudget)
 	if err != nil {
 		return out, fmt.Errorf("final 接收: %w", err)
 	}
