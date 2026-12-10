@@ -51,15 +51,30 @@ func newFixture(t *testing.T, withRelay bool) *fixture {
 	})
 	pairingSvc := registry.NewPairingService(ctx, registry.PairingConfig{}, svc)
 	srv := server.New(ctx, server.Params{Service: svc, Pairing: pairingSvc, Config: cfg, Version: "test"})
-	ts := httptest.NewServer(srv.Handler())
-	t.Cleanup(ts.Close)
-
-	// 反射器:与 httptest 同端口的 UDP(与生产同构)
-	port := ts.Listener.Addr().(*net.TCPAddr).Port
-	udpConn, err := net.ListenUDP("udp", &net.UDPAddr{Port: port})
-	if err != nil {
-		t.Fatalf("反射器绑定: %v", err)
+	// 反射器:与 httptest 同端口的 UDP(与生产同构)。
+	//
+	// ⚠️ 端口撞车换端口重试(2026-12-10 修 flaky):httptest 的随机 TCP 端口落在
+	// 系统 ephemeral 段(49152+),同号 UDP 可能已被**别的进程/并行测试包**的
+	// ephemeral socket 占用 ⇒ bind 报 address already in use(全量并行实测命中)。
+	// TCP/UDP 是独立端口空间,撞车与本用例逻辑无关 ⇒ 重建 httptest 换端口重试,
+	// 保留「与生产同构的同号」语义。
+	var ts *httptest.Server
+	var udpConn *net.UDPConn
+	var err error
+	for attempt := 0; attempt < 5; attempt++ {
+		ts = httptest.NewServer(srv.Handler())
+		port := ts.Listener.Addr().(*net.TCPAddr).Port
+		udpConn, err = net.ListenUDP("udp", &net.UDPAddr{Port: port})
+		if err == nil {
+			break
+		}
+		ts.Close() // 释放本号,下次由系统换一个随机端口
+		udpConn = nil
 	}
+	if udpConn == nil {
+		t.Fatalf("反射器绑定: 连续 5 次同号 UDP 被占(端口撞车非本用例逻辑): %v", err)
+	}
+	t.Cleanup(ts.Close)
 	go reflectPkg.Serve(ctx, udpConn, nil)
 
 	f := &fixture{base: ts.URL, cancel: func() { cancel(); _ = udpConn.Close() }}
