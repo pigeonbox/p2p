@@ -7,12 +7,13 @@ package registry
 
 import (
 	"crypto/ed25519"
-	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/oekit/pkg/encoding"
 )
 
 // MaxClockSkew 签名时间戳允许的最大偏移。
@@ -39,9 +40,15 @@ func BuildPayload(parts ...string) []byte {
 
 // CodeHash 口令 → SHA-256 hex(小写)。注册中心不接触明文口令,
 // 该函数供宣布客户端与测试复用。
+//
+// 收编 oekit/pkg/encoding.Sha256Hex(2026-12-11):与手写口径逐字节等价。
+// ★ 跨仓契约:本函数与 core 仓 app/federation/client.go 的 codeHash 是
+//
+//	**同一 wire 契约**(code_hash 的取值口径必须逐字节一致,否则
+//	announce/resolve 对不上)。两仓现在都指向 oekit/pkg/encoding 这一个
+//	上游原语 ⇒ 口径不再靠"两处手写恰好一样"维持,而是靠同一实现维持。
 func CodeHash(code string) string {
-	sum := sha256.Sum256([]byte(code))
-	return hex.EncodeToString(sum[:])
+	return encoding.Sha256Hex([]byte(code))
 }
 
 // NormalizeHash code_hash 归一(小写 + 去首尾空白)。
