@@ -43,9 +43,10 @@ func BuildPayload(parts ...string) []byte {
 //
 // 收编 oekit/pkg/encoding.Sha256Hex(2026-12-11):与手写口径逐字节等价。
 // ★ 跨仓契约:本函数与 core 仓 app/federation/client.go 的 codeHash 是
-//   **同一 wire 契约**(code_hash 的取值口径必须逐字节一致,否则
-//   announce/resolve 对不上)。两仓现在都指向 oekit/pkg/encoding 这一个
-//   上游原语 ⇒ 口径不再靠"两处手写恰好一样"维持,而是靠同一实现维持。
+//
+//	**同一 wire 契约**(code_hash 的取值口径必须逐字节一致,否则
+//	announce/resolve 对不上)。两仓现在都指向 oekit/pkg/encoding 这一个
+//	上游原语 ⇒ 口径不再靠"两处手写恰好一样"维持,而是靠同一实现维持。
 func CodeHash(code string) string {
 	return encoding.Sha256Hex([]byte(code))
 }
