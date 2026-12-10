@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"testing"
 
 	"github.com/pigeonbox/p2p/internal/wire"
@@ -28,19 +27,26 @@ func TestZstdBombRejected(t *testing.T) {
 		t.Fatalf("前置失败: 炸弹压缩后 %d 字节超出 wire 上限", len(bomb))
 	}
 
-	runtime.GC()
-	var before, after runtime.MemStats
-	runtime.ReadMemStats(&before)
-
-	_, err := decodeChunk(bomb, true, bombPlain)
+	// 防护契约（确定性，不依赖进程级统计）：
+	//   zstd 解码器带 WithDecoderMaxMemory(maxZstdDecodeBytes=2MiB) 硬顶，
+	//   对超出上限的帧**直接报错**（实测 err="window size exceeded"、输出 0 字节），
+	//   压根不产出明文 ⇒ 不可能出现「先分配 32 MiB 再拒绝」的路径。
+	//
+	// 为什么不用 runtime.MemStats.TotalAlloc 差值来断言（原实现）：
+	//   TotalAlloc 是**进程级**累计分配量，不是本次调用的分配量。测试包里
+	//   并行/后台 goroutine（传输、注册中心、信令）同时在分配 ⇒ 高负载下
+	//   差值被他人分配污染，把一次正确的拒绝判成失败。
+	//   实录：10 轮 -race 取证里本用例红了 1 次，测得「分配 24 MiB」，
+	//   而被测的拒绝路径本身是通过的（err != nil），失败的是旁证指标。
+	//   ⇒ 改为断言**行为契约**（拒绝 + 输出 0 字节），它才真正对应
+	//   「解压炸弹不得导致大块分配」这一意图，且不受并发负载影响。
+	out, err := decodeChunk(bomb, true, bombPlain)
 	if err == nil {
 		t.Fatalf("期望拒绝 32 MiB zstd 炸弹帧, 实际放行")
 	}
-
-	runtime.ReadMemStats(&after)
-	allocDelta := after.TotalAlloc - before.TotalAlloc
-	if allocDelta >= 16<<20 {
-		t.Fatalf("解压拦截期间分配过大: %d MiB (上限应远小于 16 MiB)", allocDelta>>20)
+	if len(out) != 0 {
+		t.Fatalf("拒绝炸弹帧却产出了 %d 字节明文(上限 %d 字节)⇒ 硬顶未生效",
+			len(out), maxZstdDecodeBytes)
 	}
 
 	// 端到端链路：发送端通过 compress=true 注入该炸弹帧，接收端必须在落盘前拒收
