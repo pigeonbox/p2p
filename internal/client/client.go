@@ -625,6 +625,45 @@ func (c *Client) establish(sw *xswap, sock4, sock6 *net.UDPConn, mapped string, 
 		return x, via, nil
 	}
 
+	// S1 对称兜底（2026-12-11，承载路径协商设计稿 S1 阶段）：**发送侧**在快打洞
+	// 失败时，不立即回退中继，而是先做一次 listen 兜底 —— 接住「对端 punch 成功
+	// 并拨号我」的情形。
+	//
+	// 为什么只对发送侧：接收侧是**拨号方**，而它在 punch 失败时**没有经验证的
+	// 拨号目标**（拨静态候选正是 p2p#33 根因①修掉的错）⇒ 接收侧无法靠兜底
+	// 直连，只能走中继。发送侧是**监听方**：只要在监听，就能接住对端随后拨入。
+	//
+	// 为什么这能消除挂死：实测（2026-12-11 取证）同一会话出现两个不同的
+	// 「会话回退中继 reason=」——发送侧 punch_failed（⇒ 走中继）、接收侧
+	// direct_failed（⇒ 等对端拨入）。发送侧既已走中继就**永远不会拨入**
+	// ⇒ 接收侧必然等满 QUIC 预算，双方承载错配。
+	// ⇒ 发送侧先 listen 兜底：对端拨入即被接住 ⇒ 直连成立，两侧判定对齐。
+	//
+	// 预算：复用 listenFirst 内部的 c.quicOpBudget() ⇒ 与拨号侧**同源同长**
+	// （p2p#20 的纪律：两侧 QUIC 窗口必须同源；quic_budget_guard_test 逐调用点
+	// 锁形态，本改动不新增 establishQUICBudget 调用点 ⇒ 守卫天然覆盖）。
+	// 本兜底的 listen 起点 ≈ 对端 punch 结束时刻 ≈ 对端 dial 窗口起点
+	// ⇒ 同源同长正好覆盖，不会「我先放弃、它还在拨」。
+	//
+	// 代价（如实记录）：发送侧 punch 失败时，中继回退推迟一个 quicOpBudget
+	//（生产默认 PunchBudget=4s ⇒ 9s）。换来的是消除「双方判定不一致」造成的
+	// 挂死（实测整包 -race 7 跑 2 红）—— 挂死是「传输彻底卡住、需用户重试」，
+	// 9s 是「慢一点」，量级不对等，取后者。
+	//
+	// 只在「快打洞失败且中继可达」时启用：中继不可达时下面的长打洞兜底分支
+	// 已经让发送侧 listen（无需本兜底）；快打洞成功时直连已试过（无需重试）。
+	if isSender && punchErr != nil {
+		var fx *xport
+		var ferr error
+		var ffam string
+		fx, ffam, ferr = c.listenFirst([]*net.UDPConn{sock4, sock6}, session, cert, peer.CertFP)
+		if ferr == nil {
+			telePath = "punch-symmetric-fallback"
+			return fx, "quic-direct(" + ffam + ")", nil
+		}
+		c.log.Info("发送侧对称兜底未接到对端拨入,落中继", "err", ferr)
+	}
+
 	// 中继先行(p2p#51):走到这里=回退决策已定,打点+一行结构化日志——
 	// 回退此前是黑盒,现在 metrics(p2p_relay_fallback_total)与日志双可查。
 	// p2p#51:同时带上**回退触发耗时**(直连尝试开始→回退决策)与网络分桶,
