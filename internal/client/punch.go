@@ -32,6 +32,11 @@ type candInfo struct {
 	UDPMapped  string   `json:"udp_mapped"`  // PCP/NAT-PMP/UPnP 端口映射外部地址
 	CertFP     string   `json:"cert_fp"`     // 临时证书指纹 hex(sha256(DER))
 	RelayToken string   `json:"relay_token"`
+	// VerdictCap 本端支持「打洞判定互告」（p2p#111 S1 并行化）：
+	// 打洞后把本侧 punch 结论经信令信道告知对端，对端据此判断「对端会不会拨入」。
+	// 可选字段 ⇒ 旧对端忽略（JSON 向后兼容）；**只有对端广告了能力本端才发判定帧**
+	// ⇒ 旧对端绝不会收到无法识别的帧。
+	VerdictCap bool `json:"verdict_cap,omitempty"`
 }
 
 // sealOpen k_cand 加解密助手（nonce 前缀格式,与 wire 一致的思路）。
