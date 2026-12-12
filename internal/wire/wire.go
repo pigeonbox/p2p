@@ -27,6 +27,7 @@ import (
 	"io"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"golang.org/x/crypto/chacha20poly1305"
 )
@@ -224,6 +225,49 @@ func (c *Conn) WriteMsg(msgType byte, body []byte) error {
 
 	_, err := c.rw.Write(frame)
 	return err
+}
+
+// deadlineSetter 可选能力：底层 rw 若支持读截止（*net.TCPConn / quic.Stream
+// 都支持），控制面等待即可有界。
+//
+// 为什么用接口断言而不是给 New 加参数：wire.New 的 rw 是 io.ReadWriter 抽象，
+// 底层可能是 quic.Stream（QUIC 路径）或 *net.TCPConn（中继路径），也可能是
+// 测试里的内存管道（**不支持** deadline）。断言让「不支持」退化为既有无界行为，
+// 不改构造签名、不破既有调用点。
+type deadlineSetter interface {
+	SetReadDeadline(t time.Time) error
+}
+
+// ReadMsgWithDeadline 读取并解密一条消息，最多等待 d。
+//
+// 用途（2026-12-11，p2p 间歇挂死止血）：**控制面**帧等待（manifest /
+// fileAck / final / MsgSwap）此前是纯 io.ReadFull ⇒ 对端走岔路径时永久阻塞。
+// 实录：整包 -race 跑 7 次有 2 次挂死 4 分钟超时，栈显示发送侧在 listenFirst
+// 等接收方拨入、接收侧在 recvAll 等 manifest ⇒ 双方承载路径不一致（协议级
+// 根因，需承载路径协商才能根治）。本方法把这类挂死变成**有明确超时的失败**：
+// 快速失败 + 可读错误，而不是整个测试/进程永久挂住。
+//
+// 关键约束：**数据面读不受影响**——大文件传输的 chunk/segment 读可能持续很久，
+// 绝不能套固定 deadline。因此本方法只给控制面调用点用，数据面仍用 ReadMsg。
+//
+// d <= 0 时退化为 ReadMsg（无界），保持既有语义。
+func (c *Conn) ReadMsgWithDeadline(d time.Duration) (byte, []byte, error) {
+	if d <= 0 {
+		return c.ReadMsg()
+	}
+	ds, ok := c.rw.(deadlineSetter)
+	if !ok {
+		// 底层不支持读截止（如内存管道）⇒ 无法有界，退化为无界读。
+		return c.ReadMsg()
+	}
+	if err := ds.SetReadDeadline(time.Now().Add(d)); err != nil {
+		// 设截止失败不致命：退化为无界读（保持既有行为，不因 deadline 机制
+		// 把可用链路变成不可用）。
+		return c.ReadMsg()
+	}
+	// 读后必须清除：同一连接的后续读（含数据面长读）不应继承本次的截止。
+	defer func() { _ = ds.SetReadDeadline(time.Time{}) }()
+	return c.ReadMsg()
 }
 
 // ReadMsg 读取并解密一条消息。返回的 body 切片在下次 ReadMsg 前有效。

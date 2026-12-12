@@ -2,22 +2,22 @@ module github.com/pigeonbox/p2p
 
 go 1.27.0
 
-toolchain go1.27.4
+toolchain go1.27.5
 
 require (
 	github.com/gorilla/websocket v1.5.4-0.20250319132907-e064f32e3674
 	github.com/klauspost/compress v1.20.5
 	github.com/oagentkit/runtime v0.14.1
 	github.com/oekit/concurrency v0.45.0
-	github.com/oekit/core v0.23.0
-	github.com/oekit/network v0.15.0
+	github.com/oekit/core v0.23.1
+	github.com/oekit/network v0.16.0
 	github.com/oekit/pkg v0.76.0
 	github.com/prometheus/client_golang v1.25.0
 	github.com/quic-go/quic-go v0.66.0
 	github.com/schollz/pake/v3 v3.2.1
 	github.com/spf13/viper v1.21.0
 	github.com/stretchr/testify v1.12.1
-	golang.org/x/crypto v0.59.0
+	golang.org/x/crypto v0.60.0
 	golang.org/x/term v0.48.0
 	golang.org/x/time v0.16.0
 )
@@ -29,7 +29,7 @@ require (
 	github.com/fsnotify/fsnotify v1.10.1 // indirect
 	github.com/go-viper/mapstructure/v2 v2.5.0 // indirect
 	github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 // indirect
-	github.com/oekit/logx v0.15.0 // indirect
+	github.com/oekit/logx v0.15.1 // indirect
 	github.com/pandatix/go-abnf v0.5.5 // indirect
 	github.com/pelletier/go-toml/v2 v2.4.3 // indirect
 	github.com/prometheus/client_model v0.6.3 // indirect
