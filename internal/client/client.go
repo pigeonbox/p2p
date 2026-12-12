@@ -462,6 +462,17 @@ func (c *Client) quicOpBudget() time.Duration {
 // 拨号侧会在监听就绪前超时(p2p#20 同款根因)。
 const upgradeOpBudget = 25 * time.Second
 
+// 配对时序常量(p2p#91 核查提取,值与历史字面量逐字一致)。
+//
+// 公告 TTL 必须 ≥ 信道等待(joinChannel):发送侧的 announce 若先于等待窗
+// 过期,后到的接收方 resolve 不到源节点,而发送侧还在等待——两个窗口倒挂
+// 即配对必然失败。15min > 10min 留 5min 余量,同时覆盖失败路径保留公告
+// 等 supervisor 重派的设计(Send 注释)。断言见 keepalive_invariants_test.go。
+const (
+	announceTTL     = 15 * time.Minute
+	channelJoinWait = 10 * time.Minute
+)
+
 // listenFirst 发送侧 QUIC 监听:单族直接听;双栈两族**竞速**。
 //
 // 根因(p2p#33 根因①,2026-11-12):双栈快打洞两侧独立竞速、胜出族无协商,
@@ -854,7 +865,7 @@ func (c *Client) Send(paths []string, code string) (string, error) {
 // sendChannel 信道段(公告/配对就绪后):接入→协商→PAKE→候选→承载→传输。
 // 配对码模式以兑换到的 secret 为 code 复用本段——数据面零协议分支。
 func (c *Client) sendChannel(paths []string, code string) (string, error) {
-	ch, err := joinChannel(c.log, c.opt.Registry, code, c.id, 10*time.Minute)
+	ch, err := joinChannel(c.log, c.opt.Registry, code, c.id, channelJoinWait)
 	if err != nil {
 		return "", err
 	}
@@ -935,7 +946,7 @@ func (c *Client) receiveFrom(regBase, code, dir, expectedPeer string) ([]string,
 	d := c.setupNode(reg)
 	defer d()
 
-	ch, err := joinChannel(c.log, regBase, code, c.id, 10*time.Minute)
+	ch, err := joinChannel(c.log, regBase, code, c.id, channelJoinWait)
 	if err != nil {
 		return nil, err
 	}
@@ -998,7 +1009,7 @@ func (c *Client) setupNodeAnnounce(code string) (func(), error) {
 		reg := newRegistryAPI(base)
 		d := c.setupNode(reg)
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		expires := time.Now().Add(15 * time.Minute)
+		expires := time.Now().Add(announceTTL)
 		err := reg.announce(ctx, c.id, code, expires)
 		cancel()
 		if err == nil {
