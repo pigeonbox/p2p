@@ -401,7 +401,7 @@ func (c *Client) punchSockets() (sock4, sock6 *net.UDPConn, mapped string, relea
 
 // buildCandidates 双栈候选:反射公网映射+LAN 候选(v4/v6 各自)+端口映射地址。
 func (c *Client) buildCandidates(sock4, sock6 *net.UDPConn, mapped string) *candInfo {
-	ci := &candInfo{UDPLAN: lanCandidates(sock4), UDPLAN6: lanCandidates(sock6), UDPMapped: mapped}
+	ci := &candInfo{UDPLAN: lanCandidates(sock4), UDPLAN6: lanCandidates(sock6), UDPMapped: mapped, VerdictCap: true}
 	if pub, err := reflectOwn(sock4, c.opt.Registry); err == nil {
 		ci.UDPPublic = pub.String()
 	} else {
@@ -485,6 +485,15 @@ const (
 // 预算必须与拨号侧同源(p2p#20)⇒ 实参显式写 c.quicOpBudget()
 // (quic_budget_guard_test 逐调用点锁形态)。
 func (c *Client) listenFirst(socks []*net.UDPConn, session []byte, cert tls.Certificate, peerFP string) (*xport, string, error) {
+	return c.listenFirstCtx(context.Background(), socks, session, cert, peerFP)
+}
+
+// listenFirstCtx = listenFirst + **可取消的父上下文**（p2p#111 S1 并行化：
+// 对端判定到达即收摊，不必空转到预算耗尽）。
+//
+// ⚠️ 预算仍必须与拨号侧同源同长（p2p#20）⇒ 实参显式写 c.quicOpBudget()
+// （quic_budget_guard_test 逐调用点锁形态）。
+func (c *Client) listenFirstCtx(parent context.Context, socks []*net.UDPConn, session []byte, cert tls.Certificate, peerFP string) (*xport, string, error) {
 	live := make([]*net.UDPConn, 0, 2)
 	seen := make(map[*net.UDPConn]bool, 2)
 	for _, s := range socks {
@@ -497,10 +506,10 @@ func (c *Client) listenFirst(socks []*net.UDPConn, session []byte, cert tls.Cert
 		return nil, "", fmt.Errorf("quic 建立: 无可用 UDP 套接字")
 	}
 	if len(live) == 1 {
-		x, err := establishQUICBudget(context.Background(), live[0], session, cert, peerFP, nil, true, c.quicOpBudget(), c.log)
+		x, err := establishQUICBudget(parent, live[0], session, cert, peerFP, nil, true, c.quicOpBudget(), c.log)
 		return x, famOf(live[0]), err
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	type res struct {
 		x   *xport
@@ -554,6 +563,26 @@ func (c *Client) establish(sw *xswap, sock4, sock6 *net.UDPConn, mapped string, 
 		fast = fb
 	}
 	tgt, punchErr := punchDual(sock4, sock6, peer, k, fast, mapped, c.log)
+
+	// 打洞判定互告（可选能力，p2p#111）：把自己的 punch 结论告知对端。
+	//
+	// 为什么要这个信号：S1 的兜底监听只有在「对端 punch 成功并拨入」时才有价值；
+	// 对称 NAT 下（双方打洞必败 ⇒ 直连率恒 0）**对端永远不会拨入** ⇒ 监听必然
+	// 空转满一个 quicOpBudget（生产 9s）⇒ 实测端到端首字节 +8.87s
+	// （docs/SYMMETRIC-NAT-RETEST.md）。
+	//
+	// 为什么不能「先落中继、监听放后台」：发送侧一旦先走上中继，而对端 punch 成功
+	// ⇒ 对端只会拨发送侧 ⇒ 承载错配（一中继/一直连）⇒ 正是 S1 要消灭的挂死形态
+	// ⇒ 必须先知道「对端会不会拨入」再定承载 ⇒ 结论只能来自对端自己的 punch 结果。
+	//
+	// 只有对端广告了能力才发 ⇒ 旧对端零影响（行为与改动前逐字节一致）。
+	if peer.VerdictCap && ch != nil {
+		async.GoSafeLabeled("p2p-verdict-send", func() {
+			if err := sendVerdict(ch, k, punchErr != nil); err != nil {
+				c.debug("打洞判定发送失败", "err", err)
+			}
+		})
+	}
 
 	if punchErr == nil {
 		// 交接前提(2026-10-15 定长墙根因 + p2p#33):punchDual 返回前已统一
@@ -661,18 +690,117 @@ func (c *Client) establish(sw *xswap, sock4, sock6 *net.UDPConn, mapped string, 
 	// 挂死（实测整包 -race 7 跑 2 红）—— 挂死是「传输彻底卡住、需用户重试」，
 	// 9s 是「慢一点」，量级不对等，取后者。
 	//
+	// 【2026-12-13 并行化，见 docs/S1-PARALLEL-FALLBACK.md】上面那条 9s 已被
+	// 实测坐实（对称 NAT 环境：监听窗口 8.97–9.02s、端到端首字节 +8.87s）⇒
+	// 改为**三件事并行**：中继预连接 + 兜底监听 + 读「对端打洞判定」。
+	// 对端判定=失败 ⇒ 对端不会拨入 ⇒ 监听无意义 ⇒ **立即**落中继（不再空转）
+	// ⇒ 对称 NAT 下首字节与「无 S1 基线」持平；对端判定=成功 ⇒ 继续等拨入
+	// （兜底能力与旧版一致，判据 sender_symmetric_fallback_test.go 仍绿）。
+	// 不能改成「先落中继、监听放后台」：那会让「对端 punch 成功」时形成
+	// 承载错配（发送侧中继/接收侧直连）⇒ 正是本兜底要消灭的挂死形态。
+	//
 	// 只在「快打洞失败且中继可达」时启用：中继不可达时下面的长打洞兜底分支
 	// 已经让发送侧 listen（无需本兜底）；快打洞成功时直连已试过（无需重试）。
+	// relayPre 中继预连接通道（S1 并行化：落中继时零额外等待）。
+	var relayPre *xport
 	if isSender && punchErr != nil {
-		var fx *xport
-		var ferr error
-		var ffam string
-		fx, ffam, ferr = c.listenFirst([]*net.UDPConn{sock4, sock6}, session, cert, peer.CertFP)
-		if ferr == nil {
-			telePath = "punch-symmetric-fallback"
-			return fx, "quic-direct(" + ffam + ")", nil
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		// ① 中继预连接：TCP 建连+令牌即返回（配对在中继侧异步完成）。
+		type relayRes struct {
+			x   *xport
+			err error
 		}
-		c.log.Info("发送侧对称兜底未接到对端拨入,落中继", "err", ferr)
+		relayCh := make(chan relayRes, 1)
+		async.GoSafeLabeled("p2p-s1-relay-preconnect", func() {
+			rx, rerr := establishRelay(session, c.relayAddr(), relayToken(session), isSender)
+			relayCh <- relayRes{x: rx, err: rerr}
+		})
+
+		// ② 兜底监听：接住「对端 punch 成功并拨入」（预算仍与拨号侧同源同长，p2p#20）。
+		type listenRes struct {
+			x   *xport
+			fam string
+			err error
+		}
+		listenCh := make(chan listenRes, 1)
+		async.GoSafeLabeled("p2p-s1-fallback-listen", func() {
+			lx, lfam, lerr := c.listenFirstCtx(ctx, []*net.UDPConn{sock4, sock6}, session, cert, peer.CertFP)
+			listenCh <- listenRes{x: lx, fam: lfam, err: lerr}
+		})
+
+		// ③ 对端判定：failed ⇒ 对端 punch 失败 ⇒ 对端不会拨入 ⇒ 监听无意义。
+		verdictCh := make(chan bool, 1)
+		verdictDone := make(chan struct{})
+		if peer.VerdictCap && ch != nil {
+			async.GoSafeLabeled("p2p-verdict-recv", func() {
+				defer close(verdictDone)
+				failed, verr := recvVerdict(ch, k)
+				if verr != nil {
+					c.debug("打洞判定接收失败", "err", verr)
+					return
+				}
+				verdictCh <- failed
+			})
+		} else {
+			close(verdictDone)
+		}
+
+	s1Loop:
+		for {
+			select {
+			case lr := <-listenCh:
+				if lr.err == nil {
+					// 对端拨入 ⇒ 直连成立；预连接的中继随即作废（不在中继侧空挂）。
+					cancel()
+					async.GoSafeLabeled("p2p-s1-relay-discard", func() {
+						if rr := <-relayCh; rr.x != nil {
+							rr.x.cleanup()
+						}
+					})
+					telePath = "punch-symmetric-fallback"
+					return lr.x, "quic-direct(" + lr.fam + ")", nil
+				}
+				// 监听预算耗尽（对端始终没拨入）⇒ 落中继。
+				c.log.Info("发送侧对称兜底未接到对端拨入,落中继", "err", lr.err)
+				rr := <-relayCh
+				if rr.err != nil {
+					teleReason = "relay_failed"
+					return nil, "", fmt.Errorf("中继接入失败: %w", rr.err)
+				}
+				relayPre = rr.x
+				break s1Loop
+			case peerFailed := <-verdictCh:
+				if !peerFailed {
+					// 对端 punch 成功 ⇒ 对端会拨入 ⇒ 继续等监听（不早退，同旧版行为）。
+					c.log.Info("发送侧对称兜底:对端打洞成功,等待其拨入")
+					continue
+				}
+				// 对端也失败 ⇒ 对端不会拨入 ⇒ 监听无意义 ⇒ 立即落中继（不等预算）。
+				cancel()
+				<-listenCh // 收干监听协程（已取消 ⇒ 立即返回）
+				c.log.Info("发送侧对称兜底:对端打洞也失败,立即落中继(不等监听预算)")
+				rr := <-relayCh
+				if rr.err != nil {
+					teleReason = "relay_failed"
+					return nil, "", fmt.Errorf("中继接入失败: %w", rr.err)
+				}
+				relayPre = rr.x
+				break s1Loop
+			}
+		}
+		// 落中继前收干判定协程：避免与后面的升级读帧**并发读同一条 WS**
+		// （gorilla websocket 只允许单读者）。判定正常早已到达 ⇒ 立即返回；
+		// 若仍在阻塞（对端失联）⇒ 断开信道中止阻塞读（升级通道随之失效，
+		// 传输仍在中继上，不受影响）。
+		select {
+		case <-verdictDone:
+		case <-time.After(200 * time.Millisecond):
+			if ch != nil {
+				ch.close()
+			}
+		}
 	}
 
 	// 中继先行(p2p#51):走到这里=回退决策已定,打点+一行结构化日志——
@@ -683,7 +811,13 @@ func (c *Client) establish(sw *xswap, sock4, sock6 *net.UDPConn, mapped string, 
 	c.log.Info("会话回退中继", "reason", fbReason)
 	c.reportSession(rep, registry.TelemetryRelayFallback, "", fbReason, time.Since(rep.started))
 
-	x, rerr := establishRelay(session, c.relayAddr(), relayToken(session), isSender)
+	// 中继通道：S1 并行化时**已预连接**（relayPre）⇒ 直接复用，零额外等待。
+	var rerr error
+	if relayPre != nil {
+		x = relayPre
+	} else {
+		x, rerr = establishRelay(session, c.relayAddr(), relayToken(session), isSender)
+	}
 	if rerr != nil {
 		teleReason = "relay_failed"
 		return nil, "", fmt.Errorf("中继接入失败: %w", rerr)
@@ -788,7 +922,10 @@ func (c *Client) startUpgradeSender(sw *xswap, relayX *xport, sock4, sock6 *net.
 func (c *Client) startUpgradeReceiver(sw *xswap, relayX *xport, sock4, sock6 *net.UDPConn, session []byte, cert tls.Certificate, ch *channel, k [32]byte, up *upgradeCtx) {
 	// 同发送侧:即发即弃的升级编排,panic 收编后留在中继,不影响传输主流程。
 	async.GoSafe(func() {
-		raw, err := ch.recv()
+		// recvOffer：跳过可能滞留在信道里的**打洞判定帧**（p2p#111）——
+		// 只有「发送侧且自己失败」那一侧会读判定 ⇒ 另一侧的判定帧留在缓冲里
+		// ⇒ 不跳过就会被误当 offer ⇒ 升级失败。
+		raw, err := recvOffer(ch, k)
 		if err != nil {
 			c.reportUpgrade(up, registry.UpgradeFailed)
 			return

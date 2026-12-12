@@ -224,6 +224,9 @@ make smoke                          # 冒烟:注册/公告/解析/信令/直传�
 
 1. 配对后先跑 **PAKE**（p2pc 用 [schollz/pake](https://github.com/schollz/pake) SIEC 曲线 2 消息流），data 帧里传不透明 PAKE 消息——服务端可见但无法推导密钥；
 2. PAKE 完成后再传**候选地址**等敏感信息，且必须用 PAKE 派生密钥加密——明文候选=可被注入劫持；
+   候选里的 `verdict_cap`（可选字段，旧对端忽略）表示本端支持**打洞判定互告**：双方广告了该能力时，
+   打洞结束后互告 punch 结论（`{"t":"verdict","failed":bool}`，与候选**同一密钥**密封）——
+   发送侧据此判断「对端会不会拨入」，避免兜底监听空转一个预算（见 docs/S1-PARALLEL-FALLBACK.md）；
 3. 打洞：反射器取公网映射 + LAN 候选，UDP 同时开洞（探针须可解密=身份确认）；成功走 QUIC（会话级证书指纹钉定 mTLS）直连；
 4. 失败走中继：令牌=PAKE 派生凭据，传输首帧 AEAD 认证（令牌被窃仅构成 DoS）；
 5. 响应服务端 ping（主流 WS 库默认自动回 pong；pong 与数据帧均续空闲期）。
