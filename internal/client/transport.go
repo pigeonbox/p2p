@@ -32,6 +32,15 @@ import (
 
 const quicALPN = "fcb-p2p/1"
 
+// QUIC 保活常量(p2p#91 核查提取,值与历史字面量逐字一致)。
+// 口径:KeepAlivePeriod 必须 < MaxIdleTimeout(quic-go 语义,否则 keepalive
+// 永不触发,连接在 MaxIdleTimeout 处被自杀),且须落在常见 NAT UDP 映射
+// 存活窗(30–120s)之内——15s 两侧都满足。断言见 quic_keepalive_test.go。
+const (
+	quicKeepAlivePeriod = 15 * time.Second
+	quicMaxIdleTimeout  = 60 * time.Second
+)
+
 // xport 传输承载:控制流(握手/元数据/收尾) + 数据流工厂(v3 多流并行,
 // 仅 QUIC 直传路径;中继单管道 open/accept 为 nil,数据全部走控制流)。
 type xport struct {
@@ -172,7 +181,7 @@ var establishQUICBudget = func(ctx context.Context, sock *net.UDPConn, session [
 	}
 	tlsBase.VerifyPeerCertificate = verifyFP(peerFP)
 	qcfg := &quic.Config{
-		MaxIdleTimeout: 60 * time.Second,
+		MaxIdleTimeout: quicMaxIdleTimeout,
 		// HandshakeIdleTimeout 随 budget 走（p2p#23 根因修复）：此前固定 10s——
 		// 发送侧快打洞失败落入长打洞(PunchBudget 量级)时,接收侧 dial 在 10s
 		// idle 处被 QUIC 内部超时杀掉("no recent network activity"),opCtx 预算
@@ -180,7 +189,7 @@ var establishQUICBudget = func(ctx context.Context, sock *net.UDPConn, session [
 		// 抬到 budget+2s ⇒ dial 的死活由 opCtx 单一裁决,两侧预算对称化真正生效
 		// (握手正常时亚秒完成,idle 上限只是兜底,抬高无代价)。
 		HandshakeIdleTimeout: budget + 2*time.Second,
-		KeepAlivePeriod:      15 * time.Second,
+		KeepAlivePeriod:      quicKeepAlivePeriod,
 		// 流控窗口(局域网 BDP 量级):高速直传的吞吐优化,给接收侧写盘抖动留缓冲。
 		// ⚠️ 曾被误当"68MB/83.5s 定长墙"的修复——真根因是 punch 在 socket 上留的
 		// 读截止未清就交接 QUIC(见 establish 的 SetReadDeadline(time.Time{})),
