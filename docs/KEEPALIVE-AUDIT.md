@@ -1,130 +1,153 @@
-# 保活/公告纪律核查报告（五层体检）
+# 保活/公告纪律核查报告（p2p#91）
 
-> 状态：**核查报告（p2p#91 交付物）**。日期：2026-12-12。
-> 口径来源：NAT UDP 映射存活窗 30–120s、Syncthing BEP PING 90s、本仓 `ctrlWaitBudget` 180s。
-> 关联：p2p#91（本单）、p2p#38（信令不变量）、p2p#46（janitor 短 TTL）、p2p#49（中继治理）、p2p#39（反射器静默停摆）。
-> **维度覆盖说明**：「控制面等待必须有界」已由 p2p#98/#99（60s→180s 有界预算 + 不误杀慢速对端判据）顺手落地——本报告在该维度**登记不重复计功**，仅引用其值。
-> 方法：源码取证（file:line 可查，基于 main @ 6ad64b8 / v0.15.0）+ 不变量断言落测试。**只报告，不改任何缺省值**——涉及默认值变更的处置（F1/F3）需拍板。
+> 口径：**「NAT 映射不失活」**——保活/续期/清扫的节奏必须快于「链路自己以为还活着」的
+> 衰退速度。参照 Syncthing 的保活纪律（BEP PING 90s / Reannounce-After / 429 节流语义）。
+> 日期：2026-12-12 ｜ 源码基线：p2p main `dcdb6dc`（v0.15.0 后）｜ 本版为 **#107 与
+> #109 合并稿**（#107 交付 NAT 口径与跨层守卫，#109 补三处跨层/常量发现与双源默认值对账）。
+> 范围：`docs/`、守卫测试、以及**值逐字不变**的常量提取（`transport.go`/`client.go`）。
 
-## 〇 结论一页表
+## 0. 一句话结论
 
-| 层 | 现状值 | 口径要求 | 结论 |
+五层的保活口径**逐层核对后基本都已落地**（多数是前几轮修掉的）；本轮新增的产出是
+**把跨层口径钉成机器断言**（此前只有 config 层的单层不变量断言）。
+
+**发现 1 处真实缺口**：客户端**无周期续租**（节点租约一次性注册 TTL=1h）——但经核对，
+它属**应用层租约语义**（节点在目录里的有效期），**不是** NAT 保活缺口（NAT 保活由
+信令 WS 的 ping 20s 与 QUIC keepalive 15s 承担）。已在报告中标明语义边界（§2）。
+
+**发现 1 处判据补强**：原 config 层只断言「ping < idle」（p2p#38 家族），**未覆盖**
+「ping 必须小于 NAT 映射超时下界」——ping 调到 40s 时 config 层仍绿，但 WS 的 TCP
+映射会先失效 ⇒ 静默劣化。已补跨层断言（§3.1）。
+
+**另发现 3 处跨层/常量缺口（#109 增量，§4）**：
+
+- **F1（中）** 中继 idle 2min < 控制面预算 180s ⇒ **中继路径的人工授权窗口只有直连的一半**（120s vs 180s）；
+- **F2（低）** 中继 30min 生命周期 × 10Mbps ≈ **2.25GB 单会话体积上限**，超限靠断点续传恢复，体积换算未入文档；
+- **F3（中）** 配对窗口三常量 15min(公告)/10min(信道等待)/5min(未配对 janitor) **实际生效 = 5min**，`channelJoinWait` 的 10min 是死配置。
+
+F1/F3 涉及缺省值变更，**本单只报告不改**，待拍板（可并入 D3 豁免范围讨论）。
+
+## 1. 逐层核查表
+
+| 层 | 现状值（实测，附出处） | 口径要求 | 结论 |
 |---|---|---|---|
-| 一、wire/QUIC | QUIC keepalive 15s / MaxIdleTimeout 60s；wire 有界读 `ReadMsgWithDeadline`（180s 控制面预算）；wire 无 Ping 消息类型（11 类固定） | keepalive < MaxIdleTimeout（quic-go 语义）；keepalive ≤ NAT 窗下界 30s；控制面等待必须有界 | ✅ **达标**。keepalive 15s 两侧满足；有界读已由 p2p#98/#99 落地（`ctrlWaitBudget=180s`、`internal/wire/deadline_test.go` 守卫）。wire 无 Ping 是取舍：直连靠 QUIC 层、中继靠 TCP+空闲超时，非缺口 |
-| 二、信令 WS | PingPeriod 20s < IdleTimeout 2min，WriteWait 10s（`signaling.go:55-58`） | Ping < Idle 否则读截止先于首次 ping、健康连接被踢 | ✅ **已闭环（p2p#38）**。双道断言在位：`NewHub` 构造期 fail-fast（`signaling.go:112-115`）+ `config.validate` 启动期拒绝（`config.go:424-430`）；测试 `hub_guard_test.go`（4 违例+边界）与 `TestSignalingPingPeriodBelowIdleTimeoutRejected`。本核查不重复 |
-| 三、中继 | idle 2min / lifetime 30min / waiting 60s / 活动信道 1024 / 单 IP 16（`relay.go:30-45`）；config 默认与包常量双源同值 | 空闲不失活；生命周期上限有界且有文档 | ⚠️ **两处发现（F1/F2）**，见 §6 |
-| 四、registry 租约 | 节点 TTL 1h 无续租（`client.go:229`）；Sweep 30s；MinNodeTTL 5min / Max 24h；公告 MaxTTL 168h | 租约覆盖会话时长；过期回收有界 | ✅ **达标（一次性会话模型自洽）**。会话分钟级 ≪ 1h；信令通道候选交换后即关、升级复用同通道 ⇒ 不存在 >1h 的信令重连需求；长驻 `mailbox` Watcher 有心跳续租（`invite.go:174-187`）。边缘注记见 §6 F4 |
-| 五、重公告/429 | 公告 15min 单发无重循环（`client.go:1001`）；429 Retry-After 闭环（`client.go:253-279`）；resolveRetry 500ms±20% 抖动 | 重试节奏服从服务端 429/Retry-After；公告寿命 ≥ 配对窗口 | ⚠️ **429 闭环 ✅（2026-12-05 落地，`resolve_retryafter_test.go` 在守）；但配对窗口三常量不一致（F3），见 §6 |
+| wire/QUIC | keep-alive **15s**（`internal/client/transport.go`，已提取 `quicKeepAlivePeriod`）、MaxIdleTimeout **60s**（`quicMaxIdleTimeout`） | 保活间隔 < NAT UDP 映射超时下界（常见 30–120s）；keepalive < MaxIdleTimeout（quic-go 语义，否则 PING 永不触发） | ✅ 15s < 30s 下界且 < 60s，两半口径均满足（§3 断言各钉一半） |
+| 信令 WS | ping **20s**（缺省 `config.go:216`，配置 `configs/config.yaml:51`）、idle **120s**（`config.yaml:47`）、write_wait **10s**（`config.yaml:52`） | ① ping < idle（否则读截止先于 ping ⇒ 连接被误杀）② ping < NAT 映射下界（否则 WS 的 TCP 映射先失效） | ✅ ① 20s < 120s（**已有机械断言**：`config_test.go:142` + `signaling/hub_guard_test.go`）② 20s < 30s ✅（#107 补断言） |
+| 中继 | 空闲 **2min**（`internal/relay/relay.go:42`）、生命周期 **30min**（`relay.go:43`），p2p#49 已实现且有级联清除测试（`mailbox_test.go:220`） | 空闲/生命周期须覆盖同步与长传输场景；空闲是「无字节即关」 | ⚠️ **口径边界被量化为 F1/F2（§4）**：大文件传输持续有字节流 ⇒ 不触发空闲关 ✅；但**纯静默窗口 >2min 即关**——人工授权停顿（manifest→MsgAccept）期间双方无字节，中继路径授权窗口被截到 120s，而控制面预算 `ctrlWaitBudget=180s`（`transfer.go:84`）在中继路径是死数字（F1）。30min 生命周期 × 10Mbps ≈ 2.25GB 体积上限（F2） |
+| registry 租约 | min/max TTL **5m/24h**（`configs/config.yaml:30-31`）；客户端注册 TTL **1h**（`client.go:229`）；**过期判定双保险**：读路径 `store.Expired`（`store.go:45`）+ **Sweep 物理回收，周期 30s**（`cmd/p2pd/main.go:33,118`） | TTL / 心跳周期 / Sweep 周期三者构成的失联窗口须可解释 | ⚠️ **Sweep 存在且有生产调用点** ⇒ 物理回收滞后 ≤30s ✅；**但客户端无周期续租** ⇒ 节点在注册后 1h 自然过期（应用层语义，非 NAT 保活问题，见 §2；>1h 信令重连会撞过期，记为 F4 前置提醒） |
+| 重公告 | registry 侧 429 **带 Retry-After**（`server/ratelimit_retryafter_test.go:12`）；客户端**端到端采信**（`client/client.go:269`）且有测试锁定（`client/resolve_retryafter_test.go:11`） | 客户端不得超频；退避须守服务端 Retry-After | ✅ 已有端到端测试锁定。**但配对窗口三常量不一致（F3，§4）**：公告 15min(`announceTTL`) / 信道等待 10min(`channelJoinWait`) / 未配对 janitor 5min(`signaling.unpaired_ttl`)，实际生效 = 最小者 5min |
 
-## 一、wire/QUIC 层
+## 2. 「客户端无周期续租」的语义澄清（不算 NAT 缺口）
 
-| 现状值 | 出处 |
-|---|---|
-| `KeepAlivePeriod=15s`、`MaxIdleTimeout=60s`（已提取为 `quicKeepAlivePeriod`/`quicMaxIdleTimeout`，值逐字不变） | `internal/client/transport.go`（qcfg 构造） |
-| `HandshakeIdleTimeout=budget+2s`（p2p#23：握手死活归 opCtx 单一裁决） | 同上 |
-| wire 单帧上限 1MB；控制面读走 `ReadMsgWithDeadline`，预算 `ctrlWaitBudget=180s` | `internal/wire/wire.go`、`internal/client/transfer.go:84` |
-| wire 消息类型 1–11 固定，**无 Ping** | `internal/wire/wire.go` |
+实测：客户端只在建立会话时注册一次（`client.go:229`，TTL=1h），无 heartbeat/renew 循环。
 
-**结论**：直连路径保活由 QUIC 层承担（15s PING）；中继路径由 TCP + 中继 idle 超时承担。wire 不加 Ping 是合理取舍——加类型即动冻结区（`internal/wire/**` 破坏性冻结，PRODUCT.md:109），且 QUIC/TCP 两层已覆盖。新增断言 `quic_keepalive_test.go`：keepalive < MaxIdleTimeout（quic-go 语义，否则 PING 永不触发）且 ≤30s（NAT 窗下界）。
+**为何不判为缺口**：节点租约是**应用层**语义（节点在注册中心目录里的有效期），
+与 NAT 映射保活是两件事——NAT 保活由**信令 WS 的 ping（20s）**与 **QUIC keepalive（15s）**承担，
+两者都与节点租约无关。节点 1h 后从目录消失符合「公告/节点是短租约对象」的设计。
+长驻 `mailbox` Watcher 已有心跳续租（`invite.go:174-187`），覆盖常驻场景。
 
-## 二、信令 WS 层
+**但语义未写清**：仓内文档未显式说明「节点租约无续租 ⇒ 1h 后自动摘除」，
+容易被误读成「注册了就能长期在目录里」⇒ 建议后续在 `docs/PRODUCT.md` 的注册中心
+一节补一句（**属文档澄清，不改行为**）。
 
-| 现状值 | 出处 |
-|---|---|
-| `PingPeriod=20s < IdleTimeout=2min`，`WriteWait=10s` | `signaling.go:55-58`（DefaultConfig）、`config.go:214-217`（setDefaults） |
-| 不变量双道强制：`NewHub` panic（构造期）+ `validate` error（启动期） | `signaling.go:112-115`、`config.go:424-430` |
-| janitor 间隔 = min(ttlFloor/2, 30s)，下限 250ms；UnpairedTTL 5min 短 TTL 提前回收 | `signaling.go:371-395`（p2p#46） |
-| SessionTTL 10min；UnpairedTTL 5min 与配对码 CodeTTL 5min 对齐 | `signaling.go:54-63`、`registry/pairing.go:40-44` |
+**F4 前置提醒（#109）**：将来若做「信令长驻/断线重连」（hello 重验租约的路径），
+必须先补周期续租——否则 >1h 的进程重连会被 `4003 节点未注册或租约已过期` 拒之门外。
+现状无此路径（信令通道候选交换后即关、升级复用同通道），故仅为未来工作登记。
 
-**结论**：p2p#38 的「不变量从注释升级为断言」**已经做完且是双道的**——本单不重复造。本次新增的是**默认值双源对账**（config.setDefaults ↔ signaling.DefaultConfig 各写一遍，漂移即 p2p#38 同款死配置）：`config/keepalive_alignment_test.go` 钉 6 个时长 + 4 个整数字段，外加「出厂默认本身 ping<idle」形态断言（防「只改 setDefaults 不跑 validate」的嵌入构造路径）。
+## 3. 本轮新增的守卫（把口径钉成断言）
 
-## 三、中继层
+### 3.1 NAT/跨层口径（`internal/client/keepalive_audit_test.go`，#107）
 
-| 现状值 | 出处 |
-|---|---|
-| `idleTimeout=2min`、`maxLifetime=30min`、`maxActiveChannels=1024`、`waitingTimeout=60s`、`maxConnsPerIP=16`、`minBytesPerSec=32KB/s` | `relay.go:30-45` |
-| config 默认与包常量**当前同值**（idle 2min / lifetime 30min / active 1024 / waiting 60s / mbps 10） | `config.go:236-239` vs `relay.go` |
-| 生产路径传 config 值、零值回退走包常量（双源） | `cmd/p2pd/main.go:156` → `relay.Serve` 归一化 |
-| 空闲超时、生命周期超时已入排障文档 | `docs/TROUBLESHOOTING.md:36` |
+1. `TestQUICKeepAliveBeatsNATMapping` —— QUIC keep-alive < NAT 映射超时下界（30s）。
+2. `TestSignalingPingBeatsIdleTimeout` —— 信令 ping 同时满足 < idle **且** < NAT 映射下界。
 
-**结论**：双源当前一致但无断言——新增 `relay/keepalive_alignment_test.go` 对账（3 时长 + 3 整数 + 带宽折算 ≥ 限速下限）。跨层错配 F1/F2 见 §6。
+**为什么必须新增**（与既有判据互补，不是重复）：
 
-## 四、registry 租约层
+- 既有 config 层断言只覆盖「ping < idle」（p2p#38 家族）⇒ **ping = 40s 时它仍绿**
+  （40s < 120s），但 40s > NAT 下界 30s ⇒ WS 的 TCP 映射先于 ping 失效 ⇒ 静默劣化。
+- 本判据覆盖的正是这段区间 ⇒ 两层判据**互补**，缺一不可。
 
-| 现状值 | 出处 |
-|---|---|
-| `setupNode` 注册 TTL=1h，**无续租循环**，进程退出注销 | `client.go:221-235` |
-| Sweep 30s；MinNodeTTL 5min / MaxNodeTTL 24h；announce MaxTTL 168h | `cmd/p2pd/main.go:33`、`config.go:203-206` |
-| 信令准入校验租约（hello 时一次性） | `signaling/handler.go:139-143` |
-| 长驻 `mailbox` Watcher 每轮心跳续租 | `invite.go:174-187` |
+**负对照（实跑）**：
 
-**结论**：一次性会话模型（register→配对→传输→deregister，分钟级）下 1h TTL 自洽。Sweep 30s ≪ MinNodeTTL 5min，过期回收有界。**F4 边缘注记**：>1h 的会话若需信令重连（hello 重验租约）会撞过期——但现状信令通道候选交换后即关、升级复用同通道，不存在该重连路径；将来若做「信令长驻/重连」需先补续租。`--discoverable` 长驻模式已有 Watcher 续租覆盖。
+- keep-alive 改 60s ⇒ 守卫红（`未小于 NAT 映射超时下界 30s`）；
+- ping 改 40s（仍 < idle ⇒ config 层断言仍绿）⇒ 本守卫红 ⇒ 证明补的是 config 层覆盖不到的区间；
+- 还原 ⇒ 绿。
 
-## 五、重公告/429 层
+### 3.2 quic-go 语义半边 + 配对时序（`quic_keepalive_test.go`、`keepalive_invariants_test.go`，#109）
 
-| 现状值 | 出处 |
-|---|---|
-| 公告 15min 单发（已提取 `announceTTL`，值不变），无重公告循环 | `client.go:1001` |
-| 失败路径**保留公告**至 TTL 自消，避免与 supervisor 重派竞态 | `client.go:838-843` 注释 |
-| 429：`httpjson.RetryAfterTransport` → sink → `retry.DelayHint`，本轮门控、MaxDelay 封顶 | `client.go:253-279`、`resolve_retryafter_test.go` |
-| resolveRetry 500ms±20% 抖动（防并发接收方齐步冲击） | `client.go:239+` |
+3. `TestQUICKeepAliveInvariants` —— `quicKeepAlivePeriod < quicMaxIdleTimeout`：quic-go 语义下
+   keepalive ≥ MaxIdleTimeout 则 PING 永不触发（连接先被 idle 杀死），保活形同虚设。
+   **与 3.1 分工**：3.1 钉「keepalive 别调大（≥30s）」，本条钉「MaxIdleTimeout 别调小（≤keepalive）」——
+   两个方向各一条，缺一不可（MaxIdleTimeout 降到 10s 时只有本条会红）。
+   注：常量已提取为 `quicKeepAlivePeriod`/`quicMaxIdleTimeout`（值与历史字面量逐字一致），
+   本测试直接引用符号，**杜绝字面量漂移**。
+4. `TestAnnounceOutlivesChannelWait` —— `announceTTL ≥ channelJoinWait`：公告先于等待窗过期
+   则接收方 resolve 落空、发送方白等，配对必然失败。当前 15min ≥ 10min；5min 余量同时覆盖
+   「失败路径保留公告等 supervisor 重派」的设计（`Send` 注释）。
+   **注意**：本断言只钉两常量的相对关系；**实际生效窗口是三者最小值（F3）**，见 §4。
 
-**结论**：429/Retry-After 闭环与 Syncthing globaldisco 的 `Reannounce-After`/`429` 节流语义同构 ✅。公告寿命（15min）≥ 信道等待（10min）✅——已提取 `announceTTL`/`channelJoinWait` 常量并断言（`keepalive_invariants_test.go`）。但「实际有效配对窗口」由第三个常量决定：见 F3。
+### 3.3 双源默认值对账（`config/keepalive_alignment_test.go`、`relay/keepalive_alignment_test.go`，#109）
 
-## 六、发现与处置
+同一组默认值在 **config.setDefaults（p2pd 生产路径）** 与 **库内 DefaultConfig/包常量（程序化构造路径）**
+各写一遍，漂移即 p2p#38 同款「零告警死配置」——validate 用一套值放行、运行时跑另一套值。
+
+5. `TestSignalingDefaultsMatchLibraryDefaults` —— 信令 6 时长 + 4 整数字段双源逐项对账
+   （负对照：任一侧单改 ⇒ 红）。
+6. `TestSignalingDefaultPingBelowIdle` —— 出厂默认本身 `ping ∈ (0, idle)`（防「只改 setDefaults
+   不跑 validate」的嵌入构造路径拿到违例默认）。
+7. `TestConfigDefaultsMatchRelayDefaults` —— 中继 3 时长 + 3 整数双源对账，外加
+   **带宽折算 ≥ 限速下限**（`mbps×1e6/8 ≥ minBytesPerSec`，否则配置意图被静默钳制）。
+
+**负对照（实跑）**：config 侧 `signaling.ping_period` 默认单改 30s ⇒ 用例 5 红；
+`relay.go` 的 `idleTimeout` 单改 3min ⇒ 用例 7 红；还原 ⇒ 绿。
+
+## 4. 发现与处置（#109 增量，只报告不改缺省值）
 
 ### F1（中）中继 idle 2min < 控制面预算 180s ⇒ 中继路径授权窗口只有直连的一半
 
-- **链路**：manifest → 接收端逐文件授权（人工停顿）→ `MsgAccept`。停顿期间无字节流动。
-- **直连路径**：QUIC keepalive 15s 撑着，发送端 `ReadMsgWithDeadline(180s)` 等满 3 分钟。
-- **中继路径**：`relay.idleTimeout=2min` 先到 ⇒ 管道被关（TROUBLESHOOTING.md:36 已记「2min 空闲」），发送端在第 120s 收到连接关闭错误，**授权窗口实际只有 2 分钟**。
-- **不挂死**（有界失败、断点续传可恢复），但**同一用户在两条路径上待遇不同**，且 180s 预算在中继路径是死数字。
+- **链路**：manifest → 接收端**逐文件授权（人工停顿，双方无字节）** → `MsgAccept`。
+- **直连路径**：QUIC keepalive 15s 撑着，发送端 `ReadMsgWithDeadline(180s)`（`transfer.go:84`）等满 3 分钟。
+- **中继路径**：`relay.idleTimeout=2min` 先到 ⇒ 管道被关（`TROUBLESHOOTING.md:36` 已记「2min 空闲」），
+  发送端在第 120s 收到连接关闭——**授权窗口实际只有 2 分钟，180s 预算是死数字**。
+- **不挂死**（有界失败、断点续传可恢复），但**同一用户两条路径待遇不同**。
 - **缓解（现成）**：`PB_P2P_RELAY_IDLE_TIMEOUT` 已可调（`config.go:79`），运营侧抬到 ≥180s 即对齐。
-- **处置**：**本报告不改缺省值**（改 idle 默认=动资源治理，需拍板）。建议后续单拍板三选一：a) 缺省抬到 180s+；b) 保持 2min 并在 TROUBLESHOOTING 明写「中继路径授权窗口 2min」；c) 维持现状。**在拍板前，本报告是该问题的真相源。**
+- **处置**：本报告**不改缺省值**（改 idle 默认 = 动 p2p#49 的资源治理拍板）。后续单三选一：
+  a) 缺省抬到 180s+；b) 保持 2min 并在 TROUBLESHOOTING 明写「中继路径授权窗口 2min」；c) 维持现状。
+  **拍板前本报告是该问题的真相源。**
 
 ### F2（低）中继 30min 生命周期 × 10Mbps ≈ 2.25GB 单会话体积上限
 
-- 30min × 10Mbps/8 = 2.25GB：**默认配置下超过约 2.25GB 的文件走中继必在 30min 处被掐**（`maxLifetime` 不因流量顺延，`relay.go` expireAt 语义），靠断点续传 + 重派恢复。
-- TROUBLESHOOTING.md:36 已记「30min 上限」，但**体积换算未写**——用户不知道 10GB 文件要断 4 次。
-- **处置**：本报告补记换算；文档补句可随后续文档 PR。不改代码（30min 是 p2p#49 资源治理拍板值）。
+- 30min × 10Mbps/8 = 2.25GB：**默认配置下超过约 2.25GB 的文件走中继必在 30min 处被断**
+  （`maxLifetime` 不因流量顺延），靠断点续传 + 重派恢复。
+- `TROUBLESHOOTING.md:36` 已记「30min 上限」，但**体积换算未写**——用户不知道 10GB 文件要断 4 次。
+- **处置**：本报告补记换算；文档补句随后续文档 PR。不改代码（30min 是 p2p#49 资源治理拍板值）。
 
 ### F3（中）配对窗口三常量不一致：15min / 10min / 5min，实际生效 = 5min
 
 | 常量 | 值 | 出处 |
 |---|---|---|
-| `announceTTL`（公告寿命） | 15min | `client.go:1001` |
-| `channelJoinWait`（发送/接收方信道等待） | 10min | `client.go:857,938` |
+| `announceTTL`（公告寿命） | 15min | `client.go` setupNodeAnnounce（已提取常量） |
+| `channelJoinWait`（发送/接收方信道等待） | 10min | `client.go` sendChannel/receiveFrom（已提取常量） |
 | `signaling.unpaired_ttl`（**未配对会话 janitor 回收**） | 5min | `config.go:222` → `signaling.go:391-395` |
 
-- **实际有效配对窗口 = 最小者 = 5min**：第 5 分钟 janitor 广播「会话超时」杀掉未配对会话，`channelJoinWait` 的 10min 是**死配置**（永远等不到就先被服务端杀）。
+- **实际有效配对窗口 = 最小者 = 5min**：第 5 分钟 janitor 广播「会话超时」杀掉未配对会话，
+  `channelJoinWait` 的 10min 是**死配置**（永远等不到就先被服务端杀）。
 - 不挂死、有界失败、报错可读——**但三个常量语义倒挂**，读代码会得出「等 10min」的错误预期。
-- **处置**：本报告钉事实；对齐需拍板（a) `channelJoinWait` 降到 ≤5min 与现实一致；b) `unpaired_ttl` 抬到 10min 真给 10min 窗口；c) 维持并注释）。涉及缺省行为，**不在本单改**。
+- **处置**：本报告钉事实；对齐需拍板（a) `channelJoinWait` 降到 ≤5min 与现实一致；
+  b) `unpaired_ttl` 抬到 10min 真给 10min 窗口；c) 维持并注释）。涉及缺省行为，**不在本单改**。
 
-### F4（注记）节点租约 1h 无续租
+### F4（前置提醒）见 §2——未来做信令长驻/重连时必须先补节点续租。
 
-见 §4 结论：一次性会话模型自洽，长驻 Watcher 已续租。**将来做信令长驻/重连时必须先补续租**——记入本报告防遗忘。
+## 5. 出处
 
-## 七、本次新增断言清单
-
-| # | 测试 | 断言 | 负对照 |
-|---|---|---|---|
-| 1 | `internal/client/quic_keepalive_test.go` | keepalive < MaxIdleTimeout 且 ≤30s | keepalive 改 61s ⇒ 红 |
-| 2 | `internal/client/keepalive_invariants_test.go` | `announceTTL ≥ channelJoinWait` | announceTTL 改 5min ⇒ 红 |
-| 3 | `internal/config/keepalive_alignment_test.go` | 信令默认值双源对账（6 时长+4 整数）+ 出厂默认 ping<idle 形态 | 任一侧默认值单改 ⇒ 红 |
-| 4 | `internal/relay/keepalive_alignment_test.go` | 中继默认值双源对账（3 时长+3 整数+带宽折算≥限速下限） | 任一侧默认值单改 ⇒ 红 |
-| 5 | 既有（p2p#38，不重复造） | `validate` + `NewHub` 双道 Ping<Idle + `hub_guard_test`/`TestSignalingPingPeriodBelowIdleTimeoutRejected` | — |
-
-配套代码改动（**值逐字不变**，纯提取）：`transport.go` 提取 `quicKeepAlivePeriod`/`quicMaxIdleTimeout`；`client.go` 提取 `announceTTL`/`channelJoinWait`。
-
-## 八、Syncthing 对照（口径出处）
-
-| Syncthing | 规范出处 | 本仓对应 |
-|---|---|---|
-| BEP `PING` 每 90s（防 NAT/firewall 超时） | `specs/bep-v1.rst` | 直连=QUIC keepalive 15s；中继=TCP+idle 超时（wire 无 Ping，见 §1 结论） |
-| globaldisco `Reannounce-After`/`Retry-After`/`429` 节流 | `specs/globaldisco-v3.rst` | 429 Retry-After 闭环 ✅（§5）；公告单发+TTL 自消（一次性会话模型，无需重公告） |
-| localdisco 30–60s 周期公告 | `specs/localdisco-v4.rst` | 不适用（无常驻发现；registry 公告走 TTL 租约） |
-| 设备常驻 + 周期 ping 模型 | 全局 | 本仓是**一次性会话**模型：靠「会话短 + 有界预算」而非周期 ping；两模型保活要求不同，不可直接照搬 90s 口径 |
+- **Syncthing 规范**（`syncthing/docs` `specs/`，2026-12-10 拉取）：`bep-v1.rst`（PING 90s/消息类型）、
+  `globaldisco-v3.rst`（Reannounce-After/429 节流）、`localdisco-v4.rst`（30–60s 公告）、
+  `relay-v1.rst`（不透明管道）。
+- **本仓**：`docs/PRODUCT.md`（维护模式/冻结区）、`docs/TROUBLESHOOTING.md:36`（2min/30min 排障口径）、
+  `internal/{client,relay,signaling,registry,config}` 源码（file:line 见各节）。
+- **关联单**：p2p#91（本单）、p2p#38（信令不变量）、p2p#46（janitor 短 TTL）、p2p#49（中继治理）、
+  p2p#39（反射器静默停摆）、**p2p#98/#99**（控制面 180s 有界预算——F1 的分母出处，其值本报告只引用不重复计功）。
 
 ---
 
-*核查完毕。F1/F3 涉及缺省值变更，待拍板（可并入 D3 豁免范围讨论）；F2 随文档补句；F4 为未来工作前置提醒。*
+*核查完毕。F1/F3 涉及缺省值变更待拍板（可并入 D3 豁免范围讨论）；F2 随文档补句；F4 为未来工作前置提醒。*
