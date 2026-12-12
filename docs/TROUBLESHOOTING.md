@@ -33,7 +33,7 @@ p2pc doctor --registry http://r:12346 --json   # 机读(退出码 1=有阻断项
 | 走不了直连（慢、绕中继） | `p2pc doctor` 看 `reflector` | `∴ 候选交换完成 own_pub4=0 …` = 没拿到公网候选；`∴ 单族打洞失败 fam=v4/v6 err=… targets_public=false` 区分「对端候选缺」vs「NAT 不可达」；服务端查 `reflector.enabled` 与 UDP 出站 |
 | 回退不到中继 / 中继连不上 | `p2pc doctor` 看 `relay` | `∴ 中继地址发现 addr=… source=…`——用的哪个端口、从哪发现（`registry /health relay_port` vs `历史默认 12347`）；服务端 `中继拒绝:*`：`单 IP 并发达上限`/`等待配对槽已满`/`活动信道已达上限` |
 | 版本不兼容 | 升级较旧一端 | 报错 `传输协议版本不兼容: 本端 vN,对端 vM——请升级较旧的一端` |
-| 传输中途断 | 两端 debug + p2pd 日志 | 服务端 `∴ 中继管道结束 reason=…`：`空闲或生命周期超时`（2min 空闲/30min 上限）、`对端断开`（网络中断）、`进程停机`；`信令断开:非 data 帧/帧超限` = 协议违规（客户端 bug）；`信令对端离开` / `信令会话超时回收` |
+| 传输中途断 | 两端 debug + p2pd 日志 | 服务端 `∴ 中继管道结束 reason=…`：`空闲或生命周期超时`（2min 空闲/30min 上限）、`对端断开`（网络中断）、`进程停机`；`信令断开:非 data 帧/帧超限` = 协议违规（客户端 bug）；`信令对端离开` / `信令会话超时回收`。**换算口径**：30min 上限在缺省 10Mbps 下 ≈ **2.25GB/会话**——更大文件走中继会在 30min 处被断，靠断点续传续传（出处与处置见 `docs/KEEPALIVE-AUDIT.md` §4 F2） |
 | 打洞慢 / CI 偶发打洞失败 | 两端 debug | `打洞成功 fam=… elapsed=… budget=…` 读耗时；`单族打洞失败` 读单族死因；`∴ 中继等待超时清扫 reaped=…` 看服务端等待槽压力 |
 | 传输卡住不动（双方都没报错） | 两端 debug，看双方走的承载路径 | 控制面等待（manifest / meta / fileAck / final）**现在有 180s 上限**，超时即报 `manifest 接收: … i/o timeout` 这类明确错误，不会再无限期挂着。仍挂 ⇒ 读「传输挂死：承载路径不一致」一节 |
 | 配置不生效 | p2pd 启动日志 | 未识别键 → `未识别的配置键(将忽略,检查拼写): …`；`log.level` 非法**启动即拒**；启动 JSON 行 `log_level=…` 确认生效值。配置四方对账测试（setDefaults↔knownKeys↔结构体↔Load 实读）守「死配置」回归 |
