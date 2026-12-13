@@ -78,7 +78,7 @@ type Client struct {
 	reg *registryAPI
 
 	relayMu    sync.Mutex
-	relayCache string // 中继地址发现结果(一次发现,整场复用)
+	relayCache []string // 中继池发现结果(一次发现,整场复用;p2p#89 单元素=旧行为)
 }
 
 // New 构造客户端（加载/生成节点身份密钥）。
@@ -148,42 +148,83 @@ func GenerateCode() (string, error) {
 	return sb.String(), nil
 }
 
-func (c *Client) relayAddr() string {
+// relayAddrs 中继池（p2p#89 / Layer A2）：拨号/探测按此列表**配置序顺延**。
+// 显式 RelayAddr ⇒ 单元素；否则读 /health 的 relay_pool（服务器自报列表）；
+// 老服务器无该字段 ⇒ 回退旧推导（registry host + relay_port/12347）单元素
+// ——缺省与旧版逐字一致（单元素=旧行为）。
+func (c *Client) relayAddrs() []string {
 	if c.opt.RelayAddr != "" {
-		return c.opt.RelayAddr
+		return []string{c.opt.RelayAddr}
 	}
 	c.relayMu.Lock()
 	defer c.relayMu.Unlock()
-	if c.relayCache != "" {
+	if len(c.relayCache) > 0 {
 		return c.relayCache
 	}
 	// registry 常带端口(http://host:22346),取主机后换中继端口
 	// ——直接拼接会得到 host:22346:12347(215 部署实测踩坑)。
 	// pkg/convert.HostOnly 单源(收编本仓 HostOnly 型逻辑):
 	host := convert.HostOnly(hostOf(c.opt.Registry))
-	// 中继端口经注册中心 /health 的 relay_port 自发现(服务器自报,端口拓扑任意);
-	// 老服务器无该字段 → 回退历史默认 12347。
-	port := 12347
+	h, err := c.discoverHealth()
 	source := "历史默认 12347"
-	if p := c.discoverRelayPort(); p > 0 {
-		port = p
-		source = "registry /health relay_port"
+	var addrs []string
+	switch {
+	case err == nil && len(h.RelayPool) > 0:
+		addrs = append(addrs, h.RelayPool...)
+		source = "registry /health relay_pool"
+	default:
+		// 中继端口经注册中心 /health 的 relay_port 自发现(服务器自报,端口拓扑任意);
+		// 老服务器无该字段 → 回退历史默认 12347。
+		port := 12347
+		if err == nil && h.RelayPort > 0 {
+			port = h.RelayPort
+			source = "registry /health relay_port"
+		}
+		addrs = []string{net.JoinHostPort(host, strconv.Itoa(port))}
 	}
-	c.relayCache = net.JoinHostPort(host, strconv.Itoa(port))
-	// 排障:「连不上中继」先看这里——用的哪个端口、从哪发现的。
-	c.debug("中继地址发现", "addr", c.relayCache, "source", source, "registry", c.opt.Registry)
-	return c.relayCache
+	c.relayCache = addrs
+	// 排障:「连不上中继」先看这里——拨哪个、池里几个、从哪发现的。
+	// addr=优先级头名(旧字段,TROUBLESHOOTING 引用面不变);pool>1 才有顺延意义。
+	c.debug("中继地址发现", "addr", addrs[0], "pool", addrs, "source", source, "registry", c.opt.Registry)
+	return addrs
+}
+
+// relayAddr 优先级头名地址。单地址消费方(旧语义面)用;拨号/探测走
+// relayAddrs 池顺延。
+func (c *Client) relayAddr() string {
+	return c.relayAddrs()[0]
+}
+
+// relayReachable 逐个探测中继(p2p#89 池语义:任一可连通即有兜底)。
+// 预算按池均分:单元素时 perAddr == 整体预算(与旧单地址探测逐字一致);
+// 池 N 个时总耗时 ≤ 预算(每项下限 200ms,防均分到 0 变成瞬间误判)。
+func relayReachable(addrs []string, budget time.Duration) bool {
+	if len(addrs) == 0 {
+		return false
+	}
+	per := budget / time.Duration(len(addrs))
+	if per < 200*time.Millisecond {
+		per = 200 * time.Millisecond
+	}
+	for _, addr := range addrs {
+		if conn, err := net.DialTimeout("tcp", addr, per); err == nil {
+			_ = conn.Close()
+			return true
+		}
+	}
+	return false
 }
 
 // healthResp 注册中心 /health 自报(端口拓扑由服务器自报,客户端不硬编码)。
 type healthResp struct {
-	Status    string `json:"status"`
-	Version   string `json:"version"`
-	RelayPort int    `json:"relay_port"`
+	Status    string   `json:"status"`
+	Version   string   `json:"version"`
+	RelayPort int      `json:"relay_port"`
+	RelayPool []string `json:"relay_pool"` // 中继池(p2p#89);老服务器无该字段=空
 }
 
 // fetchHealth GET {base}/health,带超时;非 200/解码失败报错。
-// discoverRelayPort 与排障自检(doctor)共用:自检探的必须是真实传输用的
+// discoverHealth 与排障自检(doctor)共用:自检探的必须是真实传输用的
 // 同一个端点,两套探法漂移会让自检结论与实际传输路径对不上。
 func fetchHealth(base string, timeout time.Duration) (healthResp, error) {
 	var h healthResp
@@ -207,15 +248,12 @@ func fetchHealth(base string, timeout time.Duration) (healthResp, error) {
 	return h, nil
 }
 
-// discoverRelayPort GET {registry}/health 读 relay_port;失败返回 0(调用方回退默认)。
-// 裸域名先经 expandFirst 补 scheme/端口——直接拼 /health 无协议头必然失败,
-// 自发现形同虚设(恒回退 12347,非默认端口部署直连不到中继)。
-func (c *Client) discoverRelayPort() int {
-	h, err := fetchHealth(expandFirst(c.opt.Registry), 2*time.Second)
-	if err != nil {
-		return 0
-	}
-	return h.RelayPort
+// discoverHealth GET {registry}/health(读 relay_port/relay_pool 等自报);
+// 失败返回零值(调用方回退默认)。裸域名先经 expandFirst 补 scheme/端口——
+// 直接拼 /health 无协议头必然失败,自发现形同虚设(恒回退 12347,非默认
+// 端口部署直连不到中继)。
+func (c *Client) discoverHealth() (healthResp, error) {
+	return fetchHealth(expandFirst(c.opt.Registry), 2*time.Second)
 }
 
 // setupNode 注册节点租约；返回 best-effort 注销函数。
@@ -742,13 +780,11 @@ func (c *Client) establish(sw *xswap, sock4, sock6 *net.UDPConn, mapped string, 
 
 	// 中继可达性探测(缺省 2s,p2p#51 可配):不可用则长打洞兜底(旧行为);
 	// 仅直连模式(-no-relay)或策略禁用中继回退时跳过探测。
+	// 池语义(p2p#89):任一中继可连通即有兜底,预算按池均分。
 	noRelay := c.opt.NoRelay || !c.opt.Direct.RelayFallbackEnabled
 	relayOK := false
 	if !noRelay {
-		if conn, derr := net.DialTimeout("tcp", c.relayAddr(), c.opt.Direct.RelayProbeTimeout); derr == nil {
-			_ = conn.Close()
-			relayOK = true
-		}
+		relayOK = relayReachable(c.relayAddrs(), c.opt.Direct.RelayProbeTimeout)
 	}
 	if !relayOK {
 		fallReason := "中继不可用"
@@ -843,7 +879,7 @@ func (c *Client) establish(sw *xswap, sock4, sock6 *net.UDPConn, mapped string, 
 		}
 		relayCh := make(chan relayRes, 1)
 		async.GoSafeLabeled("p2p-s1-relay-preconnect", func() {
-			rx, rerr := establishRelay(session, c.relayAddr(), relayToken(session), isSender)
+			rx, rerr := establishRelayPool(session, c.relayAddrs(), relayToken(session), isSender)
 			relayCh <- relayRes{x: rx, err: rerr}
 		})
 
@@ -913,7 +949,7 @@ func (c *Client) establish(sw *xswap, sock4, sock6 *net.UDPConn, mapped string, 
 	if relayPre != nil {
 		x = relayPre
 	} else {
-		x, rerr = establishRelay(session, c.relayAddr(), relayToken(session), isSender)
+		x, rerr = establishRelayPool(session, c.relayAddrs(), relayToken(session), isSender)
 	}
 	if rerr != nil {
 		teleReason = "relay_failed"

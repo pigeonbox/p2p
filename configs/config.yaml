@@ -75,6 +75,9 @@ reflector:
 relay:
   enabled: true
   port: 12347
+  # 中继池(p2p#89):多中继 host:port,配置序=优先级,拨号失败顺延。
+  # 空(缺省)=单中继,/health 以 relay_pool 单元素自发现,行为与旧版逐字一致。
+  # pool: ["relay1.example:12347", "relay2.example:12347"]
   mbps_per_channel: 10  # 单信道带宽上限(0=不限)
   max_waiting: 1024     # 等待配对连接数上限
   max_conns_per_ip: 16  # 单 IP 并发连接上限(防随机 token 占满等待槽)
