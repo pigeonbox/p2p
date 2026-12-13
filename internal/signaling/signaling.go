@@ -60,7 +60,10 @@ func DefaultConfig() Config {
 		MaxSessionsPerNode: 8,
 		MaxTotalSessions:   1024,
 		MaxUnpairedPerIP:   64,
-		UnpairedTTL:        5 * time.Minute, // 与配对码 TTL 对齐:码 5min 过期前信道必须还在
+		// 2026-12-13 F3 拍板 5min→10min:对齐客户端信道等待 channelJoinWait
+		// (10min),否则 janitor 第5分钟杀会话、客户端白等;仍 ≥ pairing.code_ttl
+		// 5min(码过期前信道还在)且 ≤ SessionTTL(归一上限)。
+		UnpairedTTL: 10 * time.Minute,
 	}
 }
 

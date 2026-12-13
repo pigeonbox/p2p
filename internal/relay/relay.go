@@ -37,9 +37,13 @@ const (
 	// maxConnsPerIP 单 IP 并发连接上限(2026-10-05 审计 P2:此前随机 token
 	// 可占满全局 1024 等待槽令所有用户不可用;读写阶段一并计入)
 	maxConnsPerIP = 16
-	// p2p#49:配对后管道治理——空闲超时与信令 idle_timeout 口径对齐(2min),
-	// 生命周期上限与活动信道全局上限对齐 maxWaiting 的容量设计。
-	idleTimeout       = 2 * time.Minute
+	// p2p#49:配对后管道治理——生命周期上限与活动信道全局上限对齐
+	// maxWaiting 的容量设计。空闲超时 2026-12-13 拍板 F1 从 2min 抬到 4min:
+	// 必须覆盖控制面预算 ctrlWaitBudget=180s(internal/client/transfer.go),
+	// 否则中继路径的人工授权窗口(manifest→MsgAccept 双方无字节)只有直连
+	// 的一半(120s vs 180s)——4min=240s 留 60s 余量。判据见
+	// internal/client/keepalive_budget_test.go。
+	idleTimeout       = 4 * time.Minute
 	maxLifetime       = 30 * time.Minute
 	maxActiveChannels = 1024
 )
@@ -54,7 +58,8 @@ type Params struct {
 	MaxConnsPerIP int
 	// WaitingTimeout 等待配对超时(0=默认)。
 	WaitingTimeout time.Duration
-	// IdleTimeout 配对后管道空闲上限(0=默认 2min:无字节即关,p2p#49)。
+	// IdleTimeout 配对后管道空闲上限(0=默认 4min:无字节即关,p2p#49;
+	// 2026-12-13 F1 拍板 2min→4min,须 > ctrlWaitBudget 180s)。
 	IdleTimeout time.Duration
 	// MaxChannelLifetime 配对后管道最长生命周期(0=默认 30min,p2p#49)。
 	MaxChannelLifetime time.Duration
