@@ -548,7 +548,9 @@ func pairCallbacks(autoAccept, stdinGate bool) client.PairCallbacks {
 		},
 		OnRequest: func(req client.PairRequestView) bool {
 			if jsonOut {
-				emitEvent("pair_request", map[string]any{"from": req.NodeID, "name": req.Name})
+				// short_id（p2p#90）：新增字段 only，旧字段 from/name 原样——
+				// 旧消费者解析不受影响；值与人读行/网页屏显同源（client.ShortNodeID）。
+				emitEvent("pair_request", map[string]any{"from": req.NodeID, "name": req.Name, "short_id": shortNodeID(req.NodeID)})
 			} else {
 				fmt.Printf("设备 %s（%s…）请求连接\n", pairPeerName(req), shortNodeID(req.NodeID))
 			}
@@ -634,11 +636,10 @@ func pairPeerName(req client.PairRequestView) string {
 	return "未知设备"
 }
 
+// shortNodeID 短格式委托 client.ShortNodeID（p2p#90）：算法单源在
+// internal/client，CLI 屏显与 p2pc-web 事件字段逐字同串。
 func shortNodeID(id string) string {
-	if len(id) > 8 {
-		return id[:8]
-	}
-	return id
+	return client.ShortNodeID(id)
 }
 
 // humanTTL 时长人话(5m0s → "5 分钟";Go duration 直出对人不友好)。

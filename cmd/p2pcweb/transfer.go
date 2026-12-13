@@ -56,6 +56,9 @@ type Event struct {
 	TTL   int64    `json:"ttl,omitempty"`   // pair_code：配对码剩余秒数
 	From  string   `json:"from,omitempty"`  // pair_request：敲门方 node_id
 	Name  string   `json:"name,omitempty"`  // pair_request：敲门方显示名
+	// ShortID pair_request：短 ID+校验位（p2p#90；client.ShortNodeID 下发，
+	// 与敲门方 CLI 自显同串——JS 只展示不重算，保证两端逐字一致）。
+	ShortID string `json:"short_id,omitempty"`
 }
 
 // Manager 单会话传输管理器。
@@ -236,7 +239,9 @@ func (m *Manager) pipe(r io.Reader) {
 			m.mu.Lock()
 			m.pairPending = true
 			m.mu.Unlock()
-			m.broadcast(Event{Type: "pair_request", From: from, Name: name})
+			// short_id（p2p#90）：服务端算好下发——算法单源 client.ShortNodeID，
+			// 网页与敲门方 CLI 屏显同串；旧前端缺字段时 JS 回退 slice(0,8)。
+			m.broadcast(Event{Type: "pair_request", From: from, Name: name, ShortID: client.ShortNodeID(from)})
 			continue
 		}
 		if state, ok := parsePairStateLine(line); ok {
