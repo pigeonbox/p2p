@@ -1,6 +1,9 @@
 # 本地发现（LAN beacon）小设计 —— p2p#88 / Layer A1
 
-> 状态：**设计稿**（2026-12-13，D3 豁免已拍板；单子要求「实现前的小设计」——本档即该设计）。
+> 状态：**已实现**（2026-12-13 随 Layer A1 落地，验收全过——断 registry e2e
+> `TestSendReceiveWithoutRegistry` 21.8s 全流程通）。本档为设计真相源；
+> 实现与设计的差异见 §10。
+> 原始状态：设计稿（2026-12-13，D3 豁免已拍板；单子要求「实现前的小设计」）。
 > 参照：Syncthing `localdisco-v4.rst`（UDP 单向公告、magic、30–60s 一发、instance_id）；
 > 本仓 `internal/reflect`（`fcb-reflect-v1` 文本魔行惯例）。
 > 硬口径：不加 CLI 旗标、不新增第三方依赖、**跨网段（registry 在）行为与现状逐字节一致**。
@@ -123,3 +126,21 @@ resolve 的 id 交叉核对（client.go:904）是身份口径，LAN 路径必须
 *设计完。实现拆分建议：① internal/beacon（协议+收发+盲值分层）→ ② channel
 编解码接口化（wsCodec/lanCodec）→ ③ 降级状态机接线（send/recv/反向亮码三形态）
 → ④ e2e 断 registry 冒烟。①② 可先行（纯增量），③④ 是行为面。*
+
+## 10. 实现与设计的差异（2026-12-13 落地时定）
+
+- **覆盖流**：LAN 兜底接入 `sendChannel`/`Receive`/`receiveFrom` 三缝——
+  **12 位口令流（send/recv）全链路覆盖**（验收冒烟即此流）。配对码 mint 流
+  （`SendPaired`/`ReceivePairedAsCreator` 的铸码/等待）与 `ReceivePaired` 的
+  claim 步走注册中心 HTTP，registry 缺席时本就无码可铸 ⇒ **不在 v1 范围**
+  （其 `receiveFrom` 尾段在 claim 成功后仍享兜底）。
+- **beacon 只发不听（亮码方）**：单向公告对齐 Syncthing；敲码方听+拨入，
+  亮码方仅临时 TCP 监听——不存在「双端同抢41027」的绑定冲突。
+- **IPv6 组播尽力而为**：加入失败自动降级纯 v4（v6-only 网为已知边界）；
+  IPv4 广播 + **127.0.0.1 自环副本**保证同机双端/测试确定性送达。
+- **accept 串行 + 每会话单次胜出**：并发配额退化为「同时只处理一个拨入」
+  （慢速占位被 5s hello 截止掐掉）；PAKE 门单 IP 连败 3 次封顶（在线枚举
+  防线）；门**过了才走传输尾段且不回环**。
+- **「registry 优先」的分辨点**：可达但 miss（敲错码）保持今日快速报错，
+  兜底只在**不可达**时触发（`anyRegistryReachable` 一次探测分辨）——
+  由 `TestReceiveWrongCodeFailsFastOnLiveRegistry` 钉住。
