@@ -5,33 +5,36 @@ import (
 	"fmt"
 )
 
-// 打洞判定互告帧（p2p#111，S1 并行化）。
+// 打洞后控制帧（p2p#111 判定互告 → p2p S3 族协商）。
 //
-// 为什么需要它：S1 的兜底监听只在「对端 punch 成功并拨入」时才有价值；
-// 而在**对称 NAT**（双方打洞必败 ⇒ 直连率恒 0）下，对端永远不会拨入
-// ⇒ 监听必然空转满一个 quicOpBudget（生产 9s）⇒ 实测端到端首字节 +8.87s
-// （见 docs/SYMMETRIC-NAT-RETEST.md）。
+// 三个帧型，同一把密钥（DeriveKey(session,"cand")）密封，靠 "t" 字段区分：
 //
-// 为什么不能「先落中继、监听放后台」：发送侧一旦先走上中继，而对端 punch 成功
-// ⇒ 对端只拨发送侧 ⇒ 承载错配（一中继/一直连）⇒ 正是 S1 要消灭的挂死形态。
-// ⇒ 必须先拿到「对端会不会拨入」这个结论再定承载，而结论只有一个来源：
-// **对端自己的 punch 结果** ⇒ 由对端经信令信道告知。
+//	post    打洞后自述：failed=我打洞失败；fam=我要拨的那一族（仅拨号方有意义）
+//	verdict v0.17.0 的旧判定帧（只有 failed）——形状保留，向后兼容旧对端
+//	ack     发送侧回执：「那一族的监听已就绪，可以拨了」
 //
-// 帧形态：与候选**同一把密钥**（DeriveKey(session,"cand")）密封的
-// {"t":"verdict","failed":<bool>} ⇒ 形状可辨（"t" 字段）、不新增密钥派生、
-// 不触碰传输 wire v5。能力位 candInfo.VerdictCap 为可选字段（旧对端忽略）。
-// 只有**对端广告了能力**才会发判定帧 ⇒ 旧对端绝不会收到无法识别的帧。
-const verdictFrameType = "verdict"
+// 为什么都放在信令信道（而不是传输 wire）：wire v5 是破坏性冻结线，往上加字段等于宣告 v6；
+// 信令层加帧不影响 wire 版本（沿用 candInfo「JSON 字段向后兼容」的老先例）。
+//
+// 能力位（candInfo）：VerdictCap=支持自述/判定互告（v0.17.0 引入）；
+// FamCap=支持**族协商**（S3 引入）⇒ 只有对端广告了 FamCap，本端才发 post 形状
+// （带族）与 ack ⇒ 旧对端收到的一直是它认识的 verdict 帧 ⇒ 互操作不劣化。
+const (
+	controlPost    = "post"
+	controlVerdict = "verdict"
+	controlAck     = "ack"
+)
 
-// verdictFrame 判定帧载荷（密封前的明文）。
-type verdictFrame struct {
+// controlFrame 控制帧载荷（密封前的明文）。
+type controlFrame struct {
 	T      string `json:"t"`
-	Failed bool   `json:"failed"`
+	Failed bool   `json:"failed,omitempty"`
+	Fam    string `json:"fam,omitempty"`
 }
 
-// sendVerdict 把本侧打洞判定发给对端。
-func sendVerdict(ch *channel, k [32]byte, failed bool) error {
-	plain, err := json.Marshal(verdictFrame{T: verdictFrameType, Failed: failed})
+// sendControl 发一条控制帧。
+func sendControl(ch *channel, k [32]byte, f controlFrame) error {
+	plain, err := json.Marshal(f)
 	if err != nil {
 		return err
 	}
@@ -42,50 +45,73 @@ func sendVerdict(ch *channel, k [32]byte, failed bool) error {
 	return ch.send(boxed)
 }
 
-// recvVerdict 读对端打洞判定（failed=true ⇔ 对端 punch 失败 ⇒ 对端不会拨入）。
-func recvVerdict(ch *channel, k [32]byte) (failed bool, err error) {
+// recvControl 读一条控制帧（post / verdict / ack 皆可）。
+func recvControl(ch *channel, k [32]byte) (controlFrame, error) {
 	boxed, err := ch.recv()
 	if err != nil {
-		return false, err
+		return controlFrame{}, err
 	}
 	plain, err := open(k, boxed)
 	if err != nil {
-		return false, fmt.Errorf("判定帧解密失败: %w", err)
+		return controlFrame{}, fmt.Errorf("控制帧解密失败: %w", err)
 	}
-	var v verdictFrame
-	if err := json.Unmarshal(plain, &v); err != nil {
-		return false, fmt.Errorf("判定帧解析: %w", err)
+	var f controlFrame
+	if err := json.Unmarshal(plain, &f); err != nil {
+		return controlFrame{}, fmt.Errorf("控制帧解析: %w", err)
 	}
-	if v.T != verdictFrameType {
-		return false, fmt.Errorf("非判定帧(t=%q)", v.T)
+	switch f.T {
+	case controlPost, controlVerdict, controlAck:
+		return f, nil
+	default:
+		return controlFrame{}, fmt.Errorf("非控制帧(t=%q)", f.T)
 	}
-	return v.Failed, nil
 }
 
-// peekVerdict 判断一个已收到的 data 帧负载是不是判定帧；是则给出其内容。
+// sendAck 发回执（「那一族的监听已就绪，可以拨了」）。
+func sendAck(ch *channel, k [32]byte) error {
+	return sendControl(ch, k, controlFrame{T: controlAck})
+}
+
+// recvAck 读回执。
+func recvAck(ch *channel, k [32]byte) error {
+	f, err := recvControl(ch, k)
+	if err != nil {
+		return err
+	}
+	if f.T != controlAck {
+		return fmt.Errorf("非回执帧(t=%q)", f.T)
+	}
+	return nil
+}
+
+// peekControl 判断一个已收到的 data 帧负载是不是控制帧；是则给出其内容。
 //
-// 升级路径读帧时用它**跳过**判定帧：只有「发送侧且自己失败」那一侧会读判定，
-// 另一侧的判定帧会滞留在信道里 ⇒ 不跳过就会被误当 offer ⇒ 升级失败。
-func peekVerdict(k [32]byte, raw []byte) (failed bool, ok bool) {
+// 升级路径读帧时用它**跳过**控制帧：自述/回执只在该阶段出现，若被误当 offer
+// ⇒ 升级静默失败；反之控制帧滞留在缓冲里 ⇒ 不跳过就会把控制帧误当 offer。
+func peekControl(k [32]byte, raw []byte) (controlFrame, bool) {
 	plain, err := open(k, raw)
 	if err != nil {
-		return false, false
+		return controlFrame{}, false
 	}
-	var v verdictFrame
-	if err := json.Unmarshal(plain, &v); err != nil || v.T != verdictFrameType {
-		return false, false
+	var f controlFrame
+	if err := json.Unmarshal(plain, &f); err != nil {
+		return controlFrame{}, false
 	}
-	return v.Failed, true
+	switch f.T {
+	case controlPost, controlVerdict, controlAck:
+		return f, true
+	}
+	return controlFrame{}, false
 }
 
-// recvOffer 读升级 offer；**跳过**打洞判定帧（见 peekVerdict 注释）。
+// recvOffer 读升级 offer；**跳过**控制帧（见 peekControl 注释）。
 func recvOffer(ch *channel, k [32]byte) ([]byte, error) {
 	for {
 		raw, err := ch.recv()
 		if err != nil {
 			return nil, err
 		}
-		if _, isVerdict := peekVerdict(k, raw); isVerdict {
+		if _, isControl := peekControl(k, raw); isControl {
 			continue
 		}
 		return raw, nil

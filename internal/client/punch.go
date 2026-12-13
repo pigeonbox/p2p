@@ -37,6 +37,10 @@ type candInfo struct {
 	// 可选字段 ⇒ 旧对端忽略（JSON 向后兼容）；**只有对端广告了能力本端才发判定帧**
 	// ⇒ 旧对端绝不会收到无法识别的帧。
 	VerdictCap bool `json:"verdict_cap,omitempty"`
+	// FamCap 本端支持**族协商**（S3）：打洞后自述里带「我要拨哪一族」，
+	// 对端据此定向监听 ⇒ 消除双族错位下的拨入扑空。
+	// 可选字段（旧对端忽略）；只有对端广告了该能力，本端才发带族的自述与回执。
+	FamCap bool `json:"fam_cap,omitempty"`
 }
 
 // sealOpen k_cand 加解密助手（nonce 前缀格式,与 wire 一致的思路）。

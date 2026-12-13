@@ -541,6 +541,59 @@ func (c *Client) listenFirstCtx(parent context.Context, socks []*net.UDPConn, se
 	return r.x, r.fam, nil
 }
 
+// listenOutcome 发送侧监听的结局。
+type listenOutcome struct {
+	x   *xport
+	fam string
+	err error
+}
+
+// postExchangeTimeout 打洞后自述的等待上限（对端广告了能力却沉默时的兜底）。
+//
+// 对端自述在它自己的打洞结束后立刻发出（快打洞预算 ≤1.5s）⇒ 正常只需一个 RTT；
+// 2s 给慢链路/高负载留余量，又不至于把「对端坏了」拖成一次长等待。
+const postExchangeTimeout = 2 * time.Second
+
+// startListen 启动发送侧监听并（需要时）回执「可以拨了」。
+//
+// socks：只含目标族 ⇒ **定向监听**（S3：族已知 ⇒ 不丢族 ⇒ 消除双族错位扑空）；
+// 含两族 ⇒ 双族竞速（现状行为，用于族未知时）。
+//
+// 回执（ack）：在监听协程**启动之后**立即发 ⇒ 对端拨号不早于监听就绪。
+// 即便对端的拨入先到，UDP 收包有缓冲 ⇒ 监听起来后仍能读到 ⇒ 不会扑空。
+func (c *Client) startListen(parent context.Context, socks []*net.UDPConn, session []byte, cert tls.Certificate, peerFP string, needAck bool, ch *channel, k [32]byte) <-chan listenOutcome {
+	out := make(chan listenOutcome, 1)
+	async.GoSafeLabeled("p2p-sender-listen", func() {
+		x, fam, err := c.listenFirstCtx(parent, socks, session, cert, peerFP)
+		out <- listenOutcome{x: x, fam: fam, err: err}
+	})
+	_laddr := ""
+	if len(socks) > 0 && socks[0] != nil {
+		_laddr = socks[0].LocalAddr().String()
+	}
+	c.log.Info("族协商:启动监听", "socks", len(socks), "ack", needAck, "local", _laddr)
+	if needAck && ch != nil {
+		async.GoSafeLabeled("p2p-sender-ack", func() {
+			if err := sendAck(ch, k); err != nil {
+				c.debug("族协商回执发送失败", "err", err)
+			}
+		})
+	}
+	return out
+}
+
+// waitAck 拨号方等回执；旧对端（无族协商）⇒ ackOK 已被直接关闭 ⇒ 立即返回。
+//
+// 回执超时（对端坏了）⇒ 照旧拨号（最坏退回现状行为，不劣化）。
+func (c *Client) waitAck(ackOK <-chan struct{}) {
+	select {
+	case <-ackOK:
+		c.log.Info("族协商:收到回执")
+	case <-time.After(postExchangeTimeout):
+		c.log.Info("族协商:回执超时,照旧拨号")
+	}
+}
+
 // regBase 为本次会话所用注册中心基址(遥测上报目标;空=不上报,p2p#51)。
 func (c *Client) establish(sw *xswap, sock4, sock6 *net.UDPConn, mapped string, session []byte, cert tls.Certificate, peer *candInfo, isSender bool, ch *channel, regBase string) (x *xport, via string, err error) {
 	// p2p#51 直连率遥测：补齐网络环境分桶与回退耗时。
@@ -576,12 +629,73 @@ func (c *Client) establish(sw *xswap, sock4, sock6 *net.UDPConn, mapped string, 
 	// ⇒ 必须先知道「对端会不会拨入」再定承载 ⇒ 结论只能来自对端自己的 punch 结果。
 	//
 	// 只有对端广告了能力才发 ⇒ 旧对端零影响（行为与改动前逐字节一致）。
+	// ============ 打洞后自述 + 族协商（S3）============
+	//
+	// 本侧自述两件事：
+	//   failed=我打洞失败没有（对端据此判断「我会不会拨入」）
+	//   fam   =我要拨的那一族（对端据此**定向监听**那一族 ⇒ 消除双族错位扑空）
+	//
+	// 形状随对端能力：只有对端广告 FamCap 才发带族的 post 与回执 ⇒ 旧对端（v0.17.0）
+	// 收到的一直是它认识的 verdict 帧 ⇒ 互操作不劣化（旧对端走现状路径）。
+	//
+	// ⚠️ 一个信道槽位只允许**一个**读者 ⇒ 自述/回执的收发全部在这一个协程里完成
+	// （否则与升级路径的读帧并发 ⇒ gorilla 只允许单读者）。
+	peerPost := make(chan controlFrame, 1)
+	ackOK := make(chan struct{})
+	postDone := make(chan struct{})
 	if peer.VerdictCap && ch != nil {
-		async.GoSafeLabeled("p2p-verdict-send", func() {
-			if err := sendVerdict(ch, k, punchErr != nil); err != nil {
-				c.debug("打洞判定发送失败", "err", err)
+		myFam := ""
+		if tgt != nil {
+			myFam = famOf(tgt.sock)
+		}
+		async.GoSafeLabeled("p2p-post-exchange", func() {
+			defer close(postDone)
+			shape := controlPost
+			if !peer.FamCap {
+				shape = controlVerdict
+			}
+			if err := sendControl(ch, k, controlFrame{T: shape, Failed: punchErr != nil, Fam: myFam}); err != nil {
+				c.debug("打洞自述发送失败", "err", err)
+				return
+			}
+			f, err := recvControl(ch, k)
+			if err != nil {
+				c.debug("打洞自述接收失败", "err", err)
+				return
+			}
+			peerPost <- f
+			if !isSender && punchErr == nil {
+				// 接收侧（拨号方）：等发送侧回执（它定向监听就绪后才发）
+				// ⇒ 拨号不早于监听就绪 ⇒ 不会扑空。
+				if !peer.FamCap {
+					// 旧对端（不支持族协商）⇒ 不会有回执 ⇒ **立即**可拨（不劣化）。
+					close(ackOK)
+					return
+				}
+				if err := recvAck(ch, k); err == nil {
+					close(ackOK)
+				}
 			}
 		})
+	} else {
+		close(postDone)
+	}
+
+	// 发送侧（监听方）等对端自述：据此决定「定向监听哪一族」或「直接落中继」。
+	peerFailed := false
+	peerFam := ""
+	havePeerPost := false
+	if isSender && peer.VerdictCap && ch != nil {
+		select {
+		case f := <-peerPost:
+			peerFailed = f.Failed
+			peerFam = f.Fam
+			havePeerPost = true
+		case <-time.After(postExchangeTimeout):
+			// 对端广告了能力却沉默 ⇒ 按现状路径（双族竞速）继续，不劣化。
+			c.log.Info("对端打洞自述超时,按现状路径继续")
+		}
+		c.log.Info("族协商:对端自述", "failed", peerFailed, "fam", peerFam)
 	}
 
 	if punchErr == nil {
@@ -592,15 +706,30 @@ func (c *Client) establish(sw *xswap, sock4, sock6 *net.UDPConn, mapped string, 
 		var derr error
 		var via string
 		if isSender {
-			// 发送侧双族监听竞速:接收侧可能在另一族胜出(双栈错位,p2p#33 根因①),
-			// 单族监听下拨号族≠监听族 ⇒ QUIC 必等满预算超时。
-			var fam string
-			x, fam, derr = c.listenFirst([]*net.UDPConn{sock4, sock6}, session, cert, peer.CertFP)
-			via = "quic-direct(" + fam + ")"
+			// 发送侧：**定向监听**对端那一族（S3）——族已知 ⇒ 不丢族 ⇒ 消除
+			// 「双族错位下对端拨的那族被放弃 ⇒ 拨入扑空」（p2p#33 根因①的残余）。
+			// 族未知（旧对端 / 自述超时）⇒ 双族竞速（现状行为，不劣化）。
+			if peerFailed {
+				// 对端打洞失败 ⇒ 对端不会拨入 ⇒ 监听无意义 ⇒ 直接落中继
+				// （省掉一个 quicOpBudget 的空转，与 S1 并行化的早退同源）。
+				derr = fmt.Errorf("对端打洞失败:对端不会拨入")
+			} else {
+				socks := []*net.UDPConn{sock4, sock6}
+				if havePeerPost && peerFam != "" {
+					socks = []*net.UDPConn{sockOf(sock4, sock6, peerFam)}
+				}
+				lo := <-c.startListen(context.Background(), socks, session, cert, peer.CertFP,
+					havePeerPost && peerFam != "" && peer.FamCap, ch, k)
+				x, derr = lo.x, lo.err
+				via = "quic-direct(" + lo.fam + ")"
+			}
 		} else {
+			// 拨号方：等回执（发送侧定向监听就绪）⇒ 再拨 ⇒ 不会扑空。
+			c.waitAck(ackOK)
 			// 拨号目标 = **punch 验证过的对端地址**(p2p#33 根因①):旧实现传
 			// peer.pickUDP 静态候选,与 establishQUICBudget 文档背离且可能拨到
 			// 从未验证可达的地址。
+			c.log.Info("族协商:拨号目标", "addr", tgt.addr.String(), "local", tgt.sock.LocalAddr().String(), "peer_v6", strings.Join(peer.UDPLAN6, ","), "peer_v4", strings.Join(peer.UDPLAN, ","))
 			x, derr = establishQUICBudget(context.Background(), tgt.sock, session, cert, peer.CertFP, tgt.addr, false, c.quicOpBudget(), c.log)
 			via = "quic-direct(" + famOf(tgt.sock) + ")"
 		}
@@ -718,84 +847,52 @@ func (c *Client) establish(sw *xswap, sock4, sock6 *net.UDPConn, mapped string, 
 			relayCh <- relayRes{x: rx, err: rerr}
 		})
 
-		// ② 兜底监听：接住「对端 punch 成功并拨入」（预算仍与拨号侧同源同长，p2p#20）。
-		type listenRes struct {
-			x   *xport
-			fam string
-			err error
-		}
-		listenCh := make(chan listenRes, 1)
-		async.GoSafeLabeled("p2p-s1-fallback-listen", func() {
-			lx, lfam, lerr := c.listenFirstCtx(ctx, []*net.UDPConn{sock4, sock6}, session, cert, peer.CertFP)
-			listenCh <- listenRes{x: lx, fam: lfam, err: lerr}
-		})
-
-		// ③ 对端判定：failed ⇒ 对端 punch 失败 ⇒ 对端不会拨入 ⇒ 监听无意义。
-		verdictCh := make(chan bool, 1)
-		verdictDone := make(chan struct{})
-		if peer.VerdictCap && ch != nil {
-			async.GoSafeLabeled("p2p-verdict-recv", func() {
-				defer close(verdictDone)
-				failed, verr := recvVerdict(ch, k)
-				if verr != nil {
-					c.debug("打洞判定接收失败", "err", verr)
-					return
-				}
-				verdictCh <- failed
-			})
-		} else {
-			close(verdictDone)
-		}
-
-	s1Loop:
-		for {
-			select {
-			case lr := <-listenCh:
-				if lr.err == nil {
-					// 对端拨入 ⇒ 直连成立；预连接的中继随即作废（不在中继侧空挂）。
-					cancel()
-					async.GoSafeLabeled("p2p-s1-relay-discard", func() {
-						if rr := <-relayCh; rr.x != nil {
-							rr.x.cleanup()
-						}
-					})
-					telePath = "punch-symmetric-fallback"
-					return lr.x, "quic-direct(" + lr.fam + ")", nil
-				}
-				// 监听预算耗尽（对端始终没拨入）⇒ 落中继。
-				c.log.Info("发送侧对称兜底未接到对端拨入,落中继", "err", lr.err)
-				rr := <-relayCh
-				if rr.err != nil {
-					teleReason = "relay_failed"
-					return nil, "", fmt.Errorf("中继接入失败: %w", rr.err)
-				}
-				relayPre = rr.x
-				break s1Loop
-			case peerFailed := <-verdictCh:
-				if !peerFailed {
-					// 对端 punch 成功 ⇒ 对端会拨入 ⇒ 继续等监听（不早退，同旧版行为）。
-					c.log.Info("发送侧对称兜底:对端打洞成功,等待其拨入")
-					continue
-				}
-				// 对端也失败 ⇒ 对端不会拨入 ⇒ 监听无意义 ⇒ 立即落中继（不等预算）。
-				cancel()
-				<-listenCh // 收干监听协程（已取消 ⇒ 立即返回）
-				c.log.Info("发送侧对称兜底:对端打洞也失败,立即落中继(不等监听预算)")
-				rr := <-relayCh
-				if rr.err != nil {
-					teleReason = "relay_failed"
-					return nil, "", fmt.Errorf("中继接入失败: %w", rr.err)
-				}
-				relayPre = rr.x
-				break s1Loop
+		if peerFailed {
+			// 对端也打洞失败 ⇒ 对端不会拨入 ⇒ 兜底监听无意义 ⇒ **立即**落中继
+			// （不等监听预算）⇒ 这正是 v0.17.0 的「判定到达即早退」，现在由打洞后
+			// 自述（S3）**直接**给出 ⇒ 连等都不用等。
+			c.log.Info("发送侧对称兜底:对端打洞也失败,立即落中继(不等监听预算)")
+			rr := <-relayCh
+			if rr.err != nil {
+				teleReason = "relay_failed"
+				return nil, "", fmt.Errorf("中继接入失败: %w", rr.err)
 			}
+			relayPre = rr.x
+		} else {
+			// ② 兜底监听：**定向**监听对端那一族（族已知 ⇒ 不丢族 ⇒ 消除扑空）
+			//    ③ 回执「可以拨了」（对端拨入前必须先让它知道监听已就绪）。
+			socks := []*net.UDPConn{sock4, sock6}
+			if havePeerPost && peerFam != "" {
+				socks = []*net.UDPConn{sockOf(sock4, sock6, peerFam)}
+			}
+			lo := <-c.startListen(ctx, socks, session, cert, peer.CertFP,
+				havePeerPost && peerFam != "" && peer.FamCap, ch, k)
+			if lo.err == nil {
+				// 对端拨入 ⇒ 直连成立；预连接的中继随即作废（不在中继侧空挂）。
+				cancel()
+				async.GoSafeLabeled("p2p-s1-relay-discard", func() {
+					if rr := <-relayCh; rr.x != nil {
+						rr.x.cleanup()
+					}
+				})
+				telePath = "punch-symmetric-fallback"
+				return lo.x, "quic-direct(" + lo.fam + ")", nil
+			}
+			// 监听预算耗尽（对端始终没拨入）⇒ 落中继。
+			c.log.Info("发送侧对称兜底未接到对端拨入,落中继", "err", lo.err)
+			rr := <-relayCh
+			if rr.err != nil {
+				teleReason = "relay_failed"
+				return nil, "", fmt.Errorf("中继接入失败: %w", rr.err)
+			}
+			relayPre = rr.x
 		}
 		// 落中继前收干判定协程：避免与后面的升级读帧**并发读同一条 WS**
 		// （gorilla websocket 只允许单读者）。判定正常早已到达 ⇒ 立即返回；
 		// 若仍在阻塞（对端失联）⇒ 断开信道中止阻塞读（升级通道随之失效，
 		// 传输仍在中继上，不受影响）。
 		select {
-		case <-verdictDone:
+		case <-postDone:
 		case <-time.After(200 * time.Millisecond):
 			if ch != nil {
 				ch.close()
