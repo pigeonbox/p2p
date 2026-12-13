@@ -324,6 +324,7 @@ pairing:
 relay:
   enabled: false
   port: 12348
+  pool: ["r1.sentry:12348", "r2.sentry:12348"]
   mbps_per_channel: 11
   max_waiting: 1025
   max_conns_per_ip: 17

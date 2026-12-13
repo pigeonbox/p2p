@@ -202,14 +202,32 @@ func (s *Server) route(mux *http.ServeMux, pattern, name string, l *limitedKeyed
 	mux.HandleFunc(pattern, s.withMetrics(name, s.withLimit(l, h)))
 }
 
-func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	// relay_port 自报中继端口:客户端据此发现中继(不再依赖写死的 12347),
 	// 老服务器缺该字段时客户端回退历史默认 registry host:12347。
-	writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"status":     "ok",
 		"version":    s.version,
 		"relay_port": s.cfg.Relay.Port,
-	})
+	}
+	// relay_pool 中继池自发现（p2p#89 / Layer A2）：配置了 relay.pool 则
+	// 原样自报（配置序=优先级）；缺省 = [请求 Host:relay_port] 单元素——
+	// 与客户端旧推导（registry host + relay_port）逐字一致，单元素即旧行为，
+	// 老客户端仍只读 relay_port 零感知。
+	pool := s.cfg.Relay.Pool
+	if len(pool) == 0 {
+		host := r.Host
+		if h, _, err := net.SplitHostPort(r.Host); err == nil {
+			host = h
+		}
+		if host != "" {
+			pool = []string{net.JoinHostPort(host, strconv.Itoa(s.cfg.Relay.Port))}
+		}
+	}
+	if len(pool) > 0 {
+		resp["relay_pool"] = pool
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {

@@ -58,9 +58,10 @@ func Diagnose(opt Options, timeout time.Duration) []Check {
 
 	// 注册中心:全部基址逐一探测。全通 ok;部分通 warn(failover 仍可用);
 	// 全断 fail(公告/解析/信道全断,传输必败)。relay_port 取主基址——与生产
-	// discoverRelayPort(expandFirst(主 registry))同源。
+	// discoverHealth(expandFirst(主 registry))同源(含 relay_pool 池自报)。
 	bases := registryBases(opt)
 	relayPort := 0
+	var relayPool []string
 	switch len(bases) {
 	case 0:
 		checks = append(checks, Check{
@@ -81,6 +82,7 @@ func Diagnose(opt Options, timeout time.Duration) []Check {
 			ok++
 			if i == 0 {
 				relayPort = h.RelayPort
+				relayPool = h.RelayPool
 			}
 			// 服务器自报非 ok 状态(如 degraded)降级为 warn;老服务器无该
 			// 字段(空串)不惩罚——生产也只读 relay_port。
@@ -109,7 +111,7 @@ func Diagnose(opt Options, timeout time.Duration) []Check {
 	reflector := checkReflector(refBase, timeout)
 	checks = append(checks, reflector)
 
-	relay := checkRelay(opt, relayPort, timeout)
+	relay := checkRelay(opt, relayPort, relayPool, timeout)
 	checks = append(checks, relay)
 
 	// 合成判定:直连前提与兜底同时失效 ⇒ 跨网传输必然失败(同网段仍可走
@@ -183,24 +185,43 @@ func checkReflector(base string, timeout time.Duration) Check {
 
 // checkRelay TCP 连通性探测。地址推导与 relayAddr 逐字同式:显式 --relay
 // 优先;否则 registry host 去端口 + /health 自发现端口,回退 12347。
-func checkRelay(opt Options, relayPort int, timeout time.Duration) Check {
+// checkRelay TCP 连通性探测。地址推导与 relayAddrs 逐字同式:显式 --relay
+// 优先;否则 /health 的 relay_pool(p2p#89 池);缺省回退 registry host+
+// relay_port/12347。池语义:任一可连通即 OK(与传输路径 relayReachable 同判据)。
+func checkRelay(opt Options, relayPort int, relayPool []string, timeout time.Duration) Check {
 	start := time.Now()
 	ms := func() int64 { return time.Since(start).Milliseconds() }
-	addr := opt.RelayAddr
-	if addr == "" {
+	var addrs []string
+	switch {
+	case opt.RelayAddr != "":
+		addrs = []string{opt.RelayAddr}
+	case len(relayPool) > 0:
+		addrs = relayPool
+	default:
 		host := convert.HostOnly(hostOf(opt.Registry))
 		port := relayPort
 		if port <= 0 {
 			port = 12347
 		}
-		addr = net.JoinHostPort(host, strconv.Itoa(port))
+		addrs = []string{net.JoinHostPort(host, strconv.Itoa(port))}
 	}
-	conn, err := net.DialTimeout("tcp", addr, timeout)
-	if err != nil {
-		return Check{Name: "relay", Status: CheckWarn, MS: ms(),
-			Detail: fmt.Sprintf("中继 %s 不可达: %v ——打洞失败时无兜底(查 relay.enabled/防火墙)", addr, err)}
+	per := timeout / time.Duration(len(addrs))
+	if per < 200*time.Millisecond {
+		per = 200 * time.Millisecond
 	}
-	_ = conn.Close()
-	return Check{Name: "relay", Status: CheckOK, MS: ms(),
-		Detail: fmt.Sprintf("中继 %s 可连通", addr)}
+	var lastErr error
+	for _, addr := range addrs {
+		conn, err := net.DialTimeout("tcp", addr, per)
+		if err == nil {
+			_ = conn.Close()
+			detail := fmt.Sprintf("中继 %s 可连通", addr)
+			if len(addrs) > 1 {
+				detail = fmt.Sprintf("中继池 %d 个,%s 可连通(顺延命中)", len(addrs), addr)
+			}
+			return Check{Name: "relay", Status: CheckOK, MS: ms(), Detail: detail}
+		}
+		lastErr = err
+	}
+	return Check{Name: "relay", Status: CheckWarn, MS: ms(),
+		Detail: fmt.Sprintf("中继 %v 全部不可达: %v ——打洞失败时无兜底(查 relay.enabled/防火墙)", addrs, lastErr)}
 }

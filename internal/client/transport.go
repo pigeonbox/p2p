@@ -315,3 +315,23 @@ func establishRelay(session []byte, relayAddr, token string, isSender bool) (*xp
 	}
 	return &xport{ctrl: ctrl, cleanup: func() { _ = tcp.Close() }}, nil
 }
+
+// establishRelayPool 按池序顺延接入（p2p#89 / Layer A2）：逐个尝试，
+// 首个成功即返回；全部失败汇总末错。单元素池 = 与 establishRelay
+// 单地址行为逐字一致（缺省即此形态）。已知边界沿现状：单次接入的
+// 握手读无独立截止（拨号有 10s），挂死型中继会占住顺延——与单地址
+// 版同风险，不因池扩大。
+func establishRelayPool(session []byte, addrs []string, token string, isSender bool) (*xport, error) {
+	if len(addrs) == 0 {
+		return nil, fmt.Errorf("中继接入: 中继池为空(发现异常,见「中继地址发现」日志)")
+	}
+	var lastErr error
+	for _, addr := range addrs {
+		x, err := establishRelay(session, addr, token, isSender)
+		if err == nil {
+			return x, nil
+		}
+		lastErr = err
+	}
+	return nil, fmt.Errorf("中继池全部失败(%d 个): %w", len(addrs), lastErr)
+}

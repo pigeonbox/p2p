@@ -224,7 +224,7 @@ func startHealthServer(t *testing.T, relayPort int) string {
 	return "http://" + ln.Addr().String()
 }
 
-// TestExpandFirstLocked 展开口径锁:单地址消费方(reflectOwn/discoverRelayPort)
+// TestExpandFirstLocked 展开口径锁:单地址消费方(reflectOwn/discoverHealth)
 // 与 registryChain 共用 expandFirst——URL 形原样、IP 补默认端口(离线可验,
 // 不触发 DNS)、空串回退。裸域名的 DNS 路径由网络决定,不进单测。
 func TestExpandFirstLocked(t *testing.T) {
@@ -242,7 +242,7 @@ func TestExpandFirstLocked(t *testing.T) {
 	}
 }
 
-// TestFetchHealthStatus 非 200 报错(doctor 与 discoverRelayPort 同判据),
+// TestFetchHealthStatus 非 200 报错(doctor 与 discoverHealth 同判据),
 // 老服务器无 status 字段不算错。
 func TestFetchHealthStatus(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")

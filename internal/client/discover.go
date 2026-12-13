@@ -96,7 +96,7 @@ func expandRegistry(raw string) []string {
 }
 
 // expandFirst 单地址消费方的展开入口:取首个展开基址(裸域名经 DNS 补
-// scheme/端口),失败回退原样。reflectOwn/discoverRelayPort 与 registryChain
+// scheme/端口),失败回退原样。reflectOwn/discoverHealth 与 registryChain
 // 必须共用同一展开口径——裸域名不展开时反射查询缺端口(missing port 恒失败,
 // 公网候选全丢)、/health 无协议头(自发现形同虚设,恒回退 12347)。
 func expandFirst(raw string) string {

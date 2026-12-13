@@ -63,6 +63,12 @@ type Relay struct {
 	Enabled bool
 	// Port 中继 TCP 端口。env: PB_P2P_RELAY_PORT
 	Port int
+	// Pool 中继池（p2p#89 / Layer A2，2026-12-13 D3 豁免）：多中继地址
+	// （host:port 列表，**配置序=优先级**）。空=缺省单中继：/health 以
+	// relay_pool **单元素**列表自发现，行为与旧版逐字一致（老客户端仍读
+	// relay_port，零感知）。列表走配置文件——viper AutomaticEnv 对列表
+	// 语义不可靠，刻意不提供 env 面。
+	Pool []string
 	// MbpsPerChannel 单信道带宽上限（Mbps,0=不限）。env: PB_P2P_RELAY_MBPS
 	MbpsPerChannel int64
 	// MaxWaiting 等待配对连接数上限(0=内置默认 1024)。
@@ -235,6 +241,7 @@ func setDefaults(v *viper.Viper) {
 	// 中继(M3 兜底;默认关)+UDP 反射器(打洞前提;默认开)
 	v.SetDefault("relay.enabled", true)
 	v.SetDefault("relay.port", 12347)
+	v.SetDefault("relay.pool", []string{})
 	v.SetDefault("relay.mbps_per_channel", 10)
 	v.SetDefault("relay.max_waiting", 1024)
 	v.SetDefault("relay.max_conns_per_ip", 16)
@@ -267,7 +274,7 @@ var knownKeys = map[string]bool{
 	"signaling.max_unpaired_per_ip": true, "signaling.unpaired_ttl": true,
 	"pairing.enabled": true, "pairing.code_ttl": true, "pairing.session_ttl": true,
 	"pairing.code_len": true, "pairing.max_per_node": true, "pairing.max_total": true,
-	"relay.enabled": true, "relay.port": true, "relay.mbps_per_channel": true,
+	"relay.enabled": true, "relay.port": true, "relay.pool": true, "relay.mbps_per_channel": true,
 	"relay.max_waiting": true, "relay.max_conns_per_ip": true, "relay.waiting_timeout": true,
 	"relay.idle_timeout": true, "relay.max_channel_lifetime": true, "relay.max_active_channels": true,
 	"reflector.enabled":   true,
@@ -348,6 +355,7 @@ func Load(path string) (*Config, error) {
 		Relay: Relay{
 			Enabled:            v.GetBool("relay.enabled"),
 			Port:               v.GetInt("relay.port"),
+			Pool:               cleanPool(v.GetStringSlice("relay.pool")),
 			MbpsPerChannel:     v.GetInt64("relay.mbps_per_channel"),
 			MaxWaiting:         v.GetInt("relay.max_waiting"),
 			MaxConnsPerIP:      v.GetInt("relay.max_conns_per_ip"),
@@ -397,6 +405,20 @@ func splitProxies(raw string) []string {
 	return out
 }
 
+// cleanPool 中继池归一：去空白、丢空项（YAML 流式列表常见尾逗号/缩进残留）。
+func cleanPool(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(in))
+	for _, p := range in {
+		if t := strings.TrimSpace(p); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
 func (c *Config) validate() error {
 	if c.Server.Port < 1 || c.Server.Port > 65535 {
 		return fmt.Errorf("server.port 非法: %d", c.Server.Port)
@@ -404,6 +426,12 @@ func (c *Config) validate() error {
 	for _, p := range c.Server.TrustedProxies {
 		if _, _, err := net.ParseCIDR(strings.TrimSpace(p)); err != nil {
 			return fmt.Errorf("server.trusted_proxies 项非法(须 CIDR): %q", p)
+		}
+	}
+	// 中继池（p2p#89）：每项须为可拨号的 host:port；空池合法（缺省单中继）。
+	for _, p := range c.Relay.Pool {
+		if _, _, err := net.SplitHostPort(p); err != nil {
+			return fmt.Errorf("relay.pool 项非法(须 host:port): %q", p)
 		}
 	}
 	switch c.Registration.Mode {
