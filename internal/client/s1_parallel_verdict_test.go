@@ -268,9 +268,9 @@ func TestBuildCandidatesAdvertisesVerdictCap(t *testing.T) {
 	}
 }
 
-// TestVerdictFrameDiscrimination 判据 C（**分流**）：判定帧与候选帧必须可辨。
+// TestVerdictFrameDiscrimination 判据 C（**分流**）：控制帧与候选帧必须可辨。
 //
-// 分流错了的后果：升级路径把判定帧当 offer（或反之）⇒ 升级废掉。
+// 分流错了的后果：升级路径把控制帧（自述/回执）当 offer（或反之）⇒ 升级废掉。
 func TestVerdictFrameDiscrimination(t *testing.T) {
 	var k [32]byte
 	copy(k[:], []byte("s1par-verdict-key-32bytes!!"))
@@ -284,12 +284,12 @@ func TestVerdictFrameDiscrimination(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if failed, ok := peekVerdict(k, boxed); ok {
-		t.Fatalf("候选帧被误判为判定帧(failed=%v)", failed)
+	if _, ok := peekControl(k, boxed); ok {
+		t.Fatal("候选帧被误判为控制帧")
 	}
 
-	// 判定帧必须被识别且内容不丢。
-	vplain, err := json.Marshal(verdictFrame{T: verdictFrameType, Failed: true})
+	// 自述帧必须被识别且内容不丢（failed + 族）。
+	vplain, err := json.Marshal(controlFrame{T: controlPost, Failed: true, Fam: "v4"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -297,18 +297,31 @@ func TestVerdictFrameDiscrimination(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	failed, ok := peekVerdict(k, vboxed)
+	f, ok := peekControl(k, vboxed)
 	if !ok {
-		t.Fatal("判定帧未被识别")
+		t.Fatal("自述帧未被识别")
 	}
-	if !failed {
-		t.Fatal("判定帧内容丢失(failed 应为 true)")
+	if !f.Failed || f.Fam != "v4" {
+		t.Fatalf("自述帧内容丢失: %+v", f)
+	}
+
+	// 回执帧也必须可辨（升级读帧要跳过它）。
+	aplain, err := json.Marshal(controlFrame{T: controlAck})
+	if err != nil {
+		t.Fatal(err)
+	}
+	aboxed, err := seal(k, aplain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := peekControl(k, aboxed); !ok {
+		t.Fatal("回执帧未被识别")
 	}
 
 	// 错误密钥解不开 ⇒ 不会与别的会话串台。
 	var other [32]byte
 	copy(other[:], []byte("other-key-32-bytes-long!!!!!!!"))
-	if _, ok := peekVerdict(other, vboxed); ok {
-		t.Fatal("错误密钥也能识别判定帧⇒ 会话间可串台")
+	if _, ok := peekControl(other, vboxed); ok {
+		t.Fatal("错误密钥也能识别控制帧⇒ 会话间可串台")
 	}
 }
