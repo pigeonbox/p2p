@@ -12,9 +12,20 @@ import (
 	"github.com/pigeonbox/p2p/internal/signaling"
 )
 
+// chanConn 信道帧传输抽象（p2p#88 A1）：WS（registry 信道）与 LAN TCP
+// （本地发现，lan.go 的 lanConn）帧语义一一对应——send/recv/exchange
+// 契约不感知底层，换传输零改调用方（设计稿 §6）。
+type chanConn interface {
+	WriteJSON(v any) error
+	ReadJSON(v any) error
+	SetReadDeadline(t time.Time) error
+	SetWriteDeadline(t time.Time) error
+	Close() error
+}
+
 // channel 信令信道客户端侧：接入→hello→等待配对→之后以 data 帧收发。
 type channel struct {
-	conn   *websocket.Conn
+	conn   chanConn // *websocket.Conn 或 *lanConn
 	peerID string
 }
 

@@ -47,6 +47,11 @@ type Options struct {
 	// nil=按环境变量读(directpolicy.Load;缺省逐字等于今日行为);
 	// 非 nil=调用方显式指定(仍过钳制:非法值回退缺省)。
 	Direct *directpolicy.Policy
+	// BeaconDisabled 关闭本地发现（p2p#88 A1；缺省启用——registry 缺席时
+	// 同网段配对的兜底）。env: PB_P2P_BEACON_ENABLED=0|false|off 亦可关。
+	BeaconDisabled bool
+	// BeaconPort 本地发现 UDP 端口（0=缺省 41027）。env: PB_P2P_BEACON_PORT。
+	BeaconPort int
 	// PunchBudget 打洞预算（默认 4s）
 	PunchBudget time.Duration
 	// Quiet 关闭过程日志
@@ -79,6 +84,10 @@ type Client struct {
 
 	relayMu    sync.Mutex
 	relayCache []string // 中继池发现结果(一次发现,整场复用;p2p#89 单元素=旧行为)
+
+	// LAN 配对门失败计数（p2p#88：单 IP 会话内 PAKE 门失败上限，防在线枚举占位）
+	lanFailMu sync.Mutex
+	lanFail   map[string]int
 }
 
 // New 构造客户端（加载/生成节点身份密钥）。
@@ -125,6 +134,12 @@ func New(opt Options) (*Client, error) {
 	}
 	for _, w := range policyWarn {
 		log.Warn("直传策略取值非法,已回退缺省", "warn", w)
+	}
+	// 本地发现开关（p2p#88）：缺省启用；env PB_P2P_BEACON_ENABLED=0|false|off
+	// 关闭（与 Options 显式禁用取或——显式/环境任一说关即关；无 CLI 旗标）。
+	if v, ok := os.LookupEnv("PB_P2P_BEACON_ENABLED"); ok &&
+		(v == "0" || v == "false" || v == "off") {
+		opt.BeaconDisabled = true
 	}
 	return &Client{opt: opt, id: id, log: log, reg: newRegistryAPI(opt.Registry)}, nil
 }
@@ -1112,9 +1127,19 @@ func (c *Client) Send(paths []string, code string) (string, error) {
 			return "", err
 		}
 	}
-	dereg, err := c.setupNodeAnnounce(code)
-	if err != nil {
-		return "", err
+	dereg, annErr := c.setupNodeAnnounce(code)
+	if annErr != nil {
+		// 公告未落地 ⇒ 对端 resolve 必 miss ⇒ registry 路径对本会话已死
+		// （p2p#88：断 registry 的同网段配对走 beacon 兜底，不等 joinChannel）。
+		if c.opt.BeaconDisabled {
+			return "", annErr
+		}
+		c.log.Warn("registry 公告失败,转本地发现（beacon）兜底", "err", annErr)
+		code, lerr := c.sendLAN(paths, code)
+		if lerr != nil {
+			return code, fmt.Errorf("公告与本地发现均失败: 公告=%v; 本地=%w", annErr, lerr)
+		}
+		return code, nil
 	}
 	// 失败路径保留公告（2026-10-14 GB 级自动续传设计）：公告按 15min TTL 自消，
 	// 失败即注销会与 supervisor 重派的新尝试公告竞态——旧进程的 deferred
@@ -1127,32 +1152,50 @@ func (c *Client) Send(paths []string, code string) (string, error) {
 		}
 	}()
 
-	code, err = c.sendChannel(paths, code)
+	code, err := c.sendChannel(paths, code)
 	sendOK = err == nil
 	return code, err
 }
 
 // sendChannel 信道段(公告/配对就绪后):接入→协商→PAKE→候选→承载→传输。
 // 配对码模式以兑换到的 secret 为 code 复用本段——数据面零协议分支。
+// registry 信道不可用 ⇒ 转本地发现兜底（p2p#88，beacon+LAN 信道）。
 func (c *Client) sendChannel(paths []string, code string) (string, error) {
 	ch, err := joinChannel(c.log, c.opt.Registry, code, c.id, channelJoinWait)
 	if err != nil {
-		return "", err
+		if c.opt.BeaconDisabled {
+			return "", err
+		}
+		c.log.Warn("registry 信道不可用,转本地发现（beacon）兜底", "err", err)
+		return c.sendLAN(paths, code)
 	}
 	defer ch.close() // 注:候选交换后信道归升级协程独占,此处关闭即其生命周期
+	return c.gatedSend(ch, paths, code, c.opt.Registry)
+}
 
-	if err := negotiateVersion(ch); err != nil {
-		return code, err
-	}
-	c.debug("协议版本协商通过", "proto", protoVersion)
-	c.log.Info("对端已接入,开始 PAKE")
-
-	session, err := runPake([]byte(code), true, ch.exchange())
+// gatedSend 配对门（协商+PAKE，口令正确性判定）+ 传输尾段（registry 路径一次成型）。
+func (c *Client) gatedSend(ch *channel, paths []string, code, regBase string) (string, error) {
+	session, err := c.gateSend(ch, code)
 	if err != nil {
 		return code, err
 	}
-	// 首个 AEAD 使用即口令正确性判定(错口令=密钥不一致=解密失败)
+	return c.postGateSend(ch, session, paths, code, regBase)
+}
 
+// gateSend 发送侧配对门：协商 + PAKE。首个 AEAD 使用即口令正确性判定
+// （错口令=密钥不一致=解密失败）。
+func (c *Client) gateSend(ch *channel, code string) ([]byte, error) {
+	if err := negotiateVersion(ch); err != nil {
+		return nil, err
+	}
+	c.debug("协议版本协商通过", "proto", protoVersion)
+	c.log.Info("对端已接入,开始 PAKE")
+	return runPake([]byte(code), true, ch.exchange())
+}
+
+// postGateSend PAKE 之后的传输尾段（证书/打洞/候选/承载/发送）。
+// regBase=遥测上报目标（LAN 兜底传空=不上报，p2p#51 口径）。
+func (c *Client) postGateSend(ch *channel, session []byte, paths []string, code, regBase string) (string, error) {
 	cert, ownFP, err := sessionCert()
 	if err != nil {
 		return code, fmt.Errorf("会话证书: %w", err)
@@ -1170,7 +1213,7 @@ func (c *Client) sendChannel(paths []string, code string) (string, error) {
 	c.debugCandidates(own, peer)
 
 	sw := &xswap{}
-	x, via, err := c.establish(sw, sock4, sock6, mapped, session, cert, peer, true, ch, c.opt.Registry)
+	x, via, err := c.establish(sw, sock4, sock6, mapped, session, cert, peer, true, ch, regBase)
 	if err != nil {
 		_ = sock4.Close()
 		_ = sock6.Close()
@@ -1186,6 +1229,35 @@ func (c *Client) sendChannel(paths []string, code string) (string, error) {
 	}
 	c.log.Info("发送完成", "code", code, "files", n)
 	return code, nil
+}
+
+// sendLAN 本地发现发送腿（亮码方）：beacon 发射 + 临时 TCP 监听等拨入。
+// 门失败换下一个拨入者（单 IP 连败计数封顶——在线枚举占位防线）；
+// **门过了才走传输尾段且不回环**（码已证明，后续失败不重开配对）。
+func (c *Client) sendLAN(paths []string, code string) (string, error) {
+	if c.opt.BeaconDisabled {
+		return "", fmt.Errorf("本地发现已禁用（PB_P2P_BEACON_ENABLED）")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), channelJoinWait)
+	defer cancel()
+	for {
+		ch, ip, err := c.lanAcceptOnce(ctx, code)
+		if err != nil {
+			return "", fmt.Errorf("本地发现: %w", err)
+		}
+		session, gerr := c.gateSend(ch, code)
+		if gerr != nil {
+			ch.close()
+			c.log.Warn("LAN 配对门未过", "ip", ip, "err", gerr)
+			if c.lanNoteFailure(ip) {
+				return "", fmt.Errorf("本地发现: 对端 %s 配对门连败 %d 次,放弃: %w", ip, lanMaxFailPerIP, gerr)
+			}
+			continue // 窗口内回到监听,等下一个拨入者
+		}
+		out, serr := c.postGateSend(ch, session, paths, code, "")
+		ch.close()
+		return out, serr
+	}
 }
 
 // Receive 多文件接收,返回落盘路径清单。
@@ -1204,13 +1276,32 @@ func (c *Client) Receive(code, dir string) ([]string, error) {
 		c.log.Warn("注册中心解析未命中,顺延下一节点", "base", base, "err", err)
 	}
 	if winner == nil {
+		// 全部注册中心**不可达** ⇒ 转本地发现兜底（p2p#88）；可达但 miss
+		// （口令敲错/公告过期）保持今日快速报错——registry 在时行为不因
+		// beacon 存在而变（验收「缺省零变化」的分辨点）。
+		if !c.opt.BeaconDisabled && !c.anyRegistryReachable(code) {
+			c.log.Warn("注册中心均不可达,转本地发现（beacon）兜底")
+			return c.receiveLAN(code, dir, "")
+		}
 		return nil, fmt.Errorf("解析: 全部注册中心均无该口令")
 	}
 	return c.receiveFrom(winner.base, code, dir, senderID)
 }
 
+// anyRegistryReachable 任一注册中心 /health 可达（失败路径专用——只在
+// resolve 全败后花一次探测,区分「不可达→LAN 兜底」与「可达但 miss→原报错」）。
+func (c *Client) anyRegistryReachable(code string) bool {
+	for _, base := range c.registryChain(code) {
+		if _, err := fetchHealth(expandFirst(base), 2*time.Second); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
 // receiveFrom 解析钉定后的信道段(接入→身份核对→协商→PAKE→候选→承载→接收)。
 // 配对码模式传入 claim 兑换到的 creator 作为钉定来源,跳过公告解析。
+// registry 信道不可用 ⇒ 转本地发现兜底（expectedPeer 继续作核对锚）。
 func (c *Client) receiveFrom(regBase, code, dir, expectedPeer string) ([]string, error) {
 	reg := newRegistryAPI(regBase)
 	d := c.setupNode(reg)
@@ -1218,23 +1309,36 @@ func (c *Client) receiveFrom(regBase, code, dir, expectedPeer string) ([]string,
 
 	ch, err := joinChannel(c.log, regBase, code, c.id, channelJoinWait)
 	if err != nil {
-		return nil, err
+		if c.opt.BeaconDisabled {
+			return nil, err
+		}
+		c.log.Warn("registry 信道不可用,转本地发现（beacon）兜底", "err", err)
+		return c.receiveLAN(code, dir, expectedPeer)
 	}
 	defer ch.close()
-	if ch.peerID != expectedPeer {
+	session, err := c.gateRecv(ch, code, expectedPeer)
+	if err != nil {
+		return nil, err
+	}
+	return c.postGateRecv(ch, session, code, dir, regBase)
+}
+
+// gateRecv 接收侧配对门：身份核对（resolve 交叉核对的锚）+ 协商 + PAKE。
+func (c *Client) gateRecv(ch *channel, code, expectedPeer string) ([]byte, error) {
+	if expectedPeer != "" && ch.peerID != expectedPeer {
 		return nil, fmt.Errorf("身份核对失败: 信道对端 %s ≠ 预期节点 %s", ch.peerID, expectedPeer)
 	}
-
 	if err := negotiateVersion(ch); err != nil {
 		return nil, err
 	}
 	c.debug("协议版本协商通过", "proto", protoVersion)
 	c.log.Info("已配对且身份核对通过,开始 PAKE")
+	return runPake([]byte(code), false, ch.exchange())
+}
 
-	session, err := runPake([]byte(code), false, ch.exchange())
-	if err != nil {
-		return nil, err
-	}
+// postGateRecv PAKE 之后的传输尾段（证书/打洞/候选/承载/接收）。
+// regBase=遥测上报目标（LAN 兜底传空=不上报，p2p#51 口径）。
+func (c *Client) postGateRecv(ch *channel, session []byte, code, dir, regBase string) ([]string, error) {
 
 	cert, ownFP, err := sessionCert()
 	if err != nil {
@@ -1269,6 +1373,35 @@ func (c *Client) receiveFrom(regBase, code, dir, expectedPeer string) ([]string,
 	}
 	c.log.Info("接收完成", "files", len(out))
 	return out, nil
+}
+
+// receiveLAN 本地发现接收腿（敲码方）：beacon 听匹配盲值 → 拨入 → 门循环
+// （hello 与 beacon 双源核对在 lanDialPeer 内；错码/冒充者换下一个公告源，
+// 单 IP 连败计数封顶）。expected 非空时叠 resolve 锚三重核对。
+func (c *Client) receiveLAN(code, dir, expected string) ([]string, error) {
+	if c.opt.BeaconDisabled {
+		return nil, fmt.Errorf("本地发现已禁用（PB_P2P_BEACON_ENABLED）")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), channelJoinWait)
+	defer cancel()
+	for {
+		ch, ip, err := c.lanDialPeer(ctx, code, expected)
+		if err != nil {
+			return nil, fmt.Errorf("本地发现: %w", err)
+		}
+		session, gerr := c.gateRecv(ch, code, expected)
+		if gerr != nil {
+			ch.close()
+			c.log.Warn("LAN 配对门未过", "ip", ip, "err", gerr)
+			if c.lanNoteFailure(ip) {
+				return nil, fmt.Errorf("本地发现: 对端 %s 配对门连败 %d 次,放弃: %w", ip, lanMaxFailPerIP, gerr)
+			}
+			continue // 回到 beacon 监听,换下一个公告源
+		}
+		out, rerr := c.postGateRecv(ch, session, code, dir, "")
+		ch.close()
+		return out, rerr
+	}
 }
 
 // setupNodeAnnounce 发送侧合并流程:HRW 链逐节点 注册+公告,成功即选定信道
