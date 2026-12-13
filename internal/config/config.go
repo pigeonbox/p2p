@@ -75,8 +75,9 @@ type Relay struct {
 	// WaitingTimeout 等待配对超时(0=内置默认 60s)。
 	// env: PB_P2P_RELAY_WAITING_TIMEOUT
 	WaitingTimeout time.Duration
-	// IdleTimeout 配对后管道空闲上限(0=内置默认 2min;无字节即关,与信令
-	// idle_timeout 口径对齐)。env: PB_P2P_RELAY_IDLE_TIMEOUT
+	// IdleTimeout 配对后管道空闲上限(0=内置默认 4min;无字节即关;
+	// 2026-12-13 F1 拍板 2min→4min,须覆盖控制面预算 180s——中继路径
+	// 人工授权窗口不再只有直连一半)。env: PB_P2P_RELAY_IDLE_TIMEOUT
 	IdleTimeout time.Duration
 	// MaxChannelLifetime 配对后管道最长生命周期(0=内置默认 30min;持续流量
 	// 也不顺延)。env: PB_P2P_RELAY_MAX_CHANNEL_LIFETIME
@@ -219,7 +220,11 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("signaling.max_sessions_per_node", 8)
 	v.SetDefault("signaling.max_total_sessions", 1024)
 	v.SetDefault("signaling.max_unpaired_per_ip", 64)
-	v.SetDefault("signaling.unpaired_ttl", 5*time.Minute)
+	// 2026-12-13 F3 拍板 5min→10min:实际配对窗口=min(announceTTL 15,
+	// channelJoinWait 10,本值)——5min 时客户端等满10min的信道在第5分钟
+	// 被 janitor 杀掉,channelJoinWait 是死配置。10min 对齐信道等待,
+	// 且 ≤ session_ttl(归一上限)、≥ pairing.code_ttl 5min(码过期前信道还在)。
+	v.SetDefault("signaling.unpaired_ttl", 10*time.Minute)
 	// 配对码（默认开；TTL/寿命/位数/配额见 Pairing 结构注释）
 	v.SetDefault("pairing.enabled", true)
 	v.SetDefault("pairing.code_ttl", 5*time.Minute)
@@ -234,7 +239,8 @@ func setDefaults(v *viper.Viper) {
 	v.SetDefault("relay.max_waiting", 1024)
 	v.SetDefault("relay.max_conns_per_ip", 16)
 	v.SetDefault("relay.waiting_timeout", 60*time.Second)
-	v.SetDefault("relay.idle_timeout", 2*time.Minute)
+	// 2026-12-13 F1 拍板 2min→4min:须覆盖控制面预算 ctrlWaitBudget=180s
+	v.SetDefault("relay.idle_timeout", 4*time.Minute)
 	v.SetDefault("relay.max_channel_lifetime", 30*time.Minute)
 	v.SetDefault("relay.max_active_channels", 1024)
 	v.SetDefault("reflector.enabled", true)
