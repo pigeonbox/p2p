@@ -291,6 +291,20 @@ func TestEstablishMismatchFallbackQuicError(t *testing.T) {
 				n := faked[role]
 				seamMu.Unlock()
 				if n == 1 {
+					// 回退窗对齐（2026-12-14 flake 根因，CI ~25% 红实锤）：
+					// 本测试无信道（ch=nil）⇒ S3 goroutine 不跑 ⇒ ackOK 永不关
+					// ⇒ 接收侧 waitAck 恒烧满 postExchangeTimeout 才落回退；发送侧
+					// 若瞬时落回退，两侧回退 punch 窗**零重叠**——发送侧整窗只能
+					// 依赖快阶段残留在套接字缓冲区的探针「秒验」（209µs 成功行），
+					// 缓冲被消费干净的那次即饿死 ⇒ `打洞失败且仅直连模式`
+					// （配对日志铁证：A 兜底 → 恰 2s 后 A 失败，B 才进场）。
+					// 发送侧同样等满该常数再落回退 ⇒ 两窗对齐 [T+2s, T+4s]，
+					// 叠 p2p#33 同步首发探针 ⇒ 确定性重叠。
+					// 生产不受影响：ch≠nil 时旧对端立即 close(ackOK)、新对端由
+					// startListen 的 ack 设计对齐（回执先于拨号）。
+					if isSender {
+						time.Sleep(postExchangeTimeout)
+					}
 					return nil, fmt.Errorf("quic 拨号: 快路径建立失败(判据注入, p2p#33)")
 				}
 				return origQUIC(ctx, sock, session, cert, peerFP, remote, isSender, budget, log)
