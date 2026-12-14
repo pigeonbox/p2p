@@ -240,99 +240,107 @@ func TestEstablishDualStackMismatchDirect(t *testing.T) {
 //
 // 负对照：回退「胜出即 Close 败族」⇒ 本用例红（错误形态变回打洞失败）。
 func TestEstablishMismatchFallbackQuicError(t *testing.T) {
-	session := make([]byte, 32)
-	_, _ = rand.Read(session)
-	ca := mustRootfixClient(t, rootfixOpts("fb-send"))
-	cb := mustRootfixClient(t, rootfixOpts("fb-recv"))
-	s4, s6, _, _ := ca.punchSockets()
-	r4, r6, _, _ := cb.punchSockets()
-	if s4 == nil || r4 == nil {
-		t.Fatal("v4 套接字创建失败")
-	}
-	if s6 == nil || r6 == nil {
-		t.Skip("环境无 IPv6，无法构造双栈错位")
-	}
-	closeRootfixSockets(t, s4, s6, r4, r6)
+	// ⚠️ 临时取证循环（flake 狩猎，2026-12-14）：CI 上约 1/4 概率命中
+	// 「发送侧回退 punch 饿死」，本地（含 -race）无法复现 ⇒ 在 CI 单轮内
+	//  ×12 提高命中率抓完整时间线；定位修复后本循环与 ci.yml 的
+	//  PB_P2P_TEST_LOG 一并还原。
+	for i := 0; i < 12; i++ {
+		t.Run(fmt.Sprintf("iter%d", i), func(t *testing.T) {
+			session := make([]byte, 32)
+			_, _ = rand.Read(session)
+			ca := mustRootfixClient(t, rootfixOpts("fb-send"))
+			cb := mustRootfixClient(t, rootfixOpts("fb-recv"))
+			s4, s6, _, _ := ca.punchSockets()
+			r4, r6, _, _ := cb.punchSockets()
+			if s4 == nil || r4 == nil {
+				t.Fatal("v4 套接字创建失败")
+			}
+			if s6 == nil || r6 == nil {
+				t.Skip("环境无 IPv6，无法构造双栈错位")
+			}
+			closeRootfixSockets(t, s4, s6, r4, r6)
 
-	certA, fpA, err := sessionCert()
-	if err != nil {
-		t.Fatal(err)
-	}
-	certB, _, err := sessionCert()
-	if err != nil {
-		t.Fatal(err)
-	}
-	injectPunchDelay(t,
-		map[*net.UDPConn]time.Duration{s6: time.Second, r4: time.Second},
-		map[*net.UDPConn]string{s4: "send", s6: "send", r4: "recv", r6: "recv"})
+			certA, fpA, err := sessionCert()
+			if err != nil {
+				t.Fatal(err)
+			}
+			certB, _, err := sessionCert()
+			if err != nil {
+				t.Fatal(err)
+			}
+			injectPunchDelay(t,
+				map[*net.UDPConn]time.Duration{s6: time.Second, r4: time.Second},
+				map[*net.UDPConn]string{s4: "send", s6: "send", r4: "recv", r6: "recv"})
 
-	// 快路径 QUIC 注入失败（每角色第一次 establishQUICBudget 调用）：
-	// quic-go 服务端 Accept 只收**完成握手**的连接、握手失败被吞（server.go
-	// baseServer.accept）⇒ 单靠坏指纹造不出「两侧同时落回退」——接收侧（客户端
-	// 侧握手失败）秒回、发送侧要等满预算 ⇒ 回退段单边跑、对端已走 ⇒ 判据误红。
-	// 注入把快路径失败对称化（两侧毫秒级同落回退）；回退段走真实实现，坏指纹
-	// 继续让回退段 QUIC 必败（判据看的就是回退段的错误形态）。
-	origQUIC := establishQUICBudget
-	var seamMu sync.Mutex
-	faked := map[string]int{}
-	establishQUICBudget = func(ctx context.Context, sock *net.UDPConn, session []byte, cert tls.Certificate, peerFP string, remote *net.UDPAddr, isSender bool, budget time.Duration, log *slog.Logger) (*xport, error) {
-		role := "recv"
-		if isSender {
-			role = "send"
-		}
-		seamMu.Lock()
-		faked[role]++
-		n := faked[role]
-		seamMu.Unlock()
-		if n == 1 {
-			return nil, fmt.Errorf("quic 拨号: 快路径建立失败(判据注入, p2p#33)")
-		}
-		return origQUIC(ctx, sock, session, cert, peerFP, remote, isSender, budget, log)
-	}
-	t.Cleanup(func() { establishQUICBudget = origQUIC })
+			// 快路径 QUIC 注入失败（每角色第一次 establishQUICBudget 调用）：
+			// quic-go 服务端 Accept 只收**完成握手**的连接、握手失败被吞（server.go
+			// baseServer.accept）⇒ 单靠坏指纹造不出「两侧同时落回退」——接收侧（客户端
+			// 侧握手失败）秒回、发送侧要等满预算 ⇒ 回退段单边跑、对端已走 ⇒ 判据误红。
+			// 注入把快路径失败对称化（两侧毫秒级同落回退）；回退段走真实实现，坏指纹
+			// 继续让回退段 QUIC 必败（判据看的就是回退段的错误形态）。
+			origQUIC := establishQUICBudget
+			var seamMu sync.Mutex
+			faked := map[string]int{}
+			establishQUICBudget = func(ctx context.Context, sock *net.UDPConn, session []byte, cert tls.Certificate, peerFP string, remote *net.UDPAddr, isSender bool, budget time.Duration, log *slog.Logger) (*xport, error) {
+				role := "recv"
+				if isSender {
+					role = "send"
+				}
+				seamMu.Lock()
+				faked[role]++
+				n := faked[role]
+				seamMu.Unlock()
+				if n == 1 {
+					return nil, fmt.Errorf("quic 拨号: 快路径建立失败(判据注入, p2p#33)")
+				}
+				return origQUIC(ctx, sock, session, cert, peerFP, remote, isSender, budget, log)
+			}
+			t.Cleanup(func() { establishQUICBudget = origQUIC })
 
-	// 发送侧持有的对端指纹是**错的** ⇒ 回退段两轮 QUIC 都必败：
-	// 接收侧（客户端侧）握手失败秒回；发送侧服务端 Accept 吞握手失败、
-	// 等满预算超时——两侧最终错误都必须点名「quic 建立」。
-	badFP := strings.Repeat("ab", 32)
-	a := &establishSide{
-		name: "send", c: ca, sock4: s4, sock6: s6, cert: certA, sw: &xswap{},
-		peer: &candInfo{UDPLAN: lanCandidates(r4), UDPLAN6: lanCandidates6(r6), CertFP: badFP},
-	}
-	b := &establishSide{
-		name: "recv", c: cb, sock4: r4, sock6: r6, cert: certB, sw: &xswap{},
-		peer: &candInfo{UDPLAN: lanCandidates(s4), UDPLAN6: lanCandidates6(s6), CertFP: fpA},
-	}
-	start := time.Now()
-	ra, rb := establishConcurrent(t, session, a, b)
-	elapsed := time.Since(start)
+			// 发送侧持有的对端指纹是**错的** ⇒ 回退段两轮 QUIC 都必败：
+			// 接收侧（客户端侧）握手失败秒回；发送侧服务端 Accept 吞握手失败、
+			// 等满预算超时——两侧最终错误都必须点名「quic 建立」。
+			badFP := strings.Repeat("ab", 32)
+			a := &establishSide{
+				name: "send", c: ca, sock4: s4, sock6: s6, cert: certA, sw: &xswap{},
+				peer: &candInfo{UDPLAN: lanCandidates(r4), UDPLAN6: lanCandidates6(r6), CertFP: badFP},
+			}
+			b := &establishSide{
+				name: "recv", c: cb, sock4: r4, sock6: r6, cert: certB, sw: &xswap{},
+				peer: &candInfo{UDPLAN: lanCandidates(s4), UDPLAN6: lanCandidates6(s6), CertFP: fpA},
+			}
+			start := time.Now()
+			ra, rb := establishConcurrent(t, session, a, b)
+			elapsed := time.Since(start)
 
-	for _, r := range []struct {
-		side string
-		res  establishResult
-	}{{"发送侧", ra}, {"接收侧", rb}} {
-		if r.res.err == nil {
-			t.Fatalf("%s应报错（对端指纹错）却成功了：%s", r.side, r.res.via)
-		}
-		msg := r.res.err.Error()
-		if !strings.Contains(msg, "quic 建立") {
-			t.Fatalf("%s最终错误未点名「quic 建立」——回退长打洞没打成（套接字不健康？）：%s", r.side, msg)
-		}
-		if strings.Contains(msg, "打洞失败") {
-			t.Fatalf("%s最终错误是打洞失败——回退长打洞在错位下空转（败族被关的旧病复发？）：%s", r.side, msg)
-		}
-	}
-	// 接收侧还必须给出**活握手**证据：回退拨号打到了对端仍在监听的套接字并
-	// 走到 TLS 指纹钉定（坏指纹 ⇒ "tls: bad certificate"）。仅凭错误点名
-	// 「quic 建立」不够——快打洞残留在套接字缓冲区的旧探针会让回退打洞「秒验」
-	// （75µs 级，实测），败族被关时回退拨号打的是已关端口 ⇒ 只会等到
-	// context deadline exceeded、永无握手。bad certificate = 套接字健康且
-	// 双族可达的直接证据。
-	if !strings.Contains(rb.err.Error(), "bad certificate") {
-		t.Fatalf("接收侧回退拨号没有走到活握手（败族被关/套接字不健康的旧病？）：%s", rb.err)
-	}
-	if elapsed > 15*time.Second {
-		t.Fatalf("回退链路耗时 %s 超 15s——出现预算空转（本判据 PunchBudget=2s，应秒级出）", elapsed)
+			for _, r := range []struct {
+				side string
+				res  establishResult
+			}{{"发送侧", ra}, {"接收侧", rb}} {
+				if r.res.err == nil {
+					t.Fatalf("%s应报错（对端指纹错）却成功了：%s", r.side, r.res.via)
+				}
+				msg := r.res.err.Error()
+				if !strings.Contains(msg, "quic 建立") {
+					t.Fatalf("%s最终错误未点名「quic 建立」——回退长打洞没打成（套接字不健康？）：%s", r.side, msg)
+				}
+				if strings.Contains(msg, "打洞失败") {
+					t.Fatalf("%s最终错误是打洞失败——回退长打洞在错位下空转（败族被关的旧病复发？）：%s", r.side, msg)
+				}
+			}
+			// 接收侧还必须给出**活握手**证据：回退拨号打到了对端仍在监听的套接字并
+			// 走到 TLS 指纹钉定（坏指纹 ⇒ "tls: bad certificate"）。仅凭错误点名
+			// 「quic 建立」不够——快打洞残留在套接字缓冲区的旧探针会让回退打洞「秒验」
+			// （75µs 级，实测），败族被关时回退拨号打的是已关端口 ⇒ 只会等到
+			// context deadline exceeded、永无握手。bad certificate = 套接字健康且
+			// 双族可达的直接证据。
+			if !strings.Contains(rb.err.Error(), "bad certificate") {
+				t.Fatalf("接收侧回退拨号没有走到活握手（败族被关/套接字不健康的旧病？）：%s", rb.err)
+			}
+			if elapsed > 15*time.Second {
+				t.Fatalf("回退链路耗时 %s 超 15s——出现预算空转（本判据 PunchBudget=2s，应秒级出）", elapsed)
+			}
+		})
 	}
 }
 

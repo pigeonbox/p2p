@@ -43,6 +43,11 @@ jobs:
         run: go vet ./...
       - name: Test
         run: go test -race ./...
+        env:
+          # 临时（flake 狩猎，2026-12-14）：失败时倾倒打洞/QUIC 阶段时间线
+          # （p2p#23 取证开关）。定位修复后与 establish_rootfix_test 的 ×12
+          # 循环一并还原。
+          PB_P2P_TEST_LOG: "1"
 
       # 依赖漏洞门禁（govulncheck）：可达漏洞即红；修复策略=升依赖地板，不许注释绕过
       - name: Govulncheck
