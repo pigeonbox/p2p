@@ -43,6 +43,11 @@ jobs:
         run: go vet ./...
       - name: Test
         run: go test -race ./...
+        env:
+          # flake 取证常开（p2p#23 开关，2026-12-14 转正）：失败时倾倒打洞/
+          # QUIC 交接/族协商阶段时间线——绿跑零成本（go test 失败才倾倒缓冲），
+          # 未来 flake 免二次取证轮（MismatchFallback 零重叠根因即靠它定位）。
+          PB_P2P_TEST_LOG: "1"
 
       # 依赖漏洞门禁（govulncheck）：可达漏洞即红；修复策略=升依赖地板，不许注释绕过
       - name: Govulncheck
