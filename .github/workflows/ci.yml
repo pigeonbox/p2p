@@ -44,9 +44,9 @@ jobs:
       - name: Test
         run: go test -race ./...
         env:
-          # 临时（flake 狩猎，2026-12-14）：失败时倾倒打洞/QUIC 阶段时间线
-          # （p2p#23 取证开关）。定位修复后与 establish_rootfix_test 的 ×12
-          # 循环一并还原。
+          # flake 取证常开（p2p#23 开关，2026-12-14 转正）：失败时倾倒打洞/
+          # QUIC 交接/族协商阶段时间线——绿跑零成本（go test 失败才倾倒缓冲），
+          # 未来 flake 免二次取证轮（MismatchFallback 零重叠根因即靠它定位）。
           PB_P2P_TEST_LOG: "1"
 
       # 依赖漏洞门禁（govulncheck）：可达漏洞即红；修复策略=升依赖地板，不许注释绕过
