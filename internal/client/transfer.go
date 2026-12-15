@@ -188,9 +188,100 @@ func hashFileSHA256(filePath string, expectSize int64) (string, error) {
 }
 
 // transferOpts 传输选项(manifest 宣告,双方按此执行)。
+// Rename 仅接收侧本地策略（不入 manifest / wire），零值=现状覆盖/续传。
 type transferOpts struct {
 	Compress  bool
 	HashAfter bool
+	Rename    bool
+}
+
+// sendPolicy 发送侧本地过滤策略（零值=不过滤；仅在本地裁剪 manifest，wire 零改动）。
+// 语义对齐 Croc：--exclude 大小写不敏感子串；--exclude-file 相对路径精确匹配。
+type sendPolicy struct {
+	Exclude      []string // 已转小写 trim
+	ExcludeFiles []string // 已 ToSlash / trim / 去 ./
+}
+
+func newSendPolicy(exclude, excludeFiles []string) sendPolicy {
+	var p sendPolicy
+	for _, s := range exclude {
+		s = strings.ToLower(strings.TrimSpace(s))
+		if s != "" {
+			p.Exclude = append(p.Exclude, s)
+		}
+	}
+	for _, s := range excludeFiles {
+		s = filepath.ToSlash(strings.TrimSpace(s))
+		s = strings.TrimPrefix(s, "./")
+		if s != "" && s != "." {
+			p.ExcludeFiles = append(p.ExcludeFiles, s)
+		}
+	}
+	return p
+}
+
+func (p sendPolicy) skip(name string) bool {
+	if len(p.Exclude) == 0 && len(p.ExcludeFiles) == 0 {
+		return false
+	}
+	lower := strings.ToLower(name)
+	for _, s := range p.Exclude {
+		if strings.Contains(lower, s) {
+			return true
+		}
+	}
+	for _, exact := range p.ExcludeFiles {
+		if name == exact {
+			return true
+		}
+	}
+	return false
+}
+
+// filterSendEntries 按策略过滤条目并重排 ID（发送/接收按 manifest 序处理，
+// ID 须连续唯一）；abs 与 entries 严格同序、同步裁剪；total 重算。
+func filterSendEntries(entries []manifestEntry, abs []string, total int64, pol sendPolicy) ([]manifestEntry, []string, int64, error) {
+	if len(pol.Exclude) == 0 && len(pol.ExcludeFiles) == 0 {
+		return entries, abs, total, nil
+	}
+	outE := make([]manifestEntry, 0, len(entries))
+	outA := make([]string, 0, len(entries))
+	var outT int64
+	for i, e := range entries {
+		if pol.skip(e.Name) {
+			continue
+		}
+		ne := e
+		ne.ID = len(outE)
+		outE = append(outE, ne)
+		outA = append(outA, abs[i])
+		outT += e.Size
+	}
+	if len(outE) == 0 {
+		return nil, nil, 0, errors.New("没有可发送的文件")
+	}
+	return outE, outA, outT, nil
+}
+
+// recvPolicy 接收侧本地策略（零值=现状：覆盖/续传）。
+type recvPolicy struct{ Rename bool }
+
+// pickReceivePath 同名已存在时选第一个可用「name (n).ext」。
+// 只判 final 是否存在：若候选 final 不存在但同名 .part 存在（上次中断），
+// 仍选该候选以支持跨会话续传（.part 由后续既有续传逻辑接管）。
+func pickReceivePath(out string) string {
+	if _, err := os.Lstat(out); os.IsNotExist(err) {
+		return out
+	}
+	ext := filepath.Ext(out)
+	base := strings.TrimSuffix(out, ext)
+	for i := 1; i < 100000; i++ {
+		cand := fmt.Sprintf("%s (%d)%s", base, i, ext)
+		if _, err := os.Lstat(cand); os.IsNotExist(err) {
+			return cand
+		}
+	}
+	return out
 }
 
 // srcGetter 传输源获取器:先通后优的文件边界升级换源点——调用方在直连就绪后
@@ -311,8 +402,17 @@ func splitManifestEntries(entries []manifestEntry) [][]manifestEntry {
 }
 
 // sendAll 发送主流程(v5:manifest 分片)。
-func sendAll(getX srcGetter, paths []string, progress func(sent, total int64), boundary func() bool) (int, error) {
+// pol 为可选本地过滤策略（--exclude/--exclude-file），缺省零值=不过滤。
+func sendAll(getX srcGetter, paths []string, progress func(sent, total int64), boundary func() bool, pol ...sendPolicy) (int, error) {
 	entries, absPaths, total, err := collectFiles(paths)
+	if err != nil {
+		return 0, err
+	}
+	var policy sendPolicy
+	if len(pol) > 0 {
+		policy = pol[0]
+	}
+	entries, absPaths, total, err = filterSendEntries(entries, absPaths, total, policy)
 	if err != nil {
 		return 0, err
 	}
@@ -596,8 +696,12 @@ func awaitSwappedCarrier(getX srcGetter, old *xport) (*xport, error) {
 }
 
 // recvAll 接收主流程(v5:manifest 可能分片)。choose 非 nil 时由调用方
-// 决定接受哪些文件(部分接受)。
-func recvAll(getX srcGetter, dir string, choose func(mf manifestMsg) []manifestEntry, progress func(got, total int64)) ([]string, error) {
+// 决定接受哪些文件(部分接受)。rp 为可选本地接收策略（缺省零值=现状覆盖）。
+func recvAll(getX srcGetter, dir string, choose func(mf manifestMsg) []manifestEntry, progress func(got, total int64), rp ...recvPolicy) ([]string, error) {
+	var rpol recvPolicy
+	if len(rp) > 0 {
+		rpol = rp[0]
+	}
 	x := getX()
 	// 读到 more=false 为止。单片时循环体只跑一次,与 v4 行为一致;条目
 	// 逐片累积后再统一验(跨片重复 ID 也在同一 seen 表里查得出)。
@@ -669,7 +773,7 @@ func recvAll(getX srcGetter, dir string, choose func(mf manifestMsg) []manifestE
 		return nil, fmt.Errorf("accept 发送: %w", err)
 	}
 
-	opts := transferOpts{Compress: mf.Compress, HashAfter: mf.HashAfter}
+	opts := transferOpts{Compress: mf.Compress, HashAfter: mf.HashAfter, Rename: rpol.Rename}
 	var got atomic.Int64
 	stopProgress := make(chan struct{})
 	if progress != nil {
@@ -767,6 +871,9 @@ func recvOneFileMeta(x *xport, dir string, e manifestEntry, opts transferOpts, g
 		return "", err
 	}
 	out := filepath.Join(dir, filepath.FromSlash(rel))
+	if opts.Rename {
+		out = pickReceivePath(out)
+	}
 	if err := os.MkdirAll(filepath.Dir(out), 0o755); err != nil {
 		return "", err
 	}

@@ -41,6 +41,8 @@ func newFlagSet(name string) *flagSet {
 }
 
 func main() {
+	// --stdin 暂存目录等进程级清理在失败退出路径由 fail/failJSON 显式调用。
+	defer runExitCleanup()
 	// kit/async.GoSafe 的 panic 收编日志接线。运行时解析 slog.Default()——
 	// p2pc 按子命令/TTY/JSON 换装 handler(uiHandler/缺省),固定捕获会接到
 	// 换装前的旧 handler 上。
@@ -79,9 +81,12 @@ func usage() {
   p2pc send <文件|目录>... [--registry URL] [--code 口令] [--relay HOST:PORT]
                   [--key PATH] [--no-punch] [--quiet] [--json]
                   [--invite-to NODE_ID] [--invite-note 附言] [--invite-name 显示名]
+                  [--exclude 子串,...] [--exclude-file 相对路径,...]
+                  [--stdin [--name 文件名]]
                   [--pair] [--yes] [--log-level 级别]   配对码模式(亮四位定时码)
   p2pc recv <口令|配对码> [--registry URL] [--out DIR] [--yes] [--json]
                   [--relay HOST:PORT] [--key PATH] [--no-punch] [--quiet]
+                  [--rename|--overwrite] [--stdout]
                   [--pair] [--log-level 级别]           --pair 且无码=反向亮码
                   （口令传 "-" 时从 PB_P2P_CODE 环境变量读取——argv 不留码,
                     服务进程调用方(server supervisor)的硬化通道）
@@ -109,6 +114,12 @@ func usage() {
   传输优先 UDP 打洞直连,失败自动回落中继(先通后优:中继上起传,后台打洞
   成功后文件边界自动升级直连;中继需服务端 relay.enabled=true,现默认开)
   目录会整棵递归;接收方可逐文件授权(--yes 跳过交互全部接受)
+  --exclude    发送侧排除:逗号分隔子串,大小写不敏感,匹配清单相对路径
+               (如 node_modules,.git) ;--exclude-file 逗号分隔相对路径精确匹配
+  --stdin      send 从标准输入读内容为文件(配合 --name,缺省 stdin.bin;与位置
+               路径互斥) ;recv --stdout 把收到的单文件原样写到标准输出(不落盘)
+  --rename     recv 同名文件已存在时另存 name (1).ext(不覆盖);--overwrite 显式
+               点名缺省覆盖行为(两者互斥)
   --json       NDJSON 事件流(code/pair_code/pair_request/done/error),供程序
                调用方解析;缺省纯文本
   --invite-to  发送后向名录对端信箱投递密封邀请(收端 NAT 后可达;
@@ -173,12 +184,18 @@ func send(args []string) {
 	inviteTo := fs.String("invite-to", "", "发送后向该名录对端投递密封邀请(node_id)")
 	inviteNote := fs.String("invite-note", "", "邀请附言")
 	inviteName := fs.String("invite-name", "", "邀请显示名(缺省主机名)")
+	exclude := fs.String("exclude", "", "发送侧排除：逗号分隔子串（大小写不敏感，匹配相对路径）")
+	excludeFile := fs.String("exclude-file", "", "发送侧精确排除：逗号分隔相对路径")
+	stdinFlag := fs.Bool("stdin", false, "从标准输入读取内容作为文件发送（配合 --name；与位置路径互斥）")
+	stdinName := fs.String("name", "", "配合 --stdin 的文件名（缺省 stdin.bin，仅单层文件名）")
 	if err := parseArgs(fs.FlagSet, args); err != nil {
 		os.Exit(2)
 	}
 	jsonOut = *jsonFlag
-	if fs.NArg() < 1 {
-		fmt.Fprintln(os.Stderr, "✗ 缺少文件/目录参数")
+	opt.SendExclude = splitCSVList(*exclude)
+	opt.SendExcludeFiles = splitCSVList(*excludeFile)
+	if !*stdinFlag && strings.TrimSpace(*stdinName) != "" {
+		fmt.Fprintln(os.Stderr, "✗ --name 仅配合 --stdin 使用")
 		os.Exit(2)
 	}
 	// 配对码模式与密封邀请语义互斥:邀请依附口令路径,配对模式由对方输码
@@ -187,10 +204,29 @@ func send(args []string) {
 		fmt.Fprintln(os.Stderr, "✗ --pair 与 --invite-to 不兼容:配对码模式由对方输码连接,不走密封邀请;请去掉其一")
 		os.Exit(2)
 	}
-	paths := fs.Args()
+	var paths []string
+	if *stdinFlag {
+		if fs.NArg() > 0 {
+			fmt.Fprintln(os.Stderr, "✗ --stdin 与位置路径参数互斥")
+			os.Exit(2)
+		}
+		path, cleanup, serr := spoolStdinReader(os.Stdin, *stdinName)
+		if serr != nil {
+			failJSON(serr)
+		}
+		exitCleanup = cleanup
+		paths = []string{path}
+	} else {
+		if fs.NArg() < 1 {
+			fmt.Fprintln(os.Stderr, "✗ 缺少文件/目录参数")
+			os.Exit(2)
+		}
+		paths = fs.Args()
+	}
 	for _, p := range paths {
 		if _, err := os.Stat(p); err != nil {
 			fmt.Fprintf(os.Stderr, "✗ 路径不可用: %s\n", p)
+			runExitCleanup()
 			os.Exit(1)
 		}
 	}
@@ -327,6 +363,7 @@ func emitEvent(kind string, fields map[string]any) {
 func failJSON(err error) {
 	if jsonOut {
 		emitEvent("error", map[string]any{"msg": err.Error()})
+		runExitCleanup()
 		os.Exit(1)
 	}
 	fail(err)
@@ -354,12 +391,39 @@ func receive(args []string) {
 	jsonFlag := fs.Bool("json", false, "NDJSON 事件流输出(机器可读:done/error;强制非交互)")
 	pairForce := fs.Bool("pair", false, "配对码语义:无位置参数=反向亮码等待对方推送;带 4-8 位数字=只按配对码处理(不做口令回退)")
 	pairStdin := fs.Bool("pair-stdin", false, "接受门改走 stdin 单行协议(y/n,EOF=拒绝;供 desktop/p2px 转发裁决,优先于 --yes/--json 自动语义)")
+	rename := fs.Bool("rename", false, "同名文件已存在时另存为 name (1).ext（不覆盖）")
+	overwrite := fs.Bool("overwrite", false, "同名文件已存在时覆盖（缺省行为；与 --rename 互斥）")
+	stdoutFlag := fs.Bool("stdout", false, "把收到的单个文件写到标准输出（不落接收目录；强制非交互）")
 	if err := parseArgs(fs.FlagSet, args); err != nil {
 		os.Exit(2)
 	}
+	if *rename && *overwrite {
+		fmt.Fprintln(os.Stderr, "✗ --rename 与 --overwrite 互斥")
+		os.Exit(2)
+	}
+	if *stdoutFlag {
+		if *jsonFlag {
+			fmt.Fprintln(os.Stderr, "✗ --stdout 与 --json 互斥")
+			os.Exit(2)
+		}
+		if *pairForce && fs.NArg() == 0 {
+			fmt.Fprintln(os.Stderr, "✗ --stdout 不支持反向亮码（--pair 且无码）")
+			os.Exit(2)
+		}
+	}
+	opt.RecvRename = *rename
 	jsonOut = *jsonFlag
-	if jsonOut {
-		*yes = true // JSON 流不可被交互提示污染
+	if jsonOut || *stdoutFlag {
+		*yes = true // JSON/字节流不可被交互提示污染
+	}
+	// --stdout：先收到临时目录，成功后原样写到 stdout（不污染当前目录）
+	if *stdoutFlag {
+		tmp, terr := os.MkdirTemp("", "p2pc-stdout-")
+		if terr != nil {
+			fail(terr)
+		}
+		out = tmp
+		exitCleanup = func() { _ = os.RemoveAll(tmp) }
 	}
 
 	// 终端人性化输出（TTY 限定;--json/管道不受影响;先于 client.New,理由同 send）
@@ -375,7 +439,7 @@ func receive(args []string) {
 	// 反向配对:接收方亮码,对方敲码后推送文件过来
 	if *pairForce && fs.NArg() == 0 {
 		files, perr := c.ReceivePairedAsCreator(out, pairCallbacks(*yes, *pairStdin))
-		finishRecv(files, perr)
+		finishRecvOut(files, perr, *stdoutFlag)
 		return
 	}
 
@@ -396,7 +460,7 @@ func receive(args []string) {
 		pairTried = true
 		files, perr := c.ReceivePaired(code, out, pairCallbacks(*yes, *pairStdin))
 		if perr == nil {
-			finishRecv(files, nil)
+			finishRecvOut(files, nil, *stdoutFlag)
 			return
 		}
 		if !errors.Is(perr, client.ErrPairUnknown) || *pairForce {
@@ -412,7 +476,7 @@ func receive(args []string) {
 	if err != nil && pairTried {
 		err = fmt.Errorf("%w(提示: 配对码 %s 已失效——对方拒绝/过期/已使用;口令解析亦未命中,请让对方重新亮码或核对口令。口令形态: 12 位 XXXX-XXXX-XXXX)", err, code)
 	}
-	finishRecv(files, err)
+	finishRecvOut(files, err, *stdoutFlag)
 }
 
 // directoryCmd 在线名录:JSON 输出 discoverable 节点列表。
@@ -719,6 +783,89 @@ func parseArgs(fs *flag.FlagSet, args []string) error {
 }
 
 func fail(err error) {
+	runExitCleanup()
 	fmt.Fprintf(os.Stderr, "✗ %v\n", err)
 	os.Exit(1)
+}
+
+// exitCleanup 进程级一次性清理（--stdin 暂存目录 / --stdout 临时接收目录）。
+// 正常返回由 main 的 defer 触发；失败路径 os.Exit 跳过 defer ⇒ fail/failJSON
+// 显式调用 runExitCleanup。
+var exitCleanup func()
+
+func runExitCleanup() {
+	if exitCleanup != nil {
+		exitCleanup()
+		exitCleanup = nil
+	}
+}
+
+// splitCSVList 逗号分隔旗标 → trim 去空切片（保留原始大小写；规范化在 client 侧）。
+func splitCSVList(raw string) []string {
+	var out []string
+	for _, part := range strings.Split(raw, ",") {
+		if s := strings.TrimSpace(part); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// spoolStdinReader 把标准输入内容落到临时目录下的单层文件名文件（send --stdin）。
+// 返回的 cleanup 由 runExitCleanup 统一调用；不新增协议/依赖。
+func spoolStdinReader(r io.Reader, name string) (path string, cleanup func(), err error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		name = "stdin.bin"
+	}
+	if name == "." || name == ".." || strings.ContainsAny(name, `/\`) || strings.ContainsRune(name, 0) {
+		return "", nil, fmt.Errorf("--name 非法（仅支持单层文件名）: %q", name)
+	}
+	dir, err := os.MkdirTemp("", "p2pc-stdin-")
+	if err != nil {
+		return "", nil, err
+	}
+	cleanup = func() { _ = os.RemoveAll(dir) }
+	path = filepath.Join(dir, name)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		cleanup()
+		return "", nil, err
+	}
+	if _, err := io.Copy(f, r); err != nil {
+		_ = f.Close()
+		cleanup()
+		return "", nil, fmt.Errorf("读标准输入: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		cleanup()
+		return "", nil, err
+	}
+	return path, cleanup, nil
+}
+
+// finishRecvOut --stdout 时把收到的单文件原样写到 stdout（不打印任何人读文案，
+// 日志/进度仍在 stderr）；否则走 finishRecv 既有语义。
+func finishRecvOut(files []string, err error, toStdout bool) {
+	if !toStdout {
+		finishRecv(files, err)
+		return
+	}
+	clearUIProgress()
+	if err != nil {
+		fail(err)
+	}
+	if len(files) != 1 {
+		fail(fmt.Errorf("--stdout 仅支持单文件（本次收到 %d 个）", len(files)))
+	}
+	f, oerr := os.Open(files[0])
+	if oerr != nil {
+		fail(oerr)
+	}
+	_, cerr := io.Copy(os.Stdout, f)
+	_ = f.Close()
+	runExitCleanup()
+	if cerr != nil {
+		fail(fmt.Errorf("写标准输出: %w", cerr))
+	}
 }
