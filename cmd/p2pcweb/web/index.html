@@ -412,6 +412,15 @@
       if (s < 60) return s + 's';
       return Math.floor(s / 60) + 'm' + (s % 60) + 's';
     }
+    // LAN 轻接入：桌面用回环地址打开、但服务以 --addr 非回环监听时，分享链接
+    // 优先用 LAN 基址（手机扫码/打开才可达）；回环部署/无 LAN 基址时维持
+    // location.origin 逐字不变。
+    function shareOrigin() {
+      if (/^(127\.0\.0\.1|localhost|\[::1\])$/.test(location.hostname) && st.lan_urls && st.lan_urls.length) {
+        try { return new URL(st.lan_urls[0]).origin; } catch (_) {}
+      }
+      return location.origin;
+    }
 
     // ── 全局状态机 ──
     // idle → uploading → waiting → paired → transferring → done | failed | cancelled
@@ -1080,7 +1089,7 @@
           const name = document.createElement('div');
           name.className = 'share-name';
           const a = document.createElement('a');
-          const url = location.origin + sh.url;
+          const url = shareOrigin() + sh.url;
           a.href = url; a.textContent = sh.name; a.target = '_blank';
           a.title = '点击直接下载';
           name.appendChild(a);

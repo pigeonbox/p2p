@@ -202,9 +202,45 @@ func TestIndexWiresLanLogin(t *testing.T) {
 		`id="qr-refresh"`,
 		"postJSON('login-code'",
 		"showQR('手机接入二维码'",
+		"function shareOrigin(",
+		"const url = shareOrigin() + sh.url;",
 	} {
 		if !strings.Contains(html, want) {
 			t.Fatalf("index.html 缺少 LAN 轻接入接线 %q", want)
 		}
+	}
+}
+
+// TestStateExposesLanURLs /api/state 下发 LAN 基址（回环监听时为空数组）；
+// 桌面回环页据此让分享二维码指向手机可达的 LAN 地址。
+func TestStateExposesLanURLs(t *testing.T) {
+	mk := func(loopback bool, bindHost string) *Server {
+		return &Server{
+			token: "secret", loopback: loopback, bindHost: bindHost, port: "12348",
+			cfg: &cfgStore{}, mgr: NewManager(), shares: newShareTable(),
+		}
+	}
+	state := func(s *Server) map[string]any {
+		w := httptest.NewRecorder()
+		s.handleState(w, httptest.NewRequest("GET", "/api/state", nil))
+		var out map[string]any
+		if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+			t.Fatalf("state JSON: %v %s", err, w.Body.String())
+		}
+		return out
+	}
+
+	// 非回环 + 具体 IP → 单一 LAN 基址
+	lan := state(mk(false, "192.168.1.20"))
+	urls, _ := lan["lan_urls"].([]any)
+	if len(urls) != 1 || urls[0] != "http://192.168.1.20:12348/" {
+		t.Fatalf("lan_urls = %v, want [http://192.168.1.20:12348/]", lan["lan_urls"])
+	}
+
+	// 回环（缺省）→ 空数组（页面 shareOrigin 回退 location.origin，行为不变）
+	lb := state(mk(true, "127.0.0.1"))
+	urls2, ok := lb["lan_urls"].([]any)
+	if !ok || len(urls2) != 0 {
+		t.Fatalf("回环状态 lan_urls 应为空数组, got %v (%T)", lb["lan_urls"], lb["lan_urls"])
 	}
 }

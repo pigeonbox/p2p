@@ -596,6 +596,10 @@ const loginPage = `<!DOCTYPE html>
 
 func (s *Server) handleState(w http.ResponseWriter, _ *http.Request) {
 	cfg := s.cfg.get()
+	lanURLs := s.lanBaseURLs() // LAN 轻接入基址（回环监听时为空切片）
+	if lanURLs == nil {
+		lanURLs = []string{}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"busy":        s.mgr.Busy(),
 		"role":        s.mgr.Role(),
@@ -606,6 +610,7 @@ func (s *Server) handleState(w http.ResponseWriter, _ *http.Request) {
 		"out_dir":     s.outDir,
 		"version":     version.Version,
 		"max_upload":  s.maxUpload,
+		"lan_urls":    lanURLs,
 	})
 }
 
