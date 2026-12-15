@@ -131,6 +131,7 @@ func runServer(o *options) error {
 	s := &Server{
 		token:     token,
 		loopback:  loopback,
+		bindHost:  host,
 		port:      port,
 		maxUpload: o.maxUpload,
 		outDir:    resolveDownloadDir(o.outDir),
@@ -150,6 +151,11 @@ func runServer(o *options) error {
 	baseURL := accessURL(host, port)
 	logf("PigeonBeam 信鸽直传·网页模式 %s\n  界面:     %s\n  一次性配对码: %s（60 秒内有效，用后即焚）\n  接收目录: %s\n  退出:     Ctrl+C（或关闭终端）",
 		version.Version, baseURL, pairs.code, s.outDir)
+	if !loopback {
+		if urls := s.lanBaseURLs(); len(urls) > 0 {
+			logf("  局域网接入: %s（页面右上角「手机接入」生成一次性登录二维码，仅限可信局域网）", strings.Join(urls, "  "))
+		}
+	}
 	if !o.noOpen {
 		async.GoSafeLabeled("p2pcweb-open-browser", func() { openBrowser(pairAccessURL(baseURL, pairs.code)) })
 	}

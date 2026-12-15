@@ -34,6 +34,7 @@ var webFS embed.FS
 type Server struct {
 	token     string
 	loopback  bool
+	bindHost  string // 实际监听主机（0.0.0.0/::/具体 IP；LAN 接入 URL 推导用）
 	port      string
 	maxUpload int64
 	outDir    string
@@ -42,7 +43,7 @@ type Server struct {
 	cfg       *cfgStore
 	mgr       *Manager
 	shares    *shareTable
-	pairs     *pairStore    // 一次性配对码（p2p#58）
+	pairs     *pairStore    // 一次性配对码（p2p#58；可多次铸造供 LAN 登录二维码）
 	sessions  *sessionStore // 配对/令牌换来的会话 Cookie（p2p#58）
 }
 
@@ -55,21 +56,69 @@ const (
 	pairCodeQuery = "c"
 )
 
-// pairStore 一次性配对码：单码、TTL、用后即焚（p2p#58）。
-// 换到的只是会话 Cookie，长期访问令牌始终不出现在 URL/日志里。
+// maxActivePairCodes 同时在席的一次性码上限（启动码 + LAN 登录二维码铸造）。
+// 每个码仍是一次性、60s TTL；上限防无界增长，超限驱逐最早过期的码。
+const maxActivePairCodes = 8
+
+// pairStore 一次性配对码：TTL、用后即焚（p2p#58）。
+// 2026-12-16 R1.2：支持多码并存（LAN 轻接入给手机铸造登录码），每个码独立
+// 一次性；换到的只是会话 Cookie，长期访问令牌始终不出现在 URL/日志里。
 type pairStore struct {
-	mu      sync.Mutex
-	code    string
-	expires time.Time
-	used    bool
+	mu    sync.Mutex
+	ttl   time.Duration
+	now   func() time.Time // 测试时钟注入；nil=time.Now
+	codes map[string]time.Time
+	code  string // 最近一次铸造的码（启动展示；有效性以 codes 表为准）
 }
 
 func newPairStore(ttl time.Duration) (*pairStore, error) {
-	code, err := newToken()
-	if err != nil {
+	if ttl <= 0 {
+		ttl = pairCodeTTL
+	}
+	p := &pairStore{ttl: ttl, codes: make(map[string]time.Time)}
+	if _, _, err := p.mint(); err != nil {
 		return nil, err
 	}
-	return &pairStore{code: code, expires: time.Now().Add(ttl)}, nil
+	return p, nil
+}
+
+func (p *pairStore) clock() time.Time {
+	if p != nil && p.now != nil {
+		return p.now()
+	}
+	return time.Now()
+}
+
+// mint 铸造一枚新的一次性码（TTL 固定；过期清场；满额驱逐最早过期者）。
+func (p *pairStore) mint() (string, time.Duration, error) {
+	code, err := newToken()
+	if err != nil {
+		return "", 0, err
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.codes == nil {
+		p.codes = make(map[string]time.Time)
+	}
+	now := p.clock()
+	for c, exp := range p.codes {
+		if !now.Before(exp) {
+			delete(p.codes, c)
+		}
+	}
+	if len(p.codes) >= maxActivePairCodes {
+		var oldest string
+		var oldestExp time.Time
+		for c, exp := range p.codes {
+			if oldest == "" || exp.Before(oldestExp) {
+				oldest, oldestExp = c, exp
+			}
+		}
+		delete(p.codes, oldest)
+	}
+	p.codes[code] = now.Add(p.ttl)
+	p.code = code
+	return code, p.ttl, nil
 }
 
 // consume 恒时比较配对码；成功即焚。过期/复用/错误码一律 false。
@@ -79,10 +128,22 @@ func (p *pairStore) consume(code string) bool {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.used || time.Now().After(p.expires) || !secureEqual(code, p.code) {
+	now := p.clock()
+	for c, exp := range p.codes {
+		if !now.Before(exp) {
+			delete(p.codes, c)
+		}
+	}
+	match := ""
+	for c := range p.codes {
+		if secureEqual(c, code) {
+			match = c
+		}
+	}
+	if match == "" {
 		return false
 	}
-	p.used = true
+	delete(p.codes, match)
 	return true
 }
 
@@ -279,6 +340,9 @@ func writeErr(w http.ResponseWriter, status int, msg string) {
 // 把令牌塞回 URL。
 func (s *Server) guard(fn http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		// 基础安全响应头：不回传 Referer（可能含一次性码/分享令牌）、禁嗅探。
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
 		if s.loopback && !s.sameLoopbackHost(r.Host) {
 			// 防 DNS rebinding：回环部署下 Host 必须是本机回环名 + 本服务端口
 			http.Error(w, "403：Host 校验失败", http.StatusForbidden)
@@ -375,6 +439,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /api/pair/approve", s.guard(s.handlePairApprove))
 	mux.HandleFunc("POST /api/pair/recv", s.guard(s.handlePairRecv))
 	mux.HandleFunc("/api/recv", s.guard(s.handleRecv))
+	mux.HandleFunc("POST /api/login-code", s.guard(s.handleLoginCode))
 	mux.HandleFunc("/api/cancel", s.guard(s.handleCancel))
 	mux.HandleFunc("/api/events", s.guard(s.handleEvents))
 	mux.HandleFunc("POST /api/share", s.guard(s.handleShare))
@@ -407,6 +472,33 @@ func (s *Server) handleQRCodeJS(w http.ResponseWriter, _ *http.Request) {
 	w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
 	w.Header().Set("Cache-Control", "private, max-age=3600")
 	_, _ = w.Write(b)
+}
+
+// handleLoginCode（R1.2 LAN 轻接入）：为已登录页面铸造一枚新的一次性码，
+// 拼出手机可访问的 LAN URL（GET /?c=<code> 换 12h HttpOnly 会话 Cookie）。
+// 默认回环监听时手机不可达 → 409 + 可操作提示；不自动改监听地址。
+func (s *Server) handleLoginCode(w http.ResponseWriter, _ *http.Request) {
+	bases := s.lanBaseURLs()
+	if len(bases) == 0 {
+		writeErr(w, http.StatusConflict, "当前仅监听回环（127.0.0.1），手机无法访问；请用 --addr 0.0.0.0:12348 或 --addr <本机局域网 IP>:12348 重启 p2pc-web")
+		return
+	}
+	code, ttl, err := s.pairs.mint()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, "生成登录码失败")
+		return
+	}
+	url := pairAccessURL(bases[0], code)
+	urls := make([]string, 0, len(bases))
+	for _, base := range bases {
+		urls = append(urls, pairAccessURL(base, code))
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"url":         url,
+		"urls":        urls,
+		"code":        code,
+		"ttl_seconds": int(ttl / time.Second),
+	})
 }
 
 // handlePair 用访问令牌或一次性配对码换 HttpOnly 会话 Cookie。
