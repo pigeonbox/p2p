@@ -153,6 +153,7 @@ make smoke                          # 冒烟:注册/公告/解析/信令/直传�
 | `PB_P2P_DIRECT_PUNCH_BUDGET` | `4s` | p2pc 直传:长打洞兜底预算(回退路径里「无中继可用」时的直连尝试时长) |
 | `PB_P2P_DIRECT_RELAY_PROBE_TIMEOUT` | `2s` | p2pc 直传:中继可达性探测超时(探测窗口多长算中继不可用) |
 | `PB_P2P_DIRECT_RELAY_FALLBACK_ENABLED` | `true` | p2pc 直传:是否允许回退中继(false=只长打洞兜底) |
+| `PB_P2P_PROXY` | — | 受限网络代理（R1.4）：`socks5://[user:pass@]host:port`（裸 `host:port`/`socks5h://` 同义）或 `http://[user:pass@]host:port`；覆盖注册中心 HTTP/WS 信令 + 中继/探测 TCP；UDP 打洞与本地 beacon 仍直连（失败照常回落经代理的中继）；非法值启动即拒 |
 
 ## API（v1）
 

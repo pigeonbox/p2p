@@ -300,7 +300,7 @@ var establishQUICBudget = func(ctx context.Context, sock *net.UDPConn, session [
 // 首帧即完成认证(无口令者产不出合法帧)。isSender 用于 AEAD 方向标签
 // （nonce 空间分离，防跨方向 nonce 重用）。中继为单管道:数据全部走控制流。
 func establishRelay(session []byte, relayAddr, token string, isSender bool) (*xport, error) {
-	tcp, err := net.DialTimeout("tcp", relayAddr, 10*time.Second)
+	tcp, err := dialProxyTimeout("tcp", relayAddr, 10*time.Second)
 	if err != nil {
 		return nil, fmt.Errorf("中继接入: %w", err)
 	}

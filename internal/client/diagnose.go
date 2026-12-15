@@ -211,7 +211,7 @@ func checkRelay(opt Options, relayPort int, relayPool []string, timeout time.Dur
 	}
 	var lastErr error
 	for _, addr := range addrs {
-		conn, err := net.DialTimeout("tcp", addr, per)
+		conn, err := dialProxyTimeout("tcp", addr, per)
 		if err == nil {
 			_ = conn.Close()
 			detail := fmt.Sprintf("中继 %s 可连通", addr)

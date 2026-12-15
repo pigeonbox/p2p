@@ -101,6 +101,10 @@ func usage() {
   --registry   p2pd 注册中心基址(默认 http://127.0.0.1:12346)
   --log-level  日志级别 debug|info|warn|error(缺省 info;env PB_P2P_LOG_LEVEL
                可改缺省;debug 开排障细节——协商版本/注册链/中继发现等)
+  PB_P2P_PROXY 受限网络代理(env,缺省直连):socks5://[user:pass@]host:port
+               (裸 host:port/socks5h:// 同义) 或 http://[user:pass@]host:port;
+               覆盖注册中心 HTTP/WS 信令与中继/探测 TCP,UDP 打洞与本地发现仍
+               直连(打洞失败照常回落经代理的中继);非法值启动即拒
   口令格式     XXXX-XXXX-XXXX(send 自动生成;recv 原样输入,含连字符)
   配对码模式   --pair 亮 4 位数字定时码(5 分钟失效,对方输入即连,免抄 12 位
                口令);recv/send 侧 4-8 位纯数字自动按配对码认领(反向配对的
