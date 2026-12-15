@@ -24,11 +24,18 @@ type registryAPI struct {
 }
 
 func newRegistryAPI(base string) *registryAPI {
+	// 429 Retry-After 捕获(httpjson 单源):ctx 带 sink 时把服务端建议
+	// 回写给 retry.DelayHint;无 sink 时透传零开销(响应体不改写)。
+	// Base 留 nil 维持缺省 http.DefaultTransport（PB_P2P_PROXY 未设置时行为
+	// 逐字不变）；设置代理时走封装 Transport（R1.4）。注意不能直接把
+	// typed-nil *http.Transport 塞进接口字段（nil 判断会失效）。
+	rt := httpjson.RetryAfterTransport{}
+	if tr := httpTransportForProxy(); tr != nil {
+		rt.Base = tr
+	}
 	return &registryAPI{base: trimRight(base), http: &http.Client{
-		Timeout: 10 * time.Second,
-		// 429 Retry-After 捕获(httpjson 单源):ctx 带 sink 时把服务端建议
-		// 回写给 retry.DelayHint;无 sink 时透传零开销(响应体不改写)。
-		Transport: httpjson.RetryAfterTransport{},
+		Timeout:   10 * time.Second,
+		Transport: rt,
 	}}
 }
 
