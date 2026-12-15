@@ -191,6 +191,29 @@
     .foot { text-align: center; font-size: 12px; color: var(--faint); margin-top: 14px; }
     .foot .mono { color: var(--muted); }
 
+    /* ── 二维码弹层（本地 Canvas/SVG 生成，不访问外网）── */
+    .qr-modal {
+      position: fixed; inset: 0; z-index: 20; display: flex; align-items: center; justify-content: center;
+      padding: 20px; background: rgba(0, 0, 0, .45);
+    }
+    .qr-card {
+      width: 320px; max-width: 94vw; max-height: 92vh; overflow-y: auto; text-align: center;
+      background: var(--card); color: var(--text); border: 1px solid var(--border);
+      border-radius: 14px; padding: 14px 16px 16px; box-shadow: 0 14px 44px rgba(0, 0, 0, .3);
+    }
+    .qr-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+    .qr-box {
+      width: min(250px, 68vw); aspect-ratio: 1; margin: 6px auto 8px; padding: 8px;
+      background: #fff; border-radius: 10px; display: flex; align-items: center; justify-content: center;
+    }
+    .qr-box svg { width: 100%; height: 100%; display: block; }
+    .qr-url {
+      margin: 8px 0 10px; padding: 8px 10px; max-height: 86px; overflow-y: auto;
+      background: var(--log-bg); border-radius: 8px; font-size: 11px; line-height: 1.55;
+      color: var(--muted); text-align: left; word-break: break-all; user-select: all;
+    }
+    .qr-actions { display: flex; justify-content: center; }
+
     #toast {
       position: fixed; left: 50%; bottom: 34px; transform: translateX(-50%);
       background: var(--text); color: var(--card); font-size: 13px; padding: 9px 18px;
@@ -252,6 +275,7 @@
           <div class="code-big hide" id="code-big">
             <span id="mycode">------</span>
             <button class="btn sm ghost" id="copy-code">复制口令</button>
+            <button class="btn sm ghost" id="qr-code">二维码</button>
           </div>
           <div id="pair-card" class="hide" style="margin-top:8px;padding:10px 12px;border:1px solid rgba(0,0,0,.12);border-radius:10px;text-align:center">
             <p class="mini" style="margin:0 0 8px">设备 <b id="pair-from"></b> 请求连接，是否接受？</p>
@@ -321,9 +345,24 @@
   </div>
 
   <div id="toast"></div>
+  <div id="qr-modal" class="qr-modal hide" role="dialog" aria-modal="true" aria-labelledby="qr-title">
+    <div class="qr-card">
+      <div class="qr-head">
+        <strong id="qr-title">二维码</strong>
+        <button class="btn sm ghost" id="qr-close" aria-label="关闭二维码">关闭</button>
+      </div>
+      <div class="qr-box" id="qr-box"></div>
+      <p class="mini" id="qr-cap"></p>
+      <div class="qr-url mono" id="qr-text"></div>
+      <div class="qr-actions">
+        <button class="btn sm ghost" id="qr-copy">复制内容</button>
+      </div>
+    </div>
+  </div>
   <input type="file" id="file" multiple style="display:none" />
   <input type="file" id="file-share" multiple style="display:none" />
 
+  <script src="/qrcode.js"></script>
   <script>
     // 令牌治理（p2p#58）：长期令牌不再从 URL query 读取——服务端只认
     // X-P2PCWEB 头或 HttpOnly 会话 Cookie。页面若因旧集成拿到 fragment
@@ -413,6 +452,38 @@
     }
 
     $('copy-code').onclick = () => copyText(curCode, curCode.length === 4 ? '配对码已复制' : '口令已复制，发给对方吧');
+
+    // ── 二维码（本地生成，不访问外网；qrcode.js = vendored qrcode-generator, MIT）──
+    function showQR(title, text, caption) {
+      if (typeof qrcode !== 'function') { toast('二维码组件未加载'); return; }
+      let svg;
+      try {
+        const qr = qrcode(0, 'M');
+        qr.addData(text);
+        qr.make();
+        svg = qr.createSvgTag({ cellSize: 4, scalable: true, alt: text });
+      } catch (e) {
+        toast('生成二维码失败: ' + (e.message || e));
+        return;
+      }
+      $('qr-title').textContent = title || '二维码';
+      $('qr-box').innerHTML = svg;
+      $('qr-cap').textContent = caption || '';
+      $('qr-text').textContent = text;
+      $('qr-copy').onclick = () => copyText(text, '内容已复制');
+      $('qr-modal').classList.remove('hide');
+      $('qr-close').focus();
+    }
+    function hideQR() { $('qr-modal').classList.add('hide'); }
+    $('qr-close').onclick = hideQR;
+    $('qr-modal').onclick = e => { if (e.target === $('qr-modal')) hideQR(); };
+    document.addEventListener('keydown', e => {
+      if (e.key === 'Escape' && !$('qr-modal').classList.contains('hide')) { e.preventDefault(); hideQR(); }
+    });
+    $('qr-code').onclick = () => {
+      if (!curCode) return;
+      showQR(curCode.length === 4 ? '配对码二维码' : '口令二维码', curCode, '用另一台设备扫码读取');
+    };
 
     // ── 配对码模式开关（发送侧）──
     $('pair-toggle').onclick = e => {
@@ -506,6 +577,8 @@
     // ── 配对码事件 ──
     function showPairCode(code, ttl) {
       showCode(code);
+      // 配对码双方可见（发送侧亮码 / 接收侧反向亮码均可复制与出示二维码）
+      if (phase === 'waiting') $('code-big').classList.remove('hide');
       pairDeadline = ttl > 0 ? Date.now() + ttl * 1000 : 0;
       tickPairCountdown();
     }
@@ -993,6 +1066,11 @@
           copy.textContent = '复制链接';
           copy.onclick = () => copyText(url, '链接已复制');
 
+          const qr = document.createElement('button');
+          qr.className = 'btn sm ghost';
+          qr.textContent = '二维码';
+          qr.onclick = () => showQR('浏览器直下二维码', url, '手机扫码即可下载（一次性链接，15 分钟有效）');
+
           const del = document.createElement('button');
           del.className = 'btn sm ghost';
           del.textContent = '取消';
@@ -1008,6 +1086,7 @@
           row.appendChild(name);
           row.appendChild(ttl);
           row.appendChild(copy);
+          row.appendChild(qr);
           row.appendChild(del);
           el.appendChild(row);
         }

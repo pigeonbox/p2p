@@ -27,7 +27,7 @@ import (
 	"github.com/pigeonbox/p2p/internal/client"
 )
 
-//go:embed web/index.html
+//go:embed web/index.html web/qrcode.js
 var webFS embed.FS
 
 // Server 网页模式服务。
@@ -366,6 +366,7 @@ func (s *Server) routes() http.Handler {
 	mux := http.NewServeMux()
 	// 令牌/配对码换会话 Cookie（p2p#58）：表单或 JSON 提交，凭据不进 URL。
 	mux.HandleFunc("POST /pair", s.handlePair)
+	mux.HandleFunc("GET /qrcode.js", s.guard(s.handleQRCodeJS))
 	mux.HandleFunc("/", s.guard(s.handleIndex))
 	mux.HandleFunc("/api/state", s.guard(s.handleState))
 	mux.HandleFunc("/api/config", s.guard(s.handleConfig))
@@ -392,6 +393,19 @@ func (s *Server) handleIndex(w http.ResponseWriter, _ *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
+	_, _ = w.Write(b)
+}
+
+// handleQRCodeJS 提供内嵌的 QR 编码器（vendored qrcode-generator，MIT）：
+// 页面二维码全部在浏览器本地生成，不访问外部服务（内网/断外网可用）。
+func (s *Server) handleQRCodeJS(w http.ResponseWriter, _ *http.Request) {
+	b, err := webFS.ReadFile("web/qrcode.js")
+	if err != nil {
+		http.Error(w, "内置二维码组件缺失", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+	w.Header().Set("Cache-Control", "private, max-age=3600")
 	_, _ = w.Write(b)
 }
 
