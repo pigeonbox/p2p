@@ -38,6 +38,7 @@
     .brand h1 { font-size: 19px; font-weight: 700; }
     .brand .sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
     .brand .ver { opacity: .75; }
+    .brand .btn { margin-left: auto; }
 
     /* ── 标签页 ── */
     .tabs { display: flex; margin-bottom: -1px; }
@@ -213,6 +214,7 @@
       color: var(--muted); text-align: left; word-break: break-all; user-select: all;
     }
     .qr-actions { display: flex; justify-content: center; }
+    .qr-actions > * + * { margin-left: 8px; }
 
     #toast {
       position: fixed; left: 50%; bottom: 34px; transform: translateX(-50%);
@@ -231,6 +233,7 @@
         <h1>PigeonBeam 信鸽直传</h1>
         <p class="sub">PigeonBox 生态独立应用 · 网页模式 <span class="ver" id="ver"></span> · 端到端加密，服务端只见密文</p>
       </div>
+      <button class="btn sm ghost" id="lan-login" title="手机/平板扫码经局域网打开本页（需以 --addr 非回环监听启动）">手机接入</button>
     </header>
 
     <nav class="tabs" role="tablist">
@@ -356,6 +359,7 @@
       <div class="qr-url mono" id="qr-text"></div>
       <div class="qr-actions">
         <button class="btn sm ghost" id="qr-copy">复制内容</button>
+        <button class="btn sm ghost hide" id="qr-refresh">刷新</button>
       </div>
     </div>
   </div>
@@ -408,6 +412,15 @@
       if (s < 60) return s + 's';
       return Math.floor(s / 60) + 'm' + (s % 60) + 's';
     }
+    // LAN 轻接入：桌面用回环地址打开、但服务以 --addr 非回环监听时，分享链接
+    // 优先用 LAN 基址（手机扫码/打开才可达）；回环部署/无 LAN 基址时维持
+    // location.origin 逐字不变。
+    function shareOrigin() {
+      if (/^(127\.0\.0\.1|localhost|\[::1\])$/.test(location.hostname) && st.lan_urls && st.lan_urls.length) {
+        try { return new URL(st.lan_urls[0]).origin; } catch (_) {}
+      }
+      return location.origin;
+    }
 
     // ── 全局状态机 ──
     // idle → uploading → waiting → paired → transferring → done | failed | cancelled
@@ -454,7 +467,8 @@
     $('copy-code').onclick = () => copyText(curCode, curCode.length === 4 ? '配对码已复制' : '口令已复制，发给对方吧');
 
     // ── 二维码（本地生成，不访问外网；qrcode.js = vendored qrcode-generator, MIT）──
-    function showQR(title, text, caption) {
+    let qrTTLTimer = 0;
+    function showQR(title, text, caption, onRefresh) {
       if (typeof qrcode !== 'function') { toast('二维码组件未加载'); return; }
       let svg;
       try {
@@ -471,10 +485,16 @@
       $('qr-cap').textContent = caption || '';
       $('qr-text').textContent = text;
       $('qr-copy').onclick = () => copyText(text, '内容已复制');
+      const rf = $('qr-refresh');
+      rf.classList.toggle('hide', !onRefresh);
+      rf.onclick = onRefresh ? onRefresh : null;
       $('qr-modal').classList.remove('hide');
       $('qr-close').focus();
     }
-    function hideQR() { $('qr-modal').classList.add('hide'); }
+    function hideQR() {
+      $('qr-modal').classList.add('hide');
+      if (qrTTLTimer) { clearTimeout(qrTTLTimer); qrTTLTimer = 0; }
+    }
     $('qr-close').onclick = hideQR;
     $('qr-modal').onclick = e => { if (e.target === $('qr-modal')) hideQR(); };
     document.addEventListener('keydown', e => {
@@ -483,6 +503,23 @@
     $('qr-code').onclick = () => {
       if (!curCode) return;
       showQR(curCode.length === 4 ? '配对码二维码' : '口令二维码', curCode, '用另一台设备扫码读取');
+    };
+    // R1.2 LAN 轻接入：已登录页面铸造一次性登录码 → 手机扫码经局域网打开本页
+    $('lan-login').onclick = async () => {
+      try {
+        const r = await postJSON('login-code', {});
+        const ttl = r.ttl_seconds || 60;
+        showQR('手机接入二维码', r.url, '手机扫码打开本页（' + ttl + ' 秒内有效，用后即焚；仅限可信局域网）', () => $('lan-login').click());
+        if (qrTTLTimer) clearTimeout(qrTTLTimer);
+        qrTTLTimer = setTimeout(() => {
+          if (!$('qr-modal').classList.contains('hide') && $('qr-title').textContent === '手机接入二维码') {
+            hideQR();
+            toast('登录二维码已过期，请重新点击「手机接入」');
+          }
+        }, ttl * 1000);
+      } catch (e) {
+        toast(e.message || '生成登录二维码失败');
+      }
     };
 
     // ── 配对码模式开关（发送侧）──
@@ -1052,7 +1089,7 @@
           const name = document.createElement('div');
           name.className = 'share-name';
           const a = document.createElement('a');
-          const url = location.origin + sh.url;
+          const url = shareOrigin() + sh.url;
           a.href = url; a.textContent = sh.name; a.target = '_blank';
           a.title = '点击直接下载';
           name.appendChild(a);

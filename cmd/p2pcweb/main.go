@@ -131,6 +131,7 @@ func runServer(o *options) error {
 	s := &Server{
 		token:     token,
 		loopback:  loopback,
+		bindHost:  host,
 		port:      port,
 		maxUpload: o.maxUpload,
 		outDir:    resolveDownloadDir(o.outDir),
@@ -150,6 +151,11 @@ func runServer(o *options) error {
 	baseURL := accessURL(host, port)
 	logf("PigeonBeam 信鸽直传·网页模式 %s\n  界面:     %s\n  一次性配对码: %s（60 秒内有效，用后即焚）\n  接收目录: %s\n  退出:     Ctrl+C（或关闭终端）",
 		version.Version, baseURL, pairs.code, s.outDir)
+	if !loopback {
+		if urls := s.lanBaseURLs(); len(urls) > 0 {
+			logf("  局域网接入: %s（页面右上角「手机接入」生成一次性登录二维码，仅限可信局域网）", strings.Join(urls, "  "))
+		}
+	}
 	if !o.noOpen {
 		async.GoSafeLabeled("p2pcweb-open-browser", func() { openBrowser(pairAccessURL(baseURL, pairs.code)) })
 	}
@@ -254,6 +260,9 @@ func usage() {
   文件柜快捷入口 + 设备直传（内置 p2p 口令收发，文件不落服务器）。
   首次进入用启动时打印的一次性配对码换取会话 Cookie；无头部署请用
   --token-file 持久化令牌，并在页面里输入该令牌。
+  LAN 轻接入（R1.2）：显式以 --addr 0.0.0.0:12348（或 <本机局域网IP>:12348）
+  监听后，页面右上角「手机接入」生成一次性登录二维码（60 秒有效、用后即焚），
+  手机扫码即用浏览器打开本页；仅限可信局域网使用（令牌/会话仍是唯一门禁）。
   需要可达的 p2pd 注册中心（默认 http://127.0.0.1:12346）。
   --log-level 控制传输子进程日志级别（缺省 info；env PB_P2P_LOG_LEVEL；
   网页日志面板可见——排障时开 debug 看协商/打洞/中继全过程）。
