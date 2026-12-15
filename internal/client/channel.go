@@ -37,7 +37,14 @@ var errPeerLeft = errors.New("信令对端已离开")
 func joinChannel(log *slog.Logger, registryBase, code string, id *nodeIdentity, timeout time.Duration) (*channel, error) {
 	hash := registry.CodeHash(code)
 	wsURL := toWSURL(registryBase) + "/v1/channel/" + hash
-	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	dialer := websocket.DefaultDialer
+	if proxyConfigured() {
+		d := *websocket.DefaultDialer
+		d.Proxy = nil // 统一走 NetDialContext（PB_P2P_PROXY 自管 SOCKS5/HTTP CONNECT）
+		d.NetDialContext = dialProxyContext
+		dialer = &d
+	}
+	conn, _, err := dialer.Dial(wsURL, nil)
 	if err != nil {
 		return nil, fmt.Errorf("信道接入: %w", err)
 	}

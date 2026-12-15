@@ -95,6 +95,10 @@ func New(opt Options) (*Client, error) {
 	if opt.Registry == "" {
 		return nil, fmt.Errorf("registry 地址必填")
 	}
+	// R1.4：PB_P2P_PROXY 语法非法时启动即拒（不静默回落直连）。
+	if _, err := proxyFromEnv(); err != nil {
+		return nil, err
+	}
 	if opt.NodeKeyPath == "" {
 		opt.NodeKeyPath = DefaultNodeKeyPath()
 	}
@@ -222,7 +226,7 @@ func relayReachable(addrs []string, budget time.Duration) bool {
 		per = 200 * time.Millisecond
 	}
 	for _, addr := range addrs {
-		if conn, err := net.DialTimeout("tcp", addr, per); err == nil {
+		if conn, err := dialProxyTimeout("tcp", addr, per); err == nil {
 			_ = conn.Close()
 			return true
 		}
@@ -249,7 +253,11 @@ func fetchHealth(base string, timeout time.Duration) (healthResp, error) {
 	if err != nil {
 		return h, err
 	}
-	resp, err := http.DefaultClient.Do(req)
+	hc := http.DefaultClient
+	if pc := httpClientForProxy(); pc != nil {
+		hc = pc
+	}
+	resp, err := hc.Do(req)
 	if err != nil {
 		return h, err
 	}
