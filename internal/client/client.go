@@ -59,6 +59,14 @@ type Options struct {
 	// ChooseFiles 接收侧逐文件授权回调(nil=全部接受)。CLI 交互提示/
 	// --yes 由上层实现后注入;网页/子进程模式传 nil。
 	ChooseFiles func(mf manifestMsg) []manifestEntry
+	// SendExclude 发送侧排除：子串匹配（大小写不敏感，匹配 manifest 相对路径；
+	// CLI --exclude）。仅在本地裁剪 manifest，wire 零改动。
+	SendExclude []string
+	// SendExcludeFiles 发送侧精确排除：相对路径（ToSlash）精确匹配（CLI --exclude-file）。
+	SendExcludeFiles []string
+	// RecvRename 接收侧同名文件已存在时另存「name (1).ext」而非覆盖（CLI --rename；
+	// 缺省 false = 现状覆盖/续传）。不改 wire。
+	RecvRename bool
 }
 
 // DefaultNodeKeyPath 默认密钥位置（用户缓存目录）。
@@ -1223,7 +1231,7 @@ func (c *Client) postGateSend(ch *channel, session []byte, paths []string, code,
 	defer func() { sw.finish(true) }()
 	c.log.Info("传输通道建立", "via", via)
 
-	n, err := sendAll(sw.get, paths, c.progress(), sw.boundary)
+	n, err := sendAll(sw.get, paths, c.progress(), sw.boundary, newSendPolicy(c.opt.SendExclude, c.opt.SendExcludeFiles))
 	if err != nil {
 		return code, err
 	}
@@ -1367,7 +1375,7 @@ func (c *Client) postGateRecv(ch *channel, session []byte, code, dir, regBase st
 	defer func() { sw.finish(false) }()
 	c.log.Info("传输通道建立", "via", via)
 
-	out, err := recvAll(sw.get, dir, c.opt.ChooseFiles, c.progress())
+	out, err := recvAll(sw.get, dir, c.opt.ChooseFiles, c.progress(), recvPolicy{Rename: c.opt.RecvRename})
 	if err != nil {
 		return out, err
 	}
