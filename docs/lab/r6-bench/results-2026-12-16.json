@@ -1,0 +1,143 @@
+{
+  "generated_at": "2026-12-16T01:35:51.977379+00:00",
+  "harness": "docs/lab/r6-bench/bench.py",
+  "size_mb": 128,
+  "reps": 3,
+  "environment": {
+    "platform": "darwin",
+    "note": "同机回环端口：p2pd 22346/22347(MBPS=0) + croc relay 19009-19013；非跨 NAT/弱网环境"
+  },
+  "results": [
+    {
+      "tool": "p2pc",
+      "rep": 1,
+      "ok": true,
+      "size_bytes": 134217728,
+      "elapsed_s": 11.632,
+      "transfer_s": 0.778,
+      "first_disk_ms": 10843.4,
+      "mib_s_total": 11.0,
+      "mib_s_transfer": 164.5,
+      "via": "quic-direct(v4)",
+      "note": ""
+    },
+    {
+      "tool": "croc",
+      "rep": 1,
+      "ok": true,
+      "size_bytes": 134217728,
+      "elapsed_s": 0.665,
+      "transfer_s": null,
+      "first_disk_ms": 538.9,
+      "mib_s_total": 192.5,
+      "mib_s_transfer": null,
+      "via": "relay(local --transport relay)",
+      "note": "",
+      "reported_mb_s": 3481.6
+    },
+    {
+      "tool": "sendme",
+      "rep": 1,
+      "ok": true,
+      "size_bytes": 134217728,
+      "elapsed_s": 2.551,
+      "transfer_s": null,
+      "first_disk_ms": 1308.2,
+      "mib_s_total": 50.2,
+      "mib_s_transfer": null,
+      "via": "iroh(default ticket: relay+addresses)",
+      "note": ""
+    },
+    {
+      "tool": "p2pc",
+      "rep": 2,
+      "ok": true,
+      "size_bytes": 134217728,
+      "elapsed_s": 11.674,
+      "transfer_s": 0.812,
+      "first_disk_ms": 10834.7,
+      "mib_s_total": 11.0,
+      "mib_s_transfer": 157.6,
+      "via": "quic-direct(v4)",
+      "note": ""
+    },
+    {
+      "tool": "croc",
+      "rep": 2,
+      "ok": true,
+      "size_bytes": 134217728,
+      "elapsed_s": 0.707,
+      "transfer_s": null,
+      "first_disk_ms": 530.6,
+      "mib_s_total": 181.1,
+      "mib_s_transfer": null,
+      "via": "relay(local --transport relay)",
+      "note": "",
+      "reported_mb_s": 2560.0
+    },
+    {
+      "tool": "sendme",
+      "rep": 2,
+      "ok": true,
+      "size_bytes": 134217728,
+      "elapsed_s": 2.689,
+      "transfer_s": null,
+      "first_disk_ms": 1397.7,
+      "mib_s_total": 47.6,
+      "mib_s_transfer": null,
+      "via": "iroh(default ticket: relay+addresses)",
+      "note": ""
+    },
+    {
+      "tool": "p2pc",
+      "rep": 3,
+      "ok": true,
+      "size_bytes": 134217728,
+      "elapsed_s": 11.886,
+      "transfer_s": 1.043,
+      "first_disk_ms": 10829.6,
+      "mib_s_total": 10.8,
+      "mib_s_transfer": 122.7,
+      "via": "quic-direct(v4)",
+      "note": ""
+    },
+    {
+      "tool": "croc",
+      "rep": 3,
+      "ok": true,
+      "size_bytes": 134217728,
+      "elapsed_s": 0.707,
+      "transfer_s": null,
+      "first_disk_ms": 534.8,
+      "mib_s_total": 181.0,
+      "mib_s_transfer": null,
+      "via": "relay(local --transport relay)",
+      "note": "",
+      "reported_mb_s": 2867.2
+    },
+    {
+      "tool": "sendme",
+      "rep": 3,
+      "ok": true,
+      "size_bytes": 134217728,
+      "elapsed_s": 2.002,
+      "transfer_s": null,
+      "first_disk_ms": 1503.6,
+      "mib_s_total": 63.9,
+      "mib_s_transfer": null,
+      "via": "iroh(default ticket: relay+addresses)",
+      "note": ""
+    },
+    {
+      "tool": "p2pc-resume",
+      "ok": true,
+      "killed_part_bytes": 16777216,
+      "remaining_bytes": 117440512,
+      "elapsed_s": 11.654,
+      "transfer_s": 0.809,
+      "mib_s_transfer_remaining": 138.4,
+      "sha256_ok": true,
+      "part_cleaned": true
+    }
+  ]
+}
