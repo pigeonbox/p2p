@@ -1015,6 +1015,18 @@ func (c *Client) establish(sw *xswap, sock4, sock6 *net.UDPConn, mapped string, 
 	if c.opt.DisablePunch || c.opt.DisableUpgrade || ch == nil {
 		return x, "relay", nil
 	}
+	// 启动后台升级前先收干打洞自述读协程（gorilla websocket 只允许单读者）：
+	// 接收侧在 punchErr!=nil 路径不与 peerPost 同步，可能先于该协程完成
+	// recvControl 就进入升级读 offer ⇒ -race 并发读（#133 CI 实录）。
+	// 超时则放弃后台升级（仍在中继上，安全降级）。
+	if peer.VerdictCap && ch != nil {
+		select {
+		case <-postDone:
+		case <-time.After(postExchangeTimeout):
+			c.log.Info("打洞自述读协程未收干,跳过后台升级")
+			return x, "relay", nil
+		}
+	}
 	// 升级遥测起点=中继就绪时刻(p2p#51:升级耗时从中继就绪起算)。
 	up := &upgradeCtx{rep: rep, since: time.Now()}
 	if isSender {

@@ -186,6 +186,55 @@ func TestDisablePunchSkipsPunchAndUsesRelay(t *testing.T) {
 	}
 }
 
+// TestDisablePunchAsymmetric --no-punch 仅一侧（发送方）时仍应走中继成功；
+// 回归 #133 CI race：接收侧（打洞开）早于 postExchange 读协程进入升级读帧
+// ⇒ 同一 WS 双读者。
+func TestDisablePunchAsymmetric(t *testing.T) {
+	f := newFixture(t, true)
+	code, err := GenerateCode()
+	if err != nil {
+		t.Fatal(err)
+	}
+	srcDir, recvDir := t.TempDir(), t.TempDir()
+	src := randomFile(t, srcDir, "asym.bin", 4096)
+	want, err := os.ReadFile(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	so := testOpts(f, "asym-send")
+	so.DisablePunch = true
+	ro := testOpts(f, "asym-recv") // 接收侧打洞保持开启
+	sendErr := make(chan error, 1)
+	go func() {
+		c, err := New(so)
+		if err != nil {
+			sendErr <- err
+			return
+		}
+		_, err = c.Send([]string{src}, code)
+		sendErr <- err
+	}()
+	waitForAnnounce(t, f.base, code)
+	rc, err := New(ro)
+	if err != nil {
+		t.Fatal(err)
+	}
+	files, err := rc.Receive(code, recvDir)
+	if err != nil {
+		t.Fatalf("接收: %v", err)
+	}
+	if err := <-sendErr; err != nil {
+		t.Fatalf("发送: %v", err)
+	}
+	if len(files) != 1 {
+		t.Fatalf("应收到 1 个文件, got %v", files)
+	}
+	got, err := os.ReadFile(files[0])
+	if err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("文件内容不符: err=%v len=%d", err, len(got))
+	}
+}
+
 // TestDisablePunchConflictsWithNoRelay --no-punch 要求中继；与仅直连配置冲突
 // 必须快速显式报错（不静默打洞/不挂起）。
 func TestDisablePunchConflictsWithNoRelay(t *testing.T) {

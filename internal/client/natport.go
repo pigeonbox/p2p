@@ -22,6 +22,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/oekit/concurrency/async"
 )
 
 const (
@@ -56,7 +58,7 @@ func runMapProbes(probes []mapProbe) (ext *net.UDPAddr, release func(), ok bool)
 	var wg sync.WaitGroup
 	for i, p := range probes {
 		wg.Add(1)
-		go func(i int, p mapProbe) {
+		async.GoSafeLabeled("p2p-portmap-probe", func() {
 			defer wg.Done()
 			defer func() {
 				if r := recover(); r != nil {
@@ -65,7 +67,7 @@ func runMapProbes(probes []mapProbe) (ext *net.UDPAddr, release func(), ok bool)
 			}()
 			e, rel, ok := p.fn()
 			results[i] = mapProbeResult{ext: e, release: rel, ok: ok}
-		}(i, p)
+		})
 	}
 	wg.Wait()
 	for i := range results {
