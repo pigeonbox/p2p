@@ -1,0 +1,158 @@
+# Layer B P2 预研：wire v6 同步消息与文本/剪贴板消息设计草案（2026-12-17）
+
+> **状态：预研草案（非最终协议；不写实现代码、不改 wire）**。对应已批：
+> - D1：Layer B（P1–P5）全量立项；**P1 硬前置 hub#517 收口 + 安全评审**；
+> - D2：选项 1——**wire v6 加同步消息**（P2 启动时走破坏性变更流程，冻结区届时以 v6 解冻）；
+> - R3（2026-12-16）：**文本/剪贴板小消息并入 wire v6 设计清单**。
+>
+> 启动门槛不变：**P2 在 P1（#93）完成之后启动**；本稿只收敛消息集、边界、安全与待拍板项，
+> 供 P2 kickoff 定稿；**不得据本稿直接写协议/实现代码**（`internal/wire/**` 当前仍冻结）。
+
+## 1. 已定前提（不再重开）
+
+- **v5 严格等值哲学延续到 v6**：v6 端只讲 `proto=v6`，与 v5 对端在协商层给可读拒绝并指向上游下载页；
+  不带区间协商 / N-1 双格式 / 降级（`protocol.go:checkVersion` 规则原样沿用，仅 `protoVersion` 5→6）。
+- **帧格式与密码学不变**：`u32(len) || nonce(12) || ciphertext`；`plaintext = type(1) || JSON body`；
+  ChaCha20-Poly1305；方向标签/epoch/seq 的 nonce 空间分离原样；单帧明文上限 1MB（`wire.MaxMessageSize`）。
+- **不引入 protobuf/LZ4**（D 决策）：沿用 JSON body + zstd（仅对高重复大块，压缩由上层显式标注）。
+- **同步只在 P1 可信设备表内设备间**（长期信任 + 撤销检查）；v5 临时口令会话的直传路径不变，
+  不默认解锁同步面。**新增依赖需单独拍板**（sqlite、文件系统 watcher 均不在本稿默认范围）。
+- **不复用/不破坏 v5 文件传输语义**：现有 type 1–11 与 manifest/chunk 流程语义不动；新消息使用新 type，
+  文本/同步与文件传输各自独立状态机。
+
+## 2. 消息集草案（v6）
+
+现有 `internal/wire/wire.go` 常量 1–11 保留；v6 新增（编号仅为草案，kickoff 定稿后写入 `wire.go`）：
+
+| type | 名称 | 方向 | 载荷 | 用途 / 阶段 |
+|---|---|---|---|---|
+| 12 | `MsgText` | 任一方→对端 | JSON `{id,kind,name?,text}` | R3 文本/剪贴板（P2 起） |
+| 13 | `MsgTextAck` | 对端→发起方 | JSON `{id,ok,message?}` | 文本单条回执（含拒绝原因） |
+| 20 | `MsgSyncHello` | 双向 | JSON `{sv,node_id,folders[],client?}` | 同步握手 + 能力（P2） |
+| 21 | `MsgSyncConfig` | 双向 | JSON `{folder_id,label?,index_id,max_seq,files?}` | 文件夹/索引身份声明（P2） |
+| 22 | `MsgSyncIndex` | 双向 | JSON `{folder_id,index_id,seq_to,entries[],more}` | 全量索引快照（分片，P2） |
+| 23 | `MsgSyncIndexUpdate` | 双向 | JSON `{folder_id,index_id,base_seq,seq_to,entries[],more}` | 增量索引（P2） |
+| 24 | `MsgSyncNeedFull` | 双向 | JSON `{folder_id,reason}` | index_id 失配/seq 缺口→请求全量（P2） |
+| 25 | `MsgSyncError` | 双向 | JSON `{folder_id?,code,message}` | 可读拒绝/限流/非法条目（P2） |
+| 26–31 | `MsgSyncRequest/Response/...` | — | — | **P3 块交换预留**（本稿只列名，不实现） |
+
+**未知 type**：v6 同版双端本应实现 v6 全部 type；收到未知 type 直接 `MsgSyncError`/断开（可读错误），
+**不做忽略或降级**（避免悄悄丢数据）。
+
+**密钥域隔离**：继续用 `wire.DeriveKey(session, label)`（HKDF-SHA256，info=`fcb-p2p/v2/<label>`）。
+同步/文本分别用新标签（如 `sync/ctrl`、`sync/block`、`msg/text`），与现有 `data`/`cand`/`relay` 不重叠；
+每条 `wire.Conn` 仍由 `New()` 分配新 epoch（并发多流安全前提不变）。
+
+## 3. R3 文本/剪贴板消息（type 12/13）
+
+- **载荷**（JSON，单帧 ≤1MB 硬顶；草案上限 **64 KiB UTF-8 `text`**，超限发端拒绝/提示改用文件传输）：
+  - `id`（会话内单调整数，独立于 manifest 文件 id 空间）、`kind` ∈ `text|clipboard`、
+    `name`（可选展示名，仅单层/消毒）、`text`（UTF-8 字符串；不做自动压缩）。
+  - 接收方回 `MsgTextAck{id,ok:bool,message?}`：拒绝（超限/未授权/不支持）必须显式回执，不静默丢。
+- **接受门**：沿用逐文件授权口径——缺省人工确认（`--yes`/`--json` 自动接受）；**绝不自动写系统剪贴板**
+  （仅显式复制动作；防剪贴板劫持/误覆盖）。终端/网页展示前做控制字符转义（防转义序列注入）。
+- **不在 v5 上做**：v5 阶段只能「生成 .txt 走文件 manifest」的临时演示，不进主线；正式承载在 v6。
+- **事件/CLI**：`--json` 增 `text` 事件（向后兼容：旧字段不动）；CLI 文本子命令形态留 P5/后续拍板。
+
+## 4. 同步子协议 v0（P2：索引交换）
+
+### 4.1 会话与握手
+
+- 同步会话仅建在 **P1 可信设备**已认证的传输会话之上；每个连接先 `MsgSyncHello{sv:1, node_id, folders}`，
+  双方 `sv` 不一致给可读错误（**建议 `sv` 独立于 wire protoVersion**，见 D-V6-2：同步子协议演进不再
+  反复动 wire 冻结区；wire v6 只承载消息通道）。
+- 文件夹集合由本机配置（设备×folder_id 显式共享）；对端只能看到已共享的 folder_id；未共享的 folder_id
+  一律 `MsgSyncError{code:"folder_unknown"}`，不泄露存在性。
+- 可信设备撤销/TOCTOU 检查在 P1 层已有；P2 在**接受每条索引/响应前**再查快照（沿用 P1 验收口径）。
+
+### 4.2 文件夹身份与索引
+
+- `folder_id`：16 字节随机值 hex（32 字符）；`index_id`：64-bit 随机 hex/十进制（重建索引换新）；
+  `seq`：单文件夹内单调递增 64-bit；条目以 `seq` 驱动增量。
+- 条目 schema（草案）：
+  ```json
+  {"name":"dir/file.txt","size":123,"mtime_ms":1797350000000,"deleted":false,"seq":42}
+  ```
+  - `name`：相对路径（`/` 分隔；沿用 `sanitizeRel` 口径：拒绝绝对路径/`..`/盘符/反斜杠/控制字符）；
+  - `deleted:true` 为墓碑（P4 冲突/删除传播使用，P2 索引交换先支持字段与校验）；
+  - P3 加入 `blocks:[{offset,size,sha256}]`；P4 加入 `version:[{device_prefix,count}]`；
+    字段均为可选、旧端忽略未知字段（**但 wire proto 同版才互通**）。
+- **全量/增量**：
+  - `MsgSyncIndex`：全量快照（`entries[]` 按 name/seq 排序，`more` 分片）；
+  - `MsgSyncIndexUpdate`：仅 `seq > base_seq` 的条目（`base_seq = 对端已知最大 seq`）；
+    对端发现 `index_id` 不同或 `base_seq` 缺口 → 回 `MsgSyncNeedFull` 或直接要求重发全量；
+  - 分片：沿 v5 `splitManifestEntries` 形态（**按真实序列化字节**切，目标 512 KiB/片，`more` 续片）；
+    接收侧累计总条目/总字节上限（草案：单文件夹 ≤100,000 条、单次全量 ≤64 MiB、单帧仍 ≤1 MiB），
+    超限 `MsgSyncError{code:"index_too_large"}`；重复 name/非法条目整包拒绝。
+
+### 4.3 存储
+
+- 第一版索引/同步元数据 **JSON 文件**（`~/.fcb-p2p/sync/<folder_id>.json` 或随 P1 devices 目录；路径/命名
+  kickoff 定），0600、临时文件+`fsync`+`rename` 原子写、单一 daemon 写者；版本字段与未知大版本拒载。
+- sqlite 列为候选但**新增依赖需单独拍板**，不在 P2 默认实现内。
+
+### 4.4 传输复用
+
+- 直连 QUIC：索引帧走控制流（沿用 v5 `ctrl` 连接语义，受 1MB 帧与分片约束）；P3 块数据优先复用
+  多流并行（`segKeyLabel`/新标签）避免大块阻塞控制面。
+- 中继单管道：所有消息经同一条 `wire.Conn` 顺序帧；P2 索引分片 ≤512 KiB 足够；P3 块响应按有界块
+  （草案 ≤256 KiB/帧）串行，控制面与数据面按消息类型交错并受总预算约束，防饿死/内存放大。
+
+## 5. P3/P4 预留（只记边界，不展开）
+
+- **P3 块交换**：`MsgSyncRequest{folder_id,name,offset,size,sha256}` → `MsgSyncResponse`（分块）；
+  块大小 128 KiB–16 MiB 二次幂、**「<2000 块」规则**选档（对齐 BEP，但 JSON/无 protobuf）；sha256 校验复用
+  现有管线；中继单管道块响应须限单帧/总在途字节；坏块可单独重传。
+- **P4 扫描/版本/冲突**：周期扫描起步，文件系统 watcher（FSEvents/inotify）**需新依赖→单独拍板**；
+  版本向量（device_prefix + counter，非 mtime/时钟）；冲突副本命名 `name.sync-conflict-...`；
+  `deleted` 墓碑传播；忽略模式/模式位（mode/可执行位）是否入索引另定。
+- **P5 产品化**：p2pc-web 同步面板/SSE、`--json` 事件扩展、六平台 Release + COMPAT-MATRIX 格点、
+  威胁模型评审、随包钉版走列车。
+
+## 6. 安全与限额（P2 kickoff 必须逐项过评审）
+
+1. **信任**：只在 P1 可信设备间；撤销/TOCTOU 每请求复查；审计日志（P1 `audit.log` 记 sync 事件）；
+   ad-hoc 口令会话默认不启用同步（需显式升级为可信设备）。
+2. **路径/文件**：`sanitizeRel` 同口径消毒；拒绝符号链接（索引条目不跟随/不记录链接目标）；
+   接收落盘根目录限定配置的 folder 根，不做越界写。
+3. **资源上限**：单帧 1MB；索引/条目/块数/单响应字节均设上限并拒绝；zstd 解码上限复用
+   `maxZstdDecodeBytes` 防解压炸弹；索引累计按字节而非条目估算内存。
+4. **重放/乱序**：wire 层 epoch/seq 重放窗原样；应用层 `index_id`+`seq` 单调校验，旧 `index_update`
+   或 `base_seq` 失配 → 拒/全量重同步；不信任 `mtime` 做因果排序。
+5. **状态机边界**：消息只在对端已认证且 folder 已共享时处理；未知 type / 非法 JSON / 超限 → 可读错误 +
+   关闭会话，不静默降级；文本展示做控制字符转义、不自动执行/打开。
+6. **不可信中继**：服务器只见 AEAD 密文（v6 不改变信任模型；中继 token 仍由 PAKE 派生）。
+
+## 7. v6 升级、互操作与车队
+
+- `internal/client/protocol.go`：`protoVersion` 5 → 6（P2 实施时）；`checkVersion` 严格等值文案泛化到
+  v6；`internal/interop` 矩阵新增 v5 真实帧 ↔ v6 本端**双向可读拒绝**用例（v6 端拒绝 v5 对端；
+  v5 端拒绝 v6 对端），并保持 `TestNoVersionCompatSneaksBack` 意义不变（不引入任何 N-1/降级）。
+- **车队同升**：v6 破坏性 ⇒ 双端及随包端须同版（NAS 三仓 `P2PC_REF` 经发布列车 bump，**禁绕列车手改**；
+  desktop sidecar 已退役但独立下载用户需与 p2pc/p2pc-web 同版）。需要一张 **#517 式 v6 随包切换追踪单**，
+  在 P2 release 前完成车队升级编排（含 soak/回滚边界说明：wire v6 出后不可回退到 v5 与已升端互通）。
+- **冻结区纪律**：本稿不触发解冻；P2 kickoff 经批准后才改 `internal/wire/**`，且保留现有
+  `TestNoVersionCompatSneaksBack`、形态锁/负对照测试全绿要求。
+
+## 8. 待 P2 kickoff 拍板项
+
+| # | 问题 | 候选 | 预研倾向 |
+|---|---|---|---|
+| D-V6-1 | v6 消息承载：同步控制与块数据在 QUIC 上用专用流 / 复用控制流分片；中继单管道如何防饿死 | 专用流（数据面）+ 控制流（索引）；中继串行有界块 | 直连多流、中继单流有界分块 |
+| D-V6-2 | 同步子协议演进是否引入独立 `sv` 字段 | 有 `sv`（wire 冻结区少动）/ 每次升 wire protoVersion | **有 `sv`**（v6 只做一次 wire 破坏） |
+| D-V6-3 | 索引上限（条目/字节）与 text 上限（64 KiB 是否足够） | 100k 条/64 MiB/64 KiB；或更小 | kickoff 结合实测定 |
+| D-V6-4 | 索引存储格式与路径 | JSON 文件（默认）/ sqlite（需新依赖拍板） | JSON 先行 |
+| D-V6-5 | 文本接受门与展示/复制语义（不自动写剪贴板） | 缺省确认 + 显式复制 | 按 §3 |
+| D-V6-6 | 墓碑/删除传播在 P2 是否即支持（还是 P4 才启用） | P2 先带字段校验、P4 生效 | P2 校验、P4 生效 |
+| D-V6-7 | 随包 v6 切换追踪单与 release 节奏（v6 出后车队同升） | 新建 #517 式追踪单，走列车 | 必须，release 前完成 |
+
+## 9. 验收对照（规划稿 §5.1 P2）
+
+- 双端索引收敛测试（随机文件集，含删除/改名）；
+- 增量只发变化条目（断言消息数 < 全量）；
+- 1 万条目索引分片不破 1MB 帧上限（含超限拒绝负对照）；
+- v5↔v6 协商层可读拒绝（双向）；`internal/wire/**` 改动仅限已批 p2c-v6 变更集；
+- `MsgText`/`MsgTextAck` 单测（超限/拒绝/控制字符转义/不自动写剪贴板负对照）；
+- COMPAT-MATRIX 新增 v6 格点；安全评审对 §6 逐项签核。
+
+*预研草案完。P1 完成 + 安全评审后，P2 kickoff 将本稿定稿为正式协议设计并走破坏性变更流程。*
