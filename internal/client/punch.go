@@ -1,6 +1,7 @@
 package client
 
 import (
+	"context"
 	"crypto/cipher"
 	"crypto/rand"
 	"encoding/json"
@@ -111,6 +112,38 @@ func reflectOwn(sock *net.UDPConn, registryBase string) (*net.UDPAddr, error) {
 		}
 	}
 	return nil, lastErr
+}
+
+// registryMayHaveIPv6 判断 registry 主机是否可能有 IPv6 端点（决定是否做
+// IPv6 反射）。仅当**确定**没有 IPv6 时返回 false：主机是 IPv4 字面量，或
+// DNS 明确只返回 A 记录；DNS 失败/超时按 true 保持旧行为（不因抖动丢候选）。
+// 背景（R6 实测）：registry 为 IPv4 字面量时 udp6 套接字反射必超时，白等
+// 3×1.5s+重试间隔 ≈4.8s，拖慢每次会话准备期。
+func registryMayHaveIPv6(registryBase string) bool {
+	hp := hostOf(expandFirst(registryBase))
+	host := hp
+	if h, _, err := net.SplitHostPort(hp); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.To4() == nil // IPv4 字面量 → false；IPv6 字面量 → true
+	}
+	if host == "" {
+		return true
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+	defer cancel()
+	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	if err != nil || len(ips) == 0 {
+		return true
+	}
+	for _, a := range ips {
+		if a.IP != nil && a.IP.To4() == nil {
+			return true
+		}
+	}
+	return false
 }
 
 // localPortOf 取套接字本地端口；套接字为空或类型不符时返回 0。

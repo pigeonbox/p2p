@@ -15,7 +15,7 @@
 
 ## 方法（`bench.py`）
 
-- 本地起 `p2pd`（HTTP/反射器 `22346` + 中继 `22347`，`PB_P2P_RELAY_MBPS=0` 不限速）与 `croc relay`（`19009–19013`）。
+- 本地起 `p2pd`（HTTP/反射器 `22346` + 中继 `22347`，`PB_P2P_RELAY_MBPS_PER_CHANNEL=0` 不限速）与 `croc relay`（`19009–19013`）。
 - **p2pc**：默认路径（未加 `--no-punch`；日志实际 `via=quic-direct(v4)`），`p2pc send` 亮码 → `p2pc recv -`（`PB_P2P_CODE`）。
 - **croc**：`--relay 127.0.0.1:19009` + `send --transport relay`（本地 croc relay；已验证停掉 relay 时无法完成）。
 - **sendme**：默认 ticket（`RelayAndAddresses`），同机两进程。
