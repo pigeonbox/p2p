@@ -156,7 +156,7 @@ def start_p2pd(bin_dir, root):
         "PB_P2P_SERVER_PORT": str(P2P_HTTP_PORT),
         "PB_P2P_RELAY_PORT": str(P2P_RELAY_PORT),
         "PB_P2P_ADMIN_PASSWORD": "benchpw",
-        "PB_P2P_RELAY_MBPS": "0",  # 0=不限速，测吞吐而非限速
+        "PB_P2P_RELAY_MBPS_PER_CHANNEL": "0",  # 0=不限速，测吞吐而非限速
         "PB_P2P_RELAY_ENABLED": "true",
     })
     logf = open(os.path.join(root, "p2pd.log"), "wb")

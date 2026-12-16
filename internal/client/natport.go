@@ -2,8 +2,9 @@
 // 「超充版 STUN」:路由器可控时(家庭/中小 NAS 场景的大头),直接在 NAT 上
 // 开外部端口映射,对称 NAT 也变成可直连。纯客户端、失败无害(超时即弃)。
 //
-// 零第三方依赖手写:三协议都是极简报文/单次 SOAP,顺序 PCP → NAT-PMP →
-// UPnP(前两者同端口 5351 一发一收,成本最低)。租约 5 分钟覆盖打洞窗口;
+// 零第三方依赖手写:三协议都是极简报文/单次 SOAP。**并行探测**（R6 实测修复：
+// 原串行 PCP→NAT-PMP→UPnP 在无网关响应时 2s+2s+2s=6s 准备期）；按下标优先级
+// PCP > NAT-PMP > UPnP 选首个成功，其余成功立即释放。租约 5 分钟覆盖打洞窗口;
 // establish 结束 best-effort 释放。
 package client
 
@@ -19,6 +20,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -29,6 +31,60 @@ const (
 	mapTimeout  = 2 * time.Second
 	soapTimeout = 3 * time.Second
 )
+
+// mapProbe 单个端口映射协议探测（fn 内部自带超时；可并行执行）。
+type mapProbe struct {
+	name string
+	fn   func() (ext *net.UDPAddr, release func(), ok bool)
+}
+
+type mapProbeResult struct {
+	ext     *net.UDPAddr
+	release func()
+	ok      bool
+}
+
+// runMapProbes 并行跑全部探测，按切片下标优先级取首个成功；其余成功结果调用
+// release 归还映射（避免泄漏租约）。单个探测 panic 视作失败，不拖垮其余。
+// 返回的 release 恒非 nil。
+func runMapProbes(probes []mapProbe) (ext *net.UDPAddr, release func(), ok bool) {
+	release = func() {}
+	if len(probes) == 0 {
+		return nil, release, false
+	}
+	results := make([]mapProbeResult, len(probes))
+	var wg sync.WaitGroup
+	for i, p := range probes {
+		wg.Add(1)
+		go func(i int, p mapProbe) {
+			defer wg.Done()
+			defer func() {
+				if r := recover(); r != nil {
+					results[i] = mapProbeResult{}
+				}
+			}()
+			e, rel, ok := p.fn()
+			results[i] = mapProbeResult{ext: e, release: rel, ok: ok}
+		}(i, p)
+	}
+	wg.Wait()
+	for i := range results {
+		if !results[i].ok {
+			continue
+		}
+		if !ok {
+			ext, release, ok = results[i].ext, results[i].release, true
+			if release == nil {
+				release = func() {}
+			}
+			continue
+		}
+		if results[i].release != nil {
+			results[i].release()
+		}
+	}
+	return ext, release, ok
+}
 
 // mapUDPPort 为 sock 的本地 UDP 端口申请外部映射,返回 外部地址+释放函数。
 // 全部失败返回 ok=false(调用方照常走打洞/中继,无副作用)。
@@ -44,21 +100,34 @@ func mapUDPPort(sock *net.UDPConn) (ext *net.UDPAddr, release func(), ok bool) {
 		return nil, release, false
 	}
 
-	if ext, ok = pcpMap(gw, localIP, localPort); ok {
-		return ext, func() { _, _ = pcpMap(gw, localIP, localPort, 0) }, true
-	}
-	if ext, ok = pmpMap(gw, localPort); ok {
-		return ext, func() { _, _ = pmpMap(gw, localPort, 0) }, true
-	}
-	if ctrlURL, svcType, ok := upnpDiscover(); ok {
-		if upnpCtrl(ctrlURL, svcType, "AddPortMapping", localIP.String(), localPort, strconv.FormatUint(uint64(mapLifetime), 10)) {
+	probes := []mapProbe{
+		{name: "pcp", fn: func() (*net.UDPAddr, func(), bool) {
+			if e, ok := pcpMap(gw, localIP, localPort); ok {
+				return e, func() { _, _ = pcpMap(gw, localIP, localPort, 0) }, true
+			}
+			return nil, nil, false
+		}},
+		{name: "pmp", fn: func() (*net.UDPAddr, func(), bool) {
+			if e, ok := pmpMap(gw, localPort); ok {
+				return e, func() { _, _ = pmpMap(gw, localPort, 0) }, true
+			}
+			return nil, nil, false
+		}},
+		{name: "upnp", fn: func() (*net.UDPAddr, func(), bool) {
+			ctrlURL, svcType, ok := upnpDiscover()
+			if !ok {
+				return nil, nil, false
+			}
+			if !upnpCtrl(ctrlURL, svcType, "AddPortMapping", localIP.String(), localPort, strconv.FormatUint(uint64(mapLifetime), 10)) {
+				return nil, nil, false
+			}
 			extIP := upnpExternalIP(ctrlURL, svcType, gw)
 			return &net.UDPAddr{IP: extIP, Port: localPort},
 				func() { upnpCtrl(ctrlURL, svcType, "DeletePortMapping", localIP.String(), localPort, "0") },
 				true
-		}
+		}},
 	}
-	return nil, release, false
+	return runMapProbes(probes)
 }
 
 // usableExt 映射结果可用性:须为具体 IP 且端口非 0。

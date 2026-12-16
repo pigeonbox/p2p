@@ -39,8 +39,12 @@ type Options struct {
 	NodeKeyPath string
 	// RelayAddr 中继地址（缺省 registry host + :12347）
 	RelayAddr string
-	// DisablePunch 跳过打洞直接走中继（测试与强制兜底用）
+	// DisablePunch 禁用打洞：跳过首轮快打洞/兜底监听/后台升级，直接走中继
+	// （CLI --no-punch；与 NoRelay / RelayFallbackEnabled=false 冲突报错）。
 	DisablePunch bool
+	// DisableUpgrade 仅关闭「落中继后的后台直连升级」；打洞与兜底仍照常
+	// （测试用：防升级协程与测试注入竞态；CLI 不暴露）。
+	DisableUpgrade bool
 	// NoRelay 仅直连:跳过中继兜底,打洞失败即报错(强制直连/诊断用)
 	NoRelay bool
 	// Direct 直传策略(p2p#51:中继回退的触发条件与延迟)。
@@ -477,7 +481,11 @@ func (c *Client) buildCandidates(sock4, sock6 *net.UDPConn, mapped string) *cand
 		c.log.Warn("公网映射地址反射失败,直连候选可能缺失(退化为仅 LAN 候选+中继)", "err", err)
 	}
 	if sock6 != nil {
-		if pub6, err6 := reflectOwn(sock6, c.opt.Registry); err6 == nil {
+		if !registryMayHaveIPv6(c.opt.Registry) {
+			// registry 确定无 IPv6 端点（IPv4 字面量或 DNS 只有 A）⇒ IPv6 反射
+			// 必失败且串行等 3×1.5s（R6 实测准备期大头之一）⇒ 直接跳过。
+			c.debug("registry 仅 IPv4，跳过 IPv6 反射（必失败，省准备期）")
+		} else if pub6, err6 := reflectOwn(sock6, c.opt.Registry); err6 == nil {
 			ci.UDPPublic6 = pub6.String()
 		} else {
 			c.log.Warn("IPv6 公网映射地址反射失败(退化为仅 LAN 候选+中继)", "err", err6)
@@ -679,12 +687,25 @@ func (c *Client) establish(sw *xswap, sock4, sock6 *net.UDPConn, mapped string, 
 		}
 	}()
 	k := wire.DeriveKey(session, "cand")
+	// --no-punch 要求走中继：与仅直连配置直接冲突，明确报错（不静默忽略）。
+	if c.opt.DisablePunch && (c.opt.NoRelay || !c.opt.Direct.RelayFallbackEnabled) {
+		teleReason = "relay_failed"
+		return nil, "", fmt.Errorf("--no-punch 需要走中继，但与仅直连配置冲突（--no-relay 或 PB_P2P_DIRECT_RELAY_FALLBACK_ENABLED=false）")
+	}
 	// 快打洞预算(=回退触发延迟,p2p#51 可配):缺省 1.5s,与旧硬编码一致。
 	fast := c.opt.PunchBudget
 	if fb := c.opt.Direct.FastPunchBudget; fast > fb {
 		fast = fb
 	}
-	tgt, punchErr := punchDual(sock4, sock6, peer, k, fast, mapped, c.log)
+	var tgt *punchTarget
+	var punchErr error
+	if c.opt.DisablePunch {
+		// 真跳过打洞：仍参与下方 S3 判定互告（failed=true），让对端立即落中继，
+		// 不空等监听/拨号预算。
+		punchErr = errors.New("打洞已禁用（--no-punch）")
+	} else {
+		tgt, punchErr = punchDual(sock4, sock6, peer, k, fast, mapped, c.log)
+	}
 
 	// 打洞判定互告（可选能力，p2p#111）：把自己的 punch 结论告知对端。
 	//
@@ -825,6 +846,10 @@ func (c *Client) establish(sw *xswap, sock4, sock6 *net.UDPConn, mapped string, 
 		case !c.opt.Direct.RelayFallbackEnabled:
 			fallReason = "中继回退已禁用(策略)"
 		}
+		if c.opt.DisablePunch {
+			teleReason = "relay_failed"
+			return nil, "", fmt.Errorf("--no-punch 强制走中继，但%s（检查 --relay/注册中心/中继开关）", fallReason)
+		}
 		c.log.Info(fallReason+",长打洞兜底", "budget", c.opt.PunchBudget.String())
 		// 回退长打洞的套接字前提(p2p#33 根因②):快路径若试过 QUIC,失败路径已
 		// tr.Close()——quic-go 对用户 conn 是「停读循环+读截止归零+不关 fd」
@@ -899,7 +924,7 @@ func (c *Client) establish(sw *xswap, sock4, sock6 *net.UDPConn, mapped string, 
 	// 已经让发送侧 listen（无需本兜底）；快打洞成功时直连已试过（无需重试）。
 	// relayPre 中继预连接通道（S1 并行化：落中继时零额外等待）。
 	var relayPre *xport
-	if isSender && punchErr != nil {
+	if isSender && punchErr != nil && !c.opt.DisablePunch {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
@@ -987,7 +1012,7 @@ func (c *Client) establish(sw *xswap, sock4, sock6 *net.UDPConn, mapped string, 
 		return nil, "", fmt.Errorf("中继接入失败: %w", rerr)
 	}
 	telePath = "relay"
-	if c.opt.DisablePunch || ch == nil {
+	if c.opt.DisablePunch || c.opt.DisableUpgrade || ch == nil {
 		return x, "relay", nil
 	}
 	// 升级遥测起点=中继就绪时刻(p2p#51:升级耗时从中继就绪起算)。

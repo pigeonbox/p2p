@@ -86,13 +86,14 @@ func newS1Lab(t *testing.T, f *fixture, verdictCap bool) *s1Lab {
 	t.Helper()
 	so := testOpts(f, "s1par-send")
 	so.PunchBudget = time.Second
-	// DisablePunch：只关**升级编排**（client.go:826 的闸），不影响打洞本身 ⇒
-	// 避免留下「落中继后启动的 30s 长洞打洞协程」——它会在用例清理（还原
-	// 包级 punchOne 注入）之后仍读该变量 ⇒ -race 报数据竞争。
-	so.DisablePunch = true
+	// DisableUpgrade：只关**升级编排**（落中继后的后台直连升级），不影响打洞
+	// 本身 ⇒ 避免留下「落中继后启动的 30s 长洞打洞协程」——它会在用例清理
+	// （还原包级 punchOne 注入）之后仍读该变量 ⇒ -race 报数据竞争。
+	// （--no-punch/DisablePunch 自 2026-12-16 #132 起语义=真跳过打洞，不再用于此处。）
+	so.DisableUpgrade = true
 	ro := testOpts(f, "s1par-recv")
 	ro.PunchBudget = time.Second
-	ro.DisablePunch = true
+	ro.DisableUpgrade = true
 
 	ca := mustRootfixClient(t, so)
 	cb := mustRootfixClient(t, ro)
