@@ -55,6 +55,14 @@ p2pc doctor --registry http://home.enjoye.top:56788
 
 # 排障(缺省 info;开 debug 看协商/注册链/打洞/中继全过程,stderr 落)
 p2pc send 报告.pdf --log-level debug
+
+# 持久设备表/信任（P1 地基，双方都加 --trust 才共享同一条 PAKE 派生链路密钥）
+p2pc send 报告.pdf --trust
+p2pc recv XXXX-XXXX-XXXX --trust
+p2pc devices list                      # 查看可信/已撤销设备（--json 机读）
+p2pc devices revoke <短ID|node_id前缀> --reason 丢失   # 落撤销墓碑；之后配对门直接拒
+p2pc devices remove <短ID|node_id前缀>                  # 显式移除墓碑后才可重新 --trust
+p2pc sync --registry http://home.enjoye.top:56788 --heartbeat 30s  # 守护：租约续租+设备表心跳+断网退避重连
 ```
 
 CLI 缺省 registry 是 `http://127.0.0.1:12346`（本机自建场景）；`--registry` 传裸域名自动走 DNS SRV（`_p2pc._tcp.<域>`）发现，多源 failover 用 `--registries`（或 `PB_P2P_REGISTRIES`）。
@@ -151,6 +159,7 @@ make smoke                          # 冒烟:注册/公告/解析/信令/直传�
 | `PB_P2P_METRICS_STRICT` | `false` | true=未配置管理口令时 `/metrics` 直接 404（公共部署加固） |
 | `PB_P2P_LOG_LEVEL` | `info` | 日志级别 debug / info / warn / error（三端共用：p2pd `log.level`、p2pc/p2pc-web `--log-level` 缺省；非法值启动即拒） |
 | `PB_P2P_CODE` | — | p2pc 客户端(v0.6.2 起):`p2pc recv -` 从 env 读取口令,argv 不留码,防同机 ps 可见 |
+| `PB_P2P_DEVICES_FILE` | — | p2pc 客户端(P1):持久设备表路径（缺省随 `--key` 目录 `devices.json`；0600 原子写） |
 | `PB_P2P_DIRECT_FAST_PUNCH_BUDGET` | `1.5s` | p2pc 直传:快打洞预算(直连尝试多久后回退中继) |
 | `PB_P2P_DIRECT_PUNCH_BUDGET` | `4s` | p2pc 直传:长打洞兜底预算(回退路径里「无中继可用」时的直连尝试时长) |
 | `PB_P2P_DIRECT_RELAY_PROBE_TIMEOUT` | `2s` | p2pc 直传:中继可达性探测超时(探测窗口多长算中继不可用) |

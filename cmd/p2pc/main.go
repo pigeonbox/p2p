@@ -64,6 +64,10 @@ func main() {
 		mailboxCmd(os.Args[2:])
 	case "doctor":
 		doctorCmd(os.Args[2:])
+	case "devices":
+		devicesCmd(os.Args[2:])
+	case "sync":
+		syncCmd(os.Args[2:])
 	case "-h", "--help", "help":
 		usage()
 	case "-v", "--version", "version":
@@ -82,14 +86,20 @@ func usage() {
                   [--key PATH] [--no-punch] [--quiet] [--json]
                   [--invite-to NODE_ID] [--invite-note 附言] [--invite-name 显示名]
                   [--exclude 子串,...] [--exclude-file 相对路径,...]
-                  [--stdin [--name 文件名]]
+                  [--stdin [--name 文件名]] [--trust]
                   [--pair] [--yes] [--log-level 级别]   配对码模式(亮四位定时码)
   p2pc recv <口令|配对码> [--registry URL] [--out DIR] [--yes] [--json]
                   [--relay HOST:PORT] [--key PATH] [--no-punch] [--quiet]
-                  [--rename|--overwrite] [--stdout]
+                  [--rename|--overwrite] [--stdout] [--trust]
                   [--pair] [--log-level 级别]           --pair 且无码=反向亮码
                   （口令传 "-" 时从 PB_P2P_CODE 环境变量读取——argv 不留码,
                     服务进程调用方(server supervisor)的硬化通道）
+  p2pc devices list|show <id>|revoke <id> [--reason 原因]|remove <id>
+                  [--key PATH] [--devices PATH] [--json]
+                  持久设备表（P1）：信任/撤销墓碑/审计；已撤销设备配对被拒
+  p2pc sync [--registry URL] [--key PATH] [--name 显示名]
+                  [--heartbeat 30s] [--lease-ttl 1h]    设备表常驻守护（P1）：
+                  租约续租 + 心跳重读设备表 + 断网指数退避重连
   p2pc directory [--registry URL]                  列在线名录(JSON)
   p2pc mailbox [--registry URL] [--key PATH] [--watch] [--interval 5s]
                   [--discoverable] [--name 显示名]  弹出/轮询密封邀请(NDJSON)
@@ -120,6 +130,10 @@ func usage() {
                路径互斥) ;recv --stdout 把收到的单文件原样写到标准输出(不落盘)
   --rename     recv 同名文件已存在时另存 name (1).ext(不覆盖);--overwrite 显式
                点名缺省覆盖行为(两者互斥)
+  --trust      send/recv 会话成功后把对端 node_id 记入持久设备表（双方都加
+               --trust 才能共享同一条 PAKE 派生的长期链路密钥）；已撤销设备
+               在配对门直接拒绝（需先 p2pc devices remove 才可重新配对）
+  --devices    设备表路径（缺省随 --key 目录 devices.json；env PB_P2P_DEVICES_FILE）
   --json       NDJSON 事件流(code/pair_code/pair_request/done/error),供程序
                调用方解析;缺省纯文本
   --invite-to  发送后向名录对端信箱投递密封邀请(收端 NAT 后可达;
@@ -137,6 +151,7 @@ func commonFlags(fs *flagSet) *client.Options {
 	fs.StringVar(&opt.RegistriesJoined, "registries", "", "额外注册中心(逗号分隔,多源 failover;亦可用 PB_P2P_REGISTRIES)")
 	fs.StringVar(&opt.RelayAddr, "relay", "", "中继地址(缺省经注册中心 /health 的 relay_port 自动发现;老服务器回退 registry host:12347)")
 	fs.StringVar(&opt.NodeKeyPath, "key", client.DefaultNodeKeyPath(), "节点身份密钥路径")
+	fs.StringVar(&opt.DevicesPath, "devices", "", "设备表路径(缺省随 --key 目录 devices.json;env PB_P2P_DEVICES_FILE)")
 	fs.BoolVar(&opt.DisablePunch, "no-punch", false, "跳过打洞直接走中继")
 	fs.BoolVar(&opt.NoRelay, "no-relay", false, "仅直连:跳过中继兜底,打洞失败即报错")
 	fs.BoolVar(&opt.Quiet, "quiet", false, "静默模式")
@@ -188,6 +203,7 @@ func send(args []string) {
 	excludeFile := fs.String("exclude-file", "", "发送侧精确排除：逗号分隔相对路径")
 	stdinFlag := fs.Bool("stdin", false, "从标准输入读取内容作为文件发送（配合 --name；与位置路径互斥）")
 	stdinName := fs.String("name", "", "配合 --stdin 的文件名（缺省 stdin.bin，仅单层文件名）")
+	trust := fs.Bool("trust", false, "成功后把对端记入持久设备表（双方都加 --trust 才能共享长期链路密钥）")
 	if err := parseArgs(fs.FlagSet, args); err != nil {
 		os.Exit(2)
 	}
@@ -245,6 +261,9 @@ func send(args []string) {
 		if _, err := c.SendPaired(paths, pairCallbacks(*yes, *pairStdin)); err != nil {
 			failJSON(err)
 		}
+		if terr := trustPeerAfterSuccess(c, opt, *trust, ""); terr != nil {
+			failJSON(terr)
+		}
 		clearUIProgress()
 		if jsonOut {
 			emitEvent("done", map[string]any{"kind": "send"})
@@ -268,6 +287,9 @@ func send(args []string) {
 	if client.IsPairingCode(code) {
 		pairTried = true
 		if _, perr := c.SendByClaim(code, paths, pairCallbacks(false, false)); perr == nil {
+			if terr := trustPeerAfterSuccess(c, opt, *trust, ""); terr != nil {
+				failJSON(terr)
+			}
 			clearUIProgress()
 			if jsonOut {
 				emitEvent("done", map[string]any{"kind": "send"})
@@ -303,6 +325,9 @@ func send(args []string) {
 			err = fmt.Errorf("%w(提示: 配对码 %s 已失效——对方拒绝/过期/已使用;口令解析亦未命中,请让对方重新亮码或核对口令)", err, code)
 		}
 		failJSON(err)
+	}
+	if terr := trustPeerAfterSuccess(c, opt, *trust, ""); terr != nil {
+		failJSON(terr)
 	}
 	clearUIProgress()
 	if jsonOut {
@@ -394,6 +419,7 @@ func receive(args []string) {
 	rename := fs.Bool("rename", false, "同名文件已存在时另存为 name (1).ext（不覆盖）")
 	overwrite := fs.Bool("overwrite", false, "同名文件已存在时覆盖（缺省行为；与 --rename 互斥）")
 	stdoutFlag := fs.Bool("stdout", false, "把收到的单个文件写到标准输出（不落接收目录；强制非交互）")
+	trust := fs.Bool("trust", false, "成功后把对端记入持久设备表（双方都加 --trust 才能共享长期链路密钥）")
 	if err := parseArgs(fs.FlagSet, args); err != nil {
 		os.Exit(2)
 	}
@@ -439,6 +465,11 @@ func receive(args []string) {
 	// 反向配对:接收方亮码,对方敲码后推送文件过来
 	if *pairForce && fs.NArg() == 0 {
 		files, perr := c.ReceivePairedAsCreator(out, pairCallbacks(*yes, *pairStdin))
+		if perr == nil {
+			if terr := trustPeerAfterSuccess(c, opt, *trust, ""); terr != nil {
+				failJSON(terr)
+			}
+		}
 		finishRecvOut(files, perr, *stdoutFlag)
 		return
 	}
@@ -460,6 +491,9 @@ func receive(args []string) {
 		pairTried = true
 		files, perr := c.ReceivePaired(code, out, pairCallbacks(*yes, *pairStdin))
 		if perr == nil {
+			if terr := trustPeerAfterSuccess(c, opt, *trust, ""); terr != nil {
+				failJSON(terr)
+			}
 			finishRecvOut(files, nil, *stdoutFlag)
 			return
 		}
@@ -475,6 +509,11 @@ func receive(args []string) {
 	files, err := c.Receive(code, out)
 	if err != nil && pairTried {
 		err = fmt.Errorf("%w(提示: 配对码 %s 已失效——对方拒绝/过期/已使用;口令解析亦未命中,请让对方重新亮码或核对口令。口令形态: 12 位 XXXX-XXXX-XXXX)", err, code)
+	}
+	if err == nil {
+		if terr := trustPeerAfterSuccess(c, opt, *trust, ""); terr != nil {
+			failJSON(terr)
+		}
 	}
 	finishRecvOut(files, err, *stdoutFlag)
 }

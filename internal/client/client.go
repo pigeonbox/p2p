@@ -63,6 +63,9 @@ type Options struct {
 	// ChooseFiles 接收侧逐文件授权回调(nil=全部接受)。CLI 交互提示/
 	// --yes 由上层实现后注入;网页/子进程模式传 nil。
 	ChooseFiles func(mf manifestMsg) []manifestEntry
+	// DevicesPath 持久设备表路径（Layer B P1；空=随 NodeKeyPath 同目录
+	// devices.json，env PB_P2P_DEVICES_FILE 优先）。仅用于撤销校验/信任记录。
+	DevicesPath string
 	// SendExclude 发送侧排除：子串匹配（大小写不敏感，匹配 manifest 相对路径；
 	// CLI --exclude）。仅在本地裁剪 manifest，wire 零改动。
 	SendExclude []string
@@ -100,6 +103,11 @@ type Client struct {
 	// LAN 配对门失败计数（p2p#88：单 IP 会话内 PAKE 门失败上限，防在线枚举占位）
 	lanFailMu sync.Mutex
 	lanFail   map[string]int
+
+	// P1：本会话经身份核对的对端 node_id 与 PAKE 派生的长期链路密钥。
+	peerMu      sync.Mutex
+	lastPeerID  string
+	lastLinkKey [32]byte
 }
 
 // New 构造客户端（加载/生成节点身份密钥）。
@@ -113,6 +121,9 @@ func New(opt Options) (*Client, error) {
 	}
 	if opt.NodeKeyPath == "" {
 		opt.NodeKeyPath = DefaultNodeKeyPath()
+	}
+	if opt.DevicesPath == "" {
+		opt.DevicesPath = ResolveDeviceStorePath(opt.NodeKeyPath)
 	}
 	// 打洞预算:调用方显式给了就用调用方的(测试/诊断),否则用策略值
 	// (缺省 4s,与 2026-11-15 前的硬编码一致)。
@@ -1238,12 +1249,25 @@ func (c *Client) gatedSend(ch *channel, paths []string, code, regBase string) (s
 // gateSend 发送侧配对门：协商 + PAKE。首个 AEAD 使用即口令正确性判定
 // （错口令=密钥不一致=解密失败）。
 func (c *Client) gateSend(ch *channel, code string) ([]byte, error) {
+	if ch != nil {
+		// P1：已撤销设备在配对门之前直接拒绝（fresh 读盘，撤销下个会话即生效）。
+		if err := c.checkPeerRevoked(ch.peerID); err != nil {
+			return nil, err
+		}
+	}
 	if err := negotiateVersion(ch); err != nil {
 		return nil, err
 	}
 	c.debug("协议版本协商通过", "proto", protoVersion)
 	c.log.Info("对端已接入,开始 PAKE")
-	return runPake([]byte(code), true, ch.exchange())
+	session, err := runPake([]byte(code), true, ch.exchange())
+	if err != nil {
+		return nil, err
+	}
+	if ch != nil {
+		c.recordPeer(ch.peerID, session)
+	}
+	return session, nil
 }
 
 // postGateSend PAKE 之后的传输尾段（证书/打洞/候选/承载/发送）。
@@ -1381,12 +1405,25 @@ func (c *Client) gateRecv(ch *channel, code, expectedPeer string) ([]byte, error
 	if expectedPeer != "" && ch.peerID != expectedPeer {
 		return nil, fmt.Errorf("身份核对失败: 信道对端 %s ≠ 预期节点 %s", ch.peerID, expectedPeer)
 	}
+	if ch != nil && ch.peerID != "" {
+		// P1：已撤销设备拒绝（fresh 读盘；与 gateSend 同口径）。
+		if err := c.checkPeerRevoked(ch.peerID); err != nil {
+			return nil, err
+		}
+	}
 	if err := negotiateVersion(ch); err != nil {
 		return nil, err
 	}
 	c.debug("协议版本协商通过", "proto", protoVersion)
 	c.log.Info("已配对且身份核对通过,开始 PAKE")
-	return runPake([]byte(code), false, ch.exchange())
+	session, err := runPake([]byte(code), false, ch.exchange())
+	if err != nil {
+		return nil, err
+	}
+	if ch != nil {
+		c.recordPeer(ch.peerID, session)
+	}
+	return session, nil
 }
 
 // postGateRecv PAKE 之后的传输尾段（证书/打洞/候选/承载/接收）。
