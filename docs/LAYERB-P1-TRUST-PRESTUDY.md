@@ -133,4 +133,30 @@
 - [ ] 断网 1h 重连、租约续租、退避有测试；资源/goroutine 生命周期有界（GoSafe/时间轮惯例）。
 - [ ] 失败可读（revoked/未知版本/损坏文件），不静默降级为信任。
 
+## 8. 实现注记（2026-12-17 地基切片先行落地，用户「都弄完」授权）
+
+在 #517 仍未收口、外部安全评审未签核的情况下，按用户指示先落地**不改 v5 wire、默认 opt-in** 的 P1 地基切片；
+其余（R2 设备页/QR/近场 presence、P2 同步本体、活跃会话撤销推送）继续按原排期。
+
+**已实现（`internal/client/devices.go` / `daemon.go`、`cmd/p2pc/devices.go`）**：
+- `DeviceStore`：`devices.json`（schema version 1，0600，临时文件+fsync+rename 原子写；损坏/高版本 fail-closed）；
+  记录 node_id/名称/state(trusted|revoked)/时间戳/撤销原因/link_key；撤销=墓碑并清空 link_key；已撤销记录
+  `Trust` 返回 `ErrDeviceRevoked`（需显式 `devices remove` 才可重新配对）；未登记设备也可落撤销墓碑。
+- 持久信任：`send/recv --trust` 在会话成功后用 `Client.LastPeer()` 取经身份核对的对端 node_id 与
+  **PAKE 会话密钥 HKDF 派生的长期链路密钥**（`DeriveDeviceLinkKey`，标签含排序后的双方 node_id；双方各自
+  独立推导同一 32B，不新增 wire 消息）；写入设备表 + `audit.log`（device_trusted）。
+  （与预研 §4.2 的 TrustBind wire 消息差异：TrustBind 留 v6 首批；本切片先以 PAKE 会话派生绑定。）
+- 撤销门：gateSend/gateRecv 在 PAKE 前 fresh 读设备表，已撤销对端返回可读错误并写 `peer_denied` 审计
+  （设备表损坏 fail-closed；默认无设备表时行为逐字不变）。
+- `p2pc devices list|show|revoke [--reason]|remove`（`--json` 机读；支持完整 node_id/前缀/A4 短 ID）。
+- `p2pc sync` 守护（`NewDaemon/Run`）：注册租约周期续租（补 F4 无续租路径）、心跳重读设备表并更新
+  撤销/信任快照（IsRevoked/IsTrusted，1 心跳内生效）、失败指数退避重试与恢复重连、审计
+  daemon_started/daemon_reconnected/daemon_stopped；ctx/信号取消时 best-effort 注销。
+- 测试：设备表往返/墓碑/损坏 fail-closed/并发 TOCTOU/审计/链路密钥对称性；撤销 gate 单测与端到端拒绝；
+  `--trust` 双方链路密钥一致；守护退避重连+续租+审计、撤销心跳反映。
+
+**未在本切片（留待后续）**：R2 设备列表 UI / QR 设备配对 / opt-in Near presence；P2 wire v6 同步协议
+（见 `docs/WIRE-V6-SYNC-DESIGN-DRAFT.md`）；daemon 活跃同步会话接入与「活跃连接撤销即断」；安全评审
+外部签核；nas 随包/列车发版前置（#517）。
+
 *预研稿完。P1 kickoff 后本稿转为正式设计并走安全评审；在此之前不开实现代码。*
