@@ -306,6 +306,9 @@ func TestShareDownloadRoundtrip(t *testing.T) {
 	if dl.StatusCode != 200 || !strings.Contains(dl.Header.Get("Content-Type"), "zip") {
 		t.Fatalf("下载: %d %s", dl.StatusCode, dl.Header.Get("Content-Type"))
 	}
+	if cd := dl.Header.Get("Content-Disposition"); !strings.HasPrefix(cd, `attachment; filename="download"; filename*=UTF-8''`) {
+		t.Fatalf("中文分享名 Content-Disposition 应带 ASCII fallback 与 filename*: %q", cd)
+	}
 	raw := mustReadAll(dl.Body)
 	zr, err := zip.NewReader(bytes.NewReader(raw), int64(len(raw)))
 	if err != nil {
@@ -320,6 +323,62 @@ func TestShareDownloadRoundtrip(t *testing.T) {
 	_ = bad.Body.Close()
 	if bad.StatusCode != 404 {
 		t.Fatalf("错令牌应 404,实际 %d", bad.StatusCode)
+	}
+}
+
+// TestDownloadContentDispositionHeaders 浏览器直下 Content-Disposition 统一走
+// oekit/pkg/pathx.ContentDisposition：ASCII 名 filename=；非 ASCII 名带 ASCII
+// fallback + RFC 5987 filename*；控制字符/引号消毒（防响应头注入）。
+func TestDownloadContentDispositionHeaders(t *testing.T) {
+	dir := t.TempDir()
+	s := &Server{token: "tk", maxUpload: 1 << 20, shares: newShareTable(), mgr: NewManager()}
+	ts := httptest.NewServer(s.routes())
+	defer ts.Close()
+
+	cases := []struct {
+		name string
+		want []string
+	}{
+		{"plain.txt", []string{`attachment; filename="plain.txt"`}},
+		{"report final.pdf", []string{`attachment; filename="report final.pdf"`, `filename*=UTF-8''report%20final.pdf`}},
+		{"报告.pdf", []string{`attachment; filename="download"`, `filename*=UTF-8''%E6%8A%A5%E5%91%8A.pdf`}},
+		{"evil\r\nX-Injected: 1.txt", []string{`attachment; filename="evil__X-Injected: 1.txt"`}},
+	}
+	paths := []string{"f0.bin", "f1.bin", "f2.bin", "f3.bin"}
+	for i, tc := range cases {
+		path := filepath.Join(dir, paths[i])
+		if err := os.WriteFile(path, []byte("data"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		sh, err := s.shares.add(tc.name, path, false)
+		if err != nil {
+			t.Fatalf("add share %q: %v", tc.name, err)
+		}
+		resp, err := http.Get(ts.URL + "/d/" + sh.id + "?t=" + sh.token)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("%q: status %d", tc.name, resp.StatusCode)
+		}
+		cd := resp.Header.Get("Content-Disposition")
+		for _, part := range tc.want {
+			if !strings.Contains(cd, part) {
+				t.Fatalf("%q: Content-Disposition %q 缺 %q", tc.name, cd, part)
+			}
+		}
+		if strings.ContainsAny(cd, "\r\n") {
+			t.Fatalf("%q: Content-Disposition 含换行（header 注入）: %q", tc.name, cd)
+		}
+		if strings.HasPrefix(tc.name, "evil") {
+			for other := range resp.Header {
+				if strings.EqualFold(other, "X-Injected") {
+					t.Fatalf("%q: 控制字符逃逸成响应头: %v", tc.name, resp.Header)
+				}
+			}
+		}
 	}
 }
 

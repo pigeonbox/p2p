@@ -13,6 +13,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 func testNodeID(label string) string {
@@ -112,6 +113,27 @@ func TestDeviceStoreTrustRevokeTombstone(t *testing.T) {
 	}
 	if _, err := st3.Trust(testNodeID("C"), "x", make([]byte, 31)); err == nil {
 		t.Fatal("非法 linkKey 长度应拒")
+	}
+}
+
+func TestSanitizeDeviceFieldsTruncateRunes(t *testing.T) {
+	// 展示名限 64 rune：按 rune 截断，不腰斩 UTF-8（原 []rune 路径升级用 stringx.TruncRunes）。
+	longName := strings.Repeat("设备", 40) // 80 runes
+	gotName := sanitizeDeviceName(longName)
+	if !utf8.ValidString(gotName) || utf8.RuneCountInString(gotName) != 64 {
+		t.Fatalf("设备名截断应 64 rune 且合法 UTF-8: runes=%d valid=%v", utf8.RuneCountInString(gotName), utf8.ValidString(gotName))
+	}
+	if short := sanitizeDeviceName("  NAS 客厅  "); short != "NAS 客厅" {
+		t.Fatalf("短名不应改变: %q", short)
+	}
+	// 撤销原因限 200 rune：原字节切片 s[:200] 会在多字节字符中间腰斩 UTF-8。
+	longReason := strings.Repeat("失联", 150) // 300 runes / 900 bytes
+	gotReason := sanitizeRevokeReason(longReason)
+	if !utf8.ValidString(gotReason) || utf8.RuneCountInString(gotReason) != 200 {
+		t.Fatalf("撤销原因截断应 200 rune 且合法 UTF-8: runes=%d valid=%v", utf8.RuneCountInString(gotReason), utf8.ValidString(gotReason))
+	}
+	if gotReason != strings.Repeat("失联", 100) {
+		t.Fatalf("撤销原因应保头 200 rune")
 	}
 }
 
