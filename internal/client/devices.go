@@ -23,8 +23,8 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
+	"github.com/oekit/pkg/stringx"
 	"github.com/pigeonbox/p2p/internal/wire"
 )
 
@@ -120,18 +120,15 @@ func sanitizeDeviceName(s string) string {
 		b.WriteRune(r)
 	}
 	out := strings.TrimSpace(b.String())
-	if utf8.RuneCountInString(out) > 64 {
-		rs := []rune(out)
-		out = string(rs[:64])
-	}
+	// 按 rune 截断（oekit/pkg/stringx.TruncRunes 单源；不腰斩 UTF-8）。
+	out, _ = stringx.TruncRunes(out, 64)
 	return out
 }
 
 func sanitizeRevokeReason(s string) string {
 	s = strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(s, "\n", " "), "\r", " "))
-	if len(s) > 200 {
-		s = s[:200]
-	}
+	// 原字节切片 s[:200] 在多字节字符处会腰斩 UTF-8；改为按 rune 截断。
+	s, _ = stringx.TruncRunes(s, 200)
 	return s
 }
 

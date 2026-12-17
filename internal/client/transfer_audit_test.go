@@ -17,6 +17,28 @@ import (
 	"github.com/pigeonbox/p2p/internal/wire"
 )
 
+// TestZstdEncoderNoFrameCRC 锁住 WithEncoderCRC(false) 优化：外层 wire AEAD +
+// 每文件 sha256 已覆盖完整性，zstd 帧不再带 xxhash64 校验尾；解码端（标准 zstd
+// 解码器，兼容无 CRC 帧）仍能正常还原。
+func TestZstdEncoderNoFrameCRC(t *testing.T) {
+	plain := []byte("pigeonbeam zstd frame without content checksum, repeated repeated repeated")
+	frame := zEnc.EncodeAll(plain, nil)
+	if len(frame) < 5 {
+		t.Fatalf("zstd 帧过短: %d", len(frame))
+	}
+	// RFC 8878 §3.1.1.1.1.1: Frame_Header_Descriptor bit 2 = Content_Checksum_flag.
+	if frame[4]&0x04 != 0 {
+		t.Fatalf("zstd 帧仍带 Content_Checksum（frame[4]=0x%02x）", frame[4])
+	}
+	got, err := decodeChunk(frame, true, int64(len(plain)))
+	if err != nil {
+		t.Fatalf("decodeChunk 无 CRC 帧失败: %v", err)
+	}
+	if !bytes.Equal(got, plain) {
+		t.Fatalf("解码内容不符")
+	}
+}
+
 // TestZstdBombRejected 构造 32 MiB 全零压缩帧（远小于 1 MB wire 帧），
 // 断言 decodeChunk 与 recvAll 均拒绝该帧，且不会出现数十 MB 级分配峰值（p2p#78）。
 func TestZstdBombRejected(t *testing.T) {

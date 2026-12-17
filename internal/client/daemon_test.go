@@ -153,7 +153,10 @@ func TestDaemonRevocationHeartbeat(t *testing.T) {
 	}
 	cancel()
 	select {
-	case <-done:
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run 退出返回错误: %v", err)
+		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("Run 未退出")
 	}

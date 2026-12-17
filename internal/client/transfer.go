@@ -146,8 +146,12 @@ var errPeerAborted = errors.New("对端中止传输")
 const maxZstdDecodeBytes = 2 << 20
 
 // zstd 编解码器:EncodeAll/DecodeAll 无状态,进程级复用且并发安全。
+// WithEncoderCRC(false)：外层 wire AEAD + 每文件 sha256 已覆盖完整性，zstd 帧内
+// xxhash64 CRC 冗余（省 4B/帧与校验 CPU）；标准解码器兼容无 CRC 帧，跨版本互通。
 var (
-	zEnc, _ = zstd.NewWriter(nil, zstd.WithEncoderConcurrency(1), zstd.WithEncoderLevel(zstd.SpeedFastest))
+	zEnc, _ = zstd.NewWriter(nil,
+		zstd.WithEncoderConcurrency(1), zstd.WithEncoderLevel(zstd.SpeedFastest),
+		zstd.WithEncoderCRC(false))
 	zDec, _ = zstd.NewReader(nil, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(maxZstdDecodeBytes))
 )
 

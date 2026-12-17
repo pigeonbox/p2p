@@ -23,6 +23,7 @@ import (
 
 	"github.com/oekit/concurrency/timewheel"
 	"github.com/oekit/core/version"
+	"github.com/oekit/pkg/pathx"
 	"github.com/oekit/pkg/stringx"
 	"github.com/pigeonbox/p2p/internal/client"
 )
@@ -1032,14 +1033,12 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer func() { _ = f.Close() }()
-		w.Header().Set("Content-Disposition",
-			`attachment; filename*=UTF-8''`+mimeEscape(sh.name))
+		w.Header().Set("Content-Disposition", pathx.ContentDisposition("attachment", sh.name))
 		http.ServeContent(w, r, sh.name, time.Now(), f)
 		return
 	}
 	w.Header().Set("Content-Type", "application/zip")
-	w.Header().Set("Content-Disposition",
-		`attachment; filename*=UTF-8''`+mimeEscape(sh.name))
+	w.Header().Set("Content-Disposition", pathx.ContentDisposition("attachment", sh.name))
 	zw := zip.NewWriter(w)
 	defer func() { _ = zw.Close() }()
 	_ = filepath.WalkDir(sh.path, func(p string, d os.DirEntry, err error) error {
@@ -1063,25 +1062,6 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.Copy(fw, f)
 		return nil
 	})
-}
-
-// mimeEscape RFC 5987 filename* 转义(UTF-8 百分号编码)。
-func mimeEscape(name string) string {
-	const hexdig = "0123456789ABCDEF"
-	var b strings.Builder
-	for i := 0; i < len(name); i++ {
-		c := name[i]
-		switch {
-		case (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-			strings.IndexByte("-_.!~*'()", c) >= 0:
-			b.WriteByte(c)
-		default:
-			b.WriteByte('%')
-			b.WriteByte(hexdig[c>>4])
-			b.WriteByte(hexdig[c&0xf])
-		}
-	}
-	return "UTF-8''" + b.String()
 }
 
 func (s *Server) handleCancel(w http.ResponseWriter, _ *http.Request) {
