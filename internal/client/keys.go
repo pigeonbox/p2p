@@ -34,3 +34,44 @@ func loadOrCreateNodeKey(path string) (ed25519.PrivateKey, error) {
 	}
 	return priv, nil
 }
+
+// defaultNodeKeyPathReadOnly 只读路径推导（不创建目录/密钥）：与
+// DefaultNodeKeyPath 的 cache 位置一致，供只读展示/状态查询用。
+func defaultNodeKeyPathReadOnly() string {
+	if base, err := os.UserCacheDir(); err == nil {
+		return filepath.Join(base, "fcb-p2p", "node.key")
+	}
+	return filepath.Join(os.TempDir(), "fcb-p2p-node.key")
+}
+
+// ReadLocalNodeID 只读本机节点身份并返回 node_id（Ed25519 公钥 hex）。
+// 密钥不存在/损坏返回 ("", false)，**不生成/不修改磁盘**（用于页面展示、
+// 二维码短 ID；需要真正身份时用 LocalNodeID）。
+func ReadLocalNodeID(nodeKeyPath string) (string, bool) {
+	if nodeKeyPath == "" {
+		nodeKeyPath = defaultNodeKeyPathReadOnly()
+	}
+	b, err := os.ReadFile(nodeKeyPath)
+	if err != nil {
+		return "", false
+	}
+	seed, err := hex.DecodeString(strings.TrimSpace(string(b)))
+	if err != nil || len(seed) != ed25519.SeedSize {
+		return "", false
+	}
+	priv := ed25519.NewKeyFromSeed(seed)
+	return hex.EncodeToString(priv.Public().(ed25519.PublicKey)), true
+}
+
+// LocalNodeID 加载或创建本机节点身份并返回 node_id（Ed25519 公钥 hex）。
+// 供 opt-in 近场 presence 等需要稳定节点身份的常驻服务使用。
+func LocalNodeID(nodeKeyPath string) (string, error) {
+	if nodeKeyPath == "" {
+		nodeKeyPath = DefaultNodeKeyPath()
+	}
+	priv, err := loadOrCreateNodeKey(nodeKeyPath)
+	if err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(priv.Public().(ed25519.PublicKey)), nil
+}

@@ -49,6 +49,7 @@ type options struct {
 	registry string
 	path     string
 	code     string
+	trust    bool // 成功后把对端记入持久设备表（R2 设备配对）
 }
 
 func main() {
@@ -81,6 +82,7 @@ func main() {
 	fs.StringVar(&o.registry, "registry", "", "传输子模式:p2pd 基址")
 	fs.StringVar(&o.path, "path", "", "传输子模式:发送文件路径")
 	fs.StringVar(&o.code, "code", "", "传输子模式:直传口令")
+	fs.BoolVar(&o.trust, "trust", false, "传输子模式:成功后信任对端设备（写入设备表）")
 	fs.Usage = usage
 	if err := fs.Parse(os.Args[1:]); err != nil {
 		os.Exit(2)
@@ -144,6 +146,13 @@ func runServer(o *options) error {
 		sessions:  newSessionStore(),
 	}
 	s.mgr.logLevel = o.logLevel // 透传 --log-level 给传输子进程
+	s.presence = newPresenceService("", 0, 0, 0)
+	if s.cfg.get().Presence {
+		if err := s.presence.Start(); err != nil {
+			logf("⚠ 近场发现启动失败（保持关闭，可在「我的设备」页重试）: %v", err)
+		}
+	}
+	defer s.presence.Stop()
 	if err := os.MkdirAll(s.outDir, 0o755); err != nil {
 		logf("⚠ 接收目录不可创建 %s: %v（传输时会再报错）", s.outDir, err)
 	}

@@ -38,11 +38,12 @@ const (
 	pairCodeMarker    = "P2PCWEB-PAIR-CODE"    // 后为 <code> <ttl秒>
 	pairRequestMarker = "P2PCWEB-PAIR-REQUEST" // 后为 <node_id> <name(空白已压>)>
 	pairStateMarker   = "P2PCWEB-PAIR-STATE"   // 后为 pending|denied|expired
+	trustedMarker     = "P2PCWEB-TRUSTED"      // 后为已信任对端 node_id（--trust 成功）
 )
 
 // Event SSE 推送事件。
 type Event struct {
-	Type  string   `json:"type"`            // state | code | pair_code | pair_request | pair_state | progress | log | exit
+	Type  string   `json:"type"`            // state | code | pair_code | pair_request | pair_state | trusted | progress | log | exit
 	Line  string   `json:"line,omitempty"`  // log：日志行；pair_state：pending|denied|expired
 	Code  string   `json:"code,omitempty"`  // code/pair_code：口令或 4 位配对码
 	Busy  bool     `json:"busy,omitempty"`  // state：是否有传输进行中
@@ -54,9 +55,9 @@ type Event struct {
 	Got   int64    `json:"got"`             // progress：已传字节
 	Total int64    `json:"total"`           // progress：总字节（0=未知,界面转圈）
 	TTL   int64    `json:"ttl,omitempty"`   // pair_code：配对码剩余秒数
-	From  string   `json:"from,omitempty"`  // pair_request：敲门方 node_id
+	From  string   `json:"from,omitempty"`  // pair_request：敲门方 node_id；trusted：已信任对端 node_id
 	Name  string   `json:"name,omitempty"`  // pair_request：敲门方显示名
-	// ShortID pair_request：短 ID+校验位（p2p#90；client.ShortNodeID 下发，
+	// ShortID pair_request/trusted：短 ID+校验位（p2p#90；client.ShortNodeID 下发，
 	// 与敲门方 CLI 自显同串——JS 只展示不重算，保证两端逐字一致）。
 	ShortID string `json:"short_id,omitempty"`
 }
@@ -124,7 +125,7 @@ func (m *Manager) broadcast(ev Event) {
 
 // Start 拉起传输子进程。kind=send|recv；cleanup 在进程退出后执行（临时文件清理）。
 // relay 非空/禁打洞透传子模式（服务端默认推导中继；测试注入 fixture 中继保确定性）。
-func (m *Manager) Start(kind, registry, code, path, outDir, relay string, noPunch bool, cleanup func()) error {
+func (m *Manager) Start(kind, registry, code, path, outDir, relay string, noPunch, trust bool, cleanup func()) error {
 	m.mu.Lock()
 	if m.running {
 		m.mu.Unlock()
@@ -154,6 +155,9 @@ func (m *Manager) Start(kind, registry, code, path, outDir, relay string, noPunc
 	}
 	if noPunch {
 		args = append(args, "--no-punch")
+	}
+	if trust {
+		args = append(args, "--trust")
 	}
 	cmd := exec.Command(self, args...)
 	cmd.Env = append(os.Environ(), "PB_P2P_CODE="+code)
@@ -253,6 +257,10 @@ func (m *Manager) pipe(r io.Reader) {
 			m.broadcast(Event{Type: "pair_state", Line: state})
 			continue
 		}
+		if nodeID, ok := parseTrustedLine(line); ok {
+			m.broadcast(Event{Type: "trusted", From: nodeID, ShortID: client.ShortNodeID(nodeID)})
+			continue
+		}
 		m.broadcast(Event{Type: "log", Line: line})
 	}
 }
@@ -312,6 +320,18 @@ func parsePairRequestLine(line string) (from, name string, ok bool) {
 		name = f[1]
 	}
 	return f[0], name, true
+}
+
+// parseTrustedLine TRUSTED 标记行 → 已信任对端 node_id。
+func parseTrustedLine(line string) (string, bool) {
+	if !strings.HasPrefix(line, trustedMarker) {
+		return "", false
+	}
+	f := strings.Fields(strings.TrimPrefix(line, trustedMarker))
+	if len(f) < 1 || !client.IsValidNodeID(f[0]) {
+		return "", false
+	}
+	return strings.ToLower(f[0]), true
 }
 
 // parsePairStateLine PAIR-STATE 标记行 → pending|denied|expired。
@@ -420,6 +440,9 @@ func runTransferChild(o *options) int {
 		if _, err := c.Send([]string{o.path}, strings.ToUpper(o.code)); err != nil {
 			return childFail(err)
 		}
+		if err := childTrustPeer(c, o.trust, ""); err != nil {
+			return childFail(err)
+		}
 		fmt.Println(doneMarker)
 	case "recv":
 		files, err := c.Receive(strings.ToUpper(strings.TrimSpace(o.code)), o.outDir)
@@ -429,11 +452,15 @@ func runTransferChild(o *options) int {
 		if len(files) == 0 {
 			return childFail(fmt.Errorf("未收到文件"))
 		}
+		if err := childTrustPeer(c, o.trust, ""); err != nil {
+			return childFail(err)
+		}
 		fmt.Println(doneMarker + " " + strings.Join(files, "\x1f"))
 	case "send-pair":
 		// 配对码发送：铸码/敲门事件走标记行,网页裁决经 stdin 单行回流。
 		// secret 全程只在本进程内——stdout 只出 4 位配对码。
 		rd := bufio.NewReader(os.Stdin)
+		peerName := ""
 		if _, err := c.SendPaired([]string{o.path}, client.PairCallbacks{
 			OnCode: func(code string, ttl time.Duration) {
 				fmt.Printf("%s %s %d\n", pairCodeMarker, code, int64(ttl/time.Second))
@@ -444,7 +471,11 @@ func runTransferChild(o *options) int {
 				if rerr != nil {
 					return false // stdin 断(父进程退出/kill)=放弃
 				}
-				return strings.TrimSpace(line) == "y"
+				if strings.TrimSpace(line) == "y" {
+					peerName = req.Name
+					return true
+				}
+				return false
 			},
 			OnDenied: func(client.PairRequestView) {
 				fmt.Printf("%s denied\n", pairStateMarker)
@@ -453,6 +484,9 @@ func runTransferChild(o *options) int {
 				fmt.Printf("%s expired\n", pairStateMarker)
 			},
 		}); err != nil {
+			return childFail(err)
+		}
+		if err := childTrustPeer(c, o.trust, peerName); err != nil {
 			return childFail(err)
 		}
 		fmt.Println(doneMarker)
@@ -468,12 +502,16 @@ func runTransferChild(o *options) int {
 		if len(files) == 0 {
 			return childFail(fmt.Errorf("未收到文件"))
 		}
+		if err := childTrustPeer(c, o.trust, ""); err != nil {
+			return childFail(err)
+		}
 		fmt.Println(doneMarker + " " + strings.Join(files, "\x1f"))
 	case "recv-pair-creator":
 		// 反向亮码收件:本端铸 4 位码等待对方敲码推送,接受门在本端(stdin 裁决)。
 		// 全程复用单个 bufio.Reader（与 send-pair 一致，p2p#81），避免单请求新建 reader
 		// 吞掉预读缓冲导致后续裁决错位。
 		rd := bufio.NewReader(os.Stdin)
+		peerName := ""
 		files, err := c.ReceivePairedAsCreator(o.outDir, client.PairCallbacks{
 			OnCode: func(code string, ttl time.Duration) {
 				fmt.Printf("%s %s %d\n", pairCodeMarker, code, int64(ttl/time.Second))
@@ -484,7 +522,11 @@ func runTransferChild(o *options) int {
 				if rerr != nil {
 					return false // stdin 断(父进程退出/kill)=放弃
 				}
-				return strings.TrimSpace(line) == "y"
+				if strings.TrimSpace(line) == "y" {
+					peerName = req.Name
+					return true
+				}
+				return false
 			},
 			OnDenied: func(client.PairRequestView) {
 				fmt.Printf("%s denied\n", pairStateMarker)
@@ -499,11 +541,28 @@ func runTransferChild(o *options) int {
 		if len(files) == 0 {
 			return childFail(fmt.Errorf("未收到文件"))
 		}
+		if err := childTrustPeer(c, o.trust, peerName); err != nil {
+			return childFail(err)
+		}
 		fmt.Println(doneMarker + " " + strings.Join(files, "\x1f"))
 	default:
 		return childFail(fmt.Errorf("未知传输子模式 %q", o.child))
 	}
 	return 0
+}
+
+// childTrustPeer --trust 落地：会话成功后把对端 node_id/链路密钥写入设备表
+// 并回调 TRUSTED 标记行（网页「我的设备」刷新 + toast）。
+func childTrustPeer(c *client.Client, enabled bool, name string) error {
+	if !enabled {
+		return nil
+	}
+	rec, err := client.TrustPeerFromSession(c, "", name)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("%s %s\n", trustedMarker, rec.NodeID)
+	return nil
 }
 
 // compactMarkerArg 显示名压成单字段（空白折叠为 _;PAIR-REQUEST 单行协议按

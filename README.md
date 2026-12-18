@@ -111,6 +111,8 @@ make smoke                          # 冒烟:注册/公告/解析/信令/直传�
 
 **豁免四 R1 体验小包（2026-12-16 拍板）**：p2pc-web 二维码（口令/配对码/浏览器直下链接，前端本地生成）；p2pc-web LAN 轻接入（`--addr` 非回环 + 手机扫码一次性登录）；p2pc CLI `--exclude`/`--exclude-file`、`--stdin`/`--name`、`--rename`/`--overwrite`、`--stdout`（仅单文件）；详见 [docs/PRODUCT.md](./docs/PRODUCT.md)。以上均不改 wire。
 
+**Layer B P1 呈现面 R2（2026-12-18）**：p2pc-web「我的设备」页（设备表可信/已撤销状态、撤销/移除、最近审计）；发送/接收勾选「传输成功后信任此设备」完成双方持久信任（PAKE 会话密钥 HKDF 派生链路密钥）；勾选后二维码携带设备配对 payload（口令 + 本机短 ID，对方粘贴/扫码进「我要接收」自动识别并勾选信任）；opt-in 近场发现（默认关，局域网 presence 广播/监听独立 UDP 41028，零口令/码材料、不自动连接）。详见 docs/LAYERB-P1-TRUST-PRESTUDY.md 实现注记；不改 wire。
+
 非目标：内容 DHT 去中心化、离线传输、文件中转存储。
 
 ## 网页模式（p2pc-web）
@@ -120,6 +122,12 @@ make smoke                          # 冒烟:注册/公告/解析/信令/直传�
 安全：启动生成随机令牌，但**日志/URL 不打印长期令牌**——启动输出只有不含凭据的界面地址 + 60 秒有效、用后即焚的一次性配对码；浏览器用配对码换 HttpOnly/SameSite=Strict 会话 Cookie（长期令牌也可经 `--token-file` 在页面的登录表单中输入）。回环部署校验 Host 头防 DNS rebinding；上传流式落临时目录（保留原始文件名给对端），传输完即清理。六平台二进制随 Release 发布（资产名 `p2pc-web-<triple>`）。
 
 **LAN 轻接入（R1.2，豁免四）**：默认仍只监听 `127.0.0.1`。要让同局域网手机/平板用浏览器接入，显式以 `p2pc-web --addr 0.0.0.0:12348 --token-file ~/.p2pcweb-token`（或 `--addr <本机局域网IP>:12348`）启动；桌面页面右上角「手机接入」会铸造一枚 60 秒有效、用后即焚的一次性登录码并显示二维码，手机扫码即打开本页（换 12 小时 HttpOnly 会话 Cookie）。配合「浏览器直下」二维码，手机可直接下载分享文件。**非回环监听仅限可信局域网使用**：令牌/一次性登录码/会话仍是唯一门禁（服务端不校验 Host 的部署形态不变），页面响应带 `Referrer-Policy: no-referrer`；启动日志会列出可用的局域网基址（不含凭据）。
+
+**我的设备 / 设备配对 / 近场发现（R2，Layer B P1 呈现面）**：
+- **可信设备列表**：页面「我的设备」页读取设备表 `~/.fcb-p2p/devices.json`（与 `p2pc devices` 同一份；`PB_P2P_DEVICES_FILE` 可覆盖）：显示已信任/已撤销、短 ID+校验位、完整 node_id（可复制）、链接密钥标记、时间与撤销原因；支持撤销（落墓碑并清空链路密钥、写审计）与移除（撤销墓碑重新配对前置）；损坏设备表 fail-closed 并给可读错误。下方可展开最近 20 条 `audit.log` 审计事件。
+- **信任此设备（双方持久信任）**：发送/接收时勾选「传输成功后信任此设备」，子进程成功后把经 PAKE 身份核对的对端 node_id + 会话密钥 HKDF 派生的长期链路密钥写入设备表（双方都勾选并完成一次传输才共享同一链路密钥）；网页弹出 `trusted` 事件提示。撤销后该设备新会话在配对门直接拒。
+- **设备配对二维码**：勾选信任后点「二维码」，编码 `p2pc-pair:v1?code=<口令>&trust=1&sid=<本机短ID>`；对端用「我要接收」粘贴/扫码内容即自动识别口令并勾选信任（短 ID 用于双方屏显核对），完成传输后双方互为可信设备。
+- **近场发现（opt-in，默认关）**：在「我的设备」页显式开启后才在局域网广播 `fcb-beacon-v1 kind=presence`（`value="-"`、`tcp_port=0`，**零口令/码材料**；独立 UDP 端口 41028，不占用配对窗口 41027），并监听同端口公告展示「附近设备」（可信/已撤销/未登记徽标、来源 IP、最近时间）。只展示，不自动连接/信任/接受；关闭即停发停听清空；开关随本机配置持久化（缺省 `presence:false`，配置键不写即旧行为逐字不变）。
 
 ### 分发面（p2pc 随包渠道）
 
@@ -159,7 +167,7 @@ make smoke                          # 冒烟:注册/公告/解析/信令/直传�
 | `PB_P2P_METRICS_STRICT` | `false` | true=未配置管理口令时 `/metrics` 直接 404（公共部署加固） |
 | `PB_P2P_LOG_LEVEL` | `info` | 日志级别 debug / info / warn / error（三端共用：p2pd `log.level`、p2pc/p2pc-web `--log-level` 缺省；非法值启动即拒） |
 | `PB_P2P_CODE` | — | p2pc 客户端(v0.6.2 起):`p2pc recv -` 从 env 读取口令,argv 不留码,防同机 ps 可见 |
-| `PB_P2P_DEVICES_FILE` | — | p2pc 客户端(P1):持久设备表路径（缺省随 `--key` 目录 `devices.json`；0600 原子写） |
+| `PB_P2P_DEVICES_FILE` | — | p2pc / p2pc-web 客户端(P1/R2):持久设备表路径（缺省随 `--key` 目录 `devices.json`；0600 原子写） |
 | `PB_P2P_DIRECT_FAST_PUNCH_BUDGET` | `1.5s` | p2pc 直传:快打洞预算(直连尝试多久后回退中继) |
 | `PB_P2P_DIRECT_PUNCH_BUDGET` | `4s` | p2pc 直传:长打洞兜底预算(回退路径里「无中继可用」时的直连尝试时长) |
 | `PB_P2P_DIRECT_RELAY_PROBE_TIMEOUT` | `2s` | p2pc 直传:中继可达性探测超时(探测窗口多长算中继不可用) |

@@ -144,3 +144,15 @@ resolve 的 id 交叉核对（client.go:904）是身份口径，LAN 路径必须
 - **「registry 优先」的分辨点**：可达但 miss（敲错码）保持今日快速报错，
   兜底只在**不可达**时触发（`anyRegistryReachable` 一次探测分辨）——
   由 `TestReceiveWrongCodeFailsFastOnLiveRegistry` 钉住。
+
+## 11. R2 扩展：opt-in 近场 presence（2026-12-18，默认关）
+
+- **定位**：仅 `p2pc-web`「我的设备」页显式开启后生效（配置 `presence: true`，默认 `false`）：周期广播
+  `kind=presence` 并监听附近开启的 p2pc-web，用于展示「附近设备」；不参与配对、不自动连接/信任/接受。
+- **零码材料**：`value="-"` 恒不含口令/码派生值（§3 分层不变）；仅携带 node_id（公钥）/nonce/instance。
+- **独立端口 41028**（`beacon.DefaultPresencePort`）：常驻 presence 监听与配对窗口 41027 分离，避免同机
+  p2pc-web 常驻监听挡住传输子进程的 LAN 配对兜底（`lanDialPeer` 需绑 41027）。
+- **`tcp_port=0`**：presence 无拨入监听，解析器仅对 `kind=presence` 放行 `tcp_port=0`；`kind=blind` 仍强制
+  1..65535（敲码方要拨入亮码方临时 TCP 端口）。
+- **节奏/留存**：presence 广播 10s 一发；监听端按 35s TTL 过期清理；关闭开关即停发停听并清空快照。
+- **默认不变**：未开启时零监听、零发包，配对 beacon 行为逐字不变。

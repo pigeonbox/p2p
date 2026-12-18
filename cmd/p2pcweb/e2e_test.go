@@ -55,6 +55,8 @@ func TestMain(m *testing.M) {
 				o.logLevel = strings.TrimPrefix(b, "--log-level=")
 			case b == "--no-punch":
 				o.noPunch = true
+			case b == "--trust":
+				o.trust = true
 			}
 		}
 		// 口令走 env（父进程 Manager 的硬化通道：argv 不留码）

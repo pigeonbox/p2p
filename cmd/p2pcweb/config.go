@@ -19,6 +19,9 @@ type Config struct {
 	ServerURL string `json:"server_url"`  // 文件柜地址（浏览器打开用；投递到柜的目标）
 	Registry  string `json:"registry"`    // 直传注册中心地址
 	BoxAPIKey string `json:"box_api_key"` // 文件柜 API Key（投递到柜；经 X-API-Key 调 /share/file/）
+	// Presence opt-in 近场发现（R2；默认关）：开启后局域网广播/监听
+	// kind=presence（零码材料），仅用于「我的设备」页附近列表，不自动连接。
+	Presence bool `json:"presence"`
 }
 
 func configPath() (string, error) {

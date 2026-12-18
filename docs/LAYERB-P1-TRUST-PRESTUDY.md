@@ -155,8 +155,23 @@
 - 测试：设备表往返/墓碑/损坏 fail-closed/并发 TOCTOU/审计/链路密钥对称性；撤销 gate 单测与端到端拒绝；
   `--trust` 双方链路密钥一致；守护退避重连+续租+审计、撤销心跳反映。
 
-**未在本切片（留待后续）**：R2 设备列表 UI / QR 设备配对 / opt-in Near presence；P2 wire v6 同步协议
-（见 `docs/WIRE-V6-SYNC-DESIGN-DRAFT.md`）；daemon 活跃同步会话接入与「活跃连接撤销即断」；安全评审
-外部签核；nas 随包/列车发版前置（#517）。
+**2026-12-18 R2 呈现面补齐（仍不改 v5 wire、默认 opt-in）**：
+- `cmd/p2pcweb/devices.go`：`GET /api/devices`（设备表视图，不含 link_key 原文；附本机短 ID、近场快照、最近
+  20 条审计）、`POST /api/devices/revoke` / `remove`（撤销墓碑/移除 + 审计）、`POST /api/presence`（开关持久化
+  到 p2pc-web 配置，默认关）；设备表损坏 fail-closed 返回可读 500。
+- `cmd/p2pcweb/presence.go`：opt-in 近场 presence 服务——开启后 `beacon.KindPresence` 公告（`value="-"`、
+  `tcp_port=0`，零码材料）每 10s 广播并监听同端口，记录 node_id/IP/最近时间（TTL 35s），仅展示不自动连接；
+  专用 UDP 端口 41028（避免占用配对窗口 41027 挡住 LAN 配对兜底）；关闭即停并清空；缺省零监听/零发包。
+- 设备配对/信任：p2pc-web 传输勾选「信任此设备」→ 子进程 `--trust` → `client.TrustPeerFromSession`
+  （与 CLI 共用：LastPeer + 设备表 + audit）；回流 `P2PCWEB-TRUSTED` 标记 → `trusted` 事件。配对二维码 payload
+  `p2pc-pair:v1?code=<口令>&trust=1&sid=<短ID>`；接收框粘贴/扫码自动拆出 code 并勾选信任（短 ID 供屏显核对）。
+- 页面：「我的设备」tab（设备列表/状态徽标/复制 ID/撤销/移除/附近设备/审计折叠）；「设备直传」信任复选框；
+  QR 弹层勾选信任时编码配对 payload 并说明；前端 DOM 全部 textContent 构造防注入。
+- 测试：beacon presence `tcp_port=0` 边界、presence 服务发现/忽略自身/非法 ID/TTL/停止幂等、设备 API
+  CRUD/审计/损坏 fail-closed/presence 开关持久化、信任 e2e（双方设备表 + 链路密钥一致 + trusted 事件）、
+  client LocalNodeID/TrustPeerFromSession、页面接线断言。
+
+**未在本切片（留待后续）**：P2 wire v6 同步协议（见 `docs/WIRE-V6-SYNC-DESIGN-DRAFT.md`）；daemon 活跃同步
+会话接入与「活跃连接撤销即断」；安全评审外部签核；nas 随包/列车发版前置（#517）。
 
 *预研稿完。P1 kickoff 后本稿转为正式设计并走安全评审；在此之前不开实现代码。*

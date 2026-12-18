@@ -26,10 +26,15 @@ const (
 	Magic = "fcb-beacon-v1"
 	// DefaultPort 缺省 UDP 监听/广播端口（可配 PB_P2P_BEACON_PORT）。
 	DefaultPort = 41027
+	// DefaultPresencePort 近场 presence（opt-in）专用 UDP 端口：与配对窗口
+	// 监听端口分离，避免常驻 presence 监听占用 41027 挡住 LAN 配对兜底
+	// （p2pc-web 常驻服务与传输子进程同机并行）。
+	DefaultPresencePort = 41028
 
 	// KindBlind 12 位口令流：value = Blind(code)。
 	KindBlind = "blind"
-	// KindPresence 4 位配对码流：value 恒 "-"（零码材料）。
+	// KindPresence 无码材料公告：value 恒 "-"；既用于 4 位配对码流，
+	// 也用于 opt-in 近场 presence（后者 tcp_port=0，无拨入监听）。
 	KindPresence = "presence"
 )
 
@@ -79,7 +84,12 @@ func ParseLine(line []byte) (Announce, error) {
 	if a.Kind != KindBlind && a.Kind != KindPresence {
 		return a, fmt.Errorf("beacon: kind %q 非法", a.Kind)
 	}
-	if _, err := fmt.Sscanf(f[4], "%d", &a.TCPPort); err != nil || a.TCPPort < 1 || a.TCPPort > 65535 {
+	if _, err := fmt.Sscanf(f[4], "%d", &a.TCPPort); err != nil || a.TCPPort < 0 || a.TCPPort > 65535 {
+		return a, fmt.Errorf("beacon: tcp_port %q 非法", f[4])
+	}
+	// kind=presence 可携带 tcp_port=0（opt-in 近场 presence 无拨入监听）；
+	// kind=blind 必须带真实临时监听端口（敲码方要拨入）。
+	if a.Kind == KindBlind && a.TCPPort == 0 {
 		return a, fmt.Errorf("beacon: tcp_port %q 非法", f[4])
 	}
 	a.Nonce, a.Instance = f[5], f[6]

@@ -189,6 +189,29 @@
     .share-ttl.hot { color: var(--err); }
     .share-empty { text-align: center; color: var(--faint); font-size: 12px; padding: 14px 0 6px; }
 
+    /* ── R2 我的设备 / 近场 presence ── */
+    .chk { display: flex; align-items: flex-start; font-size: 12px; color: var(--muted); line-height: 1.6; cursor: pointer; }
+    .chk input { width: auto; flex: none; margin: 3px 8px 0 0; padding: 0; }
+    .trust-row { margin: 0 0 12px; padding: 8px 10px; background: var(--log-bg); border-radius: 8px; }
+    .sec-title { font-size: 12px; font-weight: 600; color: var(--muted); margin: 14px 0 6px; letter-spacing: .3px; }
+    .dev-list { border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
+    .dev-item { padding: 10px 12px; border-bottom: 1px dashed var(--border); font-size: 13px; }
+    .dev-item:last-child { border-bottom: 0; }
+    .dev-top { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; }
+    .dev-name { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 220px; }
+    .dev-id { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 11px; color: var(--muted); }
+    .dev-meta { font-size: 11px; color: var(--muted); margin-top: 5px; line-height: 1.65; word-break: break-all; }
+    .dev-actions { display: flex; gap: 6px; margin-left: auto; flex-wrap: wrap; }
+    .badge { font-size: 11px; padding: 2px 7px; border-radius: 999px; border: 1px solid var(--border); color: var(--muted); white-space: nowrap; }
+    .badge.ok { color: var(--ok); border-color: rgba(26,156,92,.4); background: rgba(26,156,92,.08); }
+    .badge.bad { color: var(--err); border-color: rgba(214,69,69,.4); background: rgba(214,69,69,.08); }
+    .dev-empty { text-align: center; color: var(--faint); font-size: 12px; padding: 14px 0; }
+    .presence-box { margin: 10px 0 4px; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px; }
+    .audit-list { margin-top: 8px; max-height: 180px; overflow-y: auto; border: 1px solid var(--border); border-radius: 8px; }
+    .audit-item { padding: 6px 10px; border-bottom: 1px dashed var(--border); font-size: 11px; color: var(--muted); line-height: 1.55; word-break: break-all; }
+    .audit-item:last-child { border-bottom: 0; }
+    .audit-ev { color: var(--text); font-family: ui-monospace, Menlo, Consolas, monospace; }
+
     .foot { text-align: center; font-size: 12px; color: var(--faint); margin-top: 14px; }
     .foot .mono { color: var(--muted); }
 
@@ -240,6 +263,7 @@
       <button class="tab on" data-tab="p2p" role="tab">设备直传<span class="bdg" id="bdg-p2p"></span></button>
       <button class="tab" data-tab="share" role="tab">浏览器直下</button>
       <button class="tab" data-tab="cab" role="tab">文件柜</button>
+      <button class="tab" data-tab="devices" role="tab">我的设备</button>
     </nav>
 
     <section class="card">
@@ -249,6 +273,10 @@
           <button class="on" data-mode="send">我要发送</button>
           <button data-mode="recv">我要接收</button>
         </div>
+        <label class="chk trust-row" id="trust-row" title="双方都勾选并完成一次传输后，对端写入设备表并共享 PAKE 派生的长期链路密钥">
+          <input type="checkbox" id="trust-peer" />
+          <span>传输成功后信任此设备（双方都勾选并完成一次传输即完成设备配对）</span>
+        </label>
 
         <div id="pane-send">
           <div class="drop" id="drop-send" tabindex="0" role="button" aria-label="选择要发送的文件">
@@ -341,6 +369,39 @@
         </div>
         <div class="err" id="cab-err"></div>
         <p class="mini" style="margin: 8px 2px 0;">地址与 API Key 修改后自动保存到本机；配置后，接收完成的文件可一键投递到文件柜换取取件码。</p>
+      </div>
+
+      <!-- ══════ 我的设备（R2：可信设备列表 / 近场 presence / 审计） ══════ -->
+      <div id="tab-devices" class="pane hide">
+        <div class="hrow">
+          <div class="grow">
+            <div style="font-size:14px;font-weight:600">我的设备</div>
+            <div class="mini" id="dev-self">本机身份读取中…</div>
+          </div>
+          <button class="btn sm ghost" id="dev-refresh">刷新</button>
+        </div>
+        <p class="mini" style="margin:8px 0 0;">在「设备直传」勾选「传输成功后信任此设备」，双方完成一次传输后设备会出现在这里。撤销后新会话立即被拒；重新配对需先移除记录。</p>
+
+        <div class="presence-box">
+          <label class="chk">
+            <input type="checkbox" id="presence-toggle" />
+            <span><b>开启近场发现</b>（局域网 presence，默认关）</span>
+          </label>
+          <p class="mini" style="margin:6px 0 0;">开启后仅在同一局域网广播本机 node_id 并发现附近开启的 p2pc-web；<b>不广播口令/码材料、不自动连接/接受</b>。</p>
+          <div class="err" id="presence-err"></div>
+          <div id="nearby-wrap" class="hide">
+            <div class="sec-title">附近设备</div>
+            <div id="nearby-list" class="dev-list"></div>
+          </div>
+        </div>
+
+        <div class="sec-title">已登记设备</div>
+        <div class="err" id="dev-err"></div>
+        <div id="devices-list" class="dev-list"></div>
+        <details class="settings" id="audit-box">
+          <summary>最近审计事件</summary>
+          <div id="audit-list" class="audit-list"></div>
+        </details>
       </div>
     </section>
 
@@ -500,9 +561,45 @@
     document.addEventListener('keydown', e => {
       if (e.key === 'Escape' && !$('qr-modal').classList.contains('hide')) { e.preventDefault(); hideQR(); }
     });
-    $('qr-code').onclick = () => {
+    // R2 设备配对二维码：勾选「信任此设备」时 payload 含口令 + 本机短 ID + trust=1；
+    // 对端扫码/粘贴进「我要接收」即自动识别口令并勾选信任（双方完成后互为可信设备）。
+    function selfShortID() { return (st.short_id || '').toUpperCase(); }
+    function pairQRText(code) {
+      if (!($('trust-peer') && $('trust-peer').checked)) return code;
+      const q = ['code=' + encodeURIComponent(code), 'trust=1'];
+      if (selfShortID()) q.push('sid=' + encodeURIComponent(selfShortID()));
+      return 'p2pc-pair:v1?' + q.join('&');
+    }
+    function parsePairPayload(raw) {
+      const t = (raw || '').trim();
+      const m = /^p2pc-pair:v1\?(.*)$/i.exec(t);
+      if (!m) return null;
+      try {
+        const qs = m[1].split(/\s/)[0];
+        const q = new URLSearchParams(qs);
+        const code = (q.get('code') || '').trim().toUpperCase();
+        if (!code || !/^[0-9A-Z-]{4,14}$/.test(code)) return null;
+        return { code: code, shortId: (q.get('sid') || '').trim().toUpperCase(), trust: q.get('trust') === '1' };
+      } catch (_) { return null; }
+    }
+    $('qr-code').onclick = async () => {
       if (!curCode) return;
-      showQR(curCode.length === 4 ? '配对码二维码' : '口令二维码', curCode, '用另一台设备扫码读取');
+      const trustQR = $('trust-peer') && $('trust-peer').checked;
+      if (trustQR) {
+        try {
+          const s2 = await (await fetch(api('state'), { headers: auth() })).json();
+          if (s2.short_id) st.short_id = s2.short_id;
+        } catch (_) {}
+      }
+      const text = pairQRText(curCode);
+      const kind = curCode.length === 4 ? '配对码' : '口令';
+      if (trustQR) {
+        const sid = selfShortID();
+        showQR('设备配对二维码', text,
+          '含' + kind + (sid ? '与本机短 ID ' + sid : '') + '；对端粘贴/扫码入「我要接收」自动勾选信任，双方完成传输后互为可信设备');
+      } else {
+        showQR(kind + '二维码', text, '用另一台设备扫码读取');
+      }
     };
     // R1.2 LAN 轻接入：已登录页面铸造一次性登录码 → 手机扫码经局域网打开本页
     $('lan-login').onclick = async () => {
@@ -541,10 +638,11 @@
     function switchTab(name) {
       curTab = name;
       document.querySelectorAll('.tab').forEach(b => b.classList.toggle('on', b.dataset.tab === name));
-      for (const n of ['p2p', 'share', 'cab']) {
+      for (const n of ['p2p', 'share', 'cab', 'devices']) {
         $('tab-' + n).classList.toggle('hide', n !== name);
       }
       if (name === 'share') refreshShares();
+      if (name === 'devices') refreshDevices();
     }
     document.querySelectorAll('#mode-seg button').forEach(b => {
       b.onclick = () => switchMode(b.dataset.mode);
@@ -607,6 +705,11 @@
       else if (p.type === 'pair_state') onPairState(p.line);
       else if (p.type === 'progress') onProgress(p.got, p.total);
       else if (p.type === 'log') { appendLog(p.line); deriveStage(p.line); }
+      else if (p.type === 'trusted') {
+        toast('已信任设备 ' + (p.short_id || p.from || ''));
+        appendLog('✓ 已信任设备 ' + (p.short_id || p.from || ''));
+        if (curTab === 'devices') refreshDevices();
+      }
       else if (p.type === 'exit') finish(p);
       else if (p.type === 'state') { if (!p.busy && active()) resetAll(); }
     }
@@ -678,6 +781,7 @@
     // ── 实时区 UI ──
     function enterLive() {
       $('mode-seg').classList.add('hide');
+      $('trust-row').classList.add('hide');
       $('pane-send').classList.add('hide');
       $('pane-recv').classList.add('hide');
       $('live').classList.remove('hide');
@@ -797,6 +901,7 @@
       $('pair-card').classList.add('hide');
       $('bdg-p2p').classList.remove('show');
       $('mode-seg').classList.remove('hide');
+      $('trust-row').classList.remove('hide');
       const m = document.querySelector('#mode-seg button.on');
       switchMode(m ? m.dataset.mode : 'send');
     }
@@ -844,6 +949,10 @@
       return '';
     }
 
+    // trustFlag 传输是否勾选「信任此设备」（R2 设备配对）。
+    function trustFlag() { return ($('trust-peer') && $('trust-peer').checked) ? '&trust=1' : ''; }
+    function trustChecked() { return !!($('trust-peer') && $('trust-peer').checked); }
+
     function startSend(files) {
       if (active()) return;
       const registry = regRequired();
@@ -860,7 +969,7 @@
       for (const f of files) fd.append('file', f, f.name);
       const xhr = new XMLHttpRequest();
       xhrUp = xhr;
-      xhr.open('POST', api((pairMode ? 'pair/send' : 'send') + '?registry=' + encodeURIComponent(registry)));
+      xhr.open('POST', api((pairMode ? 'pair/send' : 'send') + '?registry=' + encodeURIComponent(registry) + trustFlag()));
       xhr.setRequestHeader('X-P2PCWEB', T);
       // 本机回环上传通常极快;大文件时给出读取进度
       xhr.upload.onprogress = e => {
@@ -910,6 +1019,13 @@
 
     // ── 接收流 ──
     $('p2p-code').addEventListener('input', function () {
+      const p = parsePairPayload(this.value);
+      if (p) {
+        this.value = p.code;
+        if (p.trust) $('trust-peer').checked = true;
+        toast('已识别设备配对二维码' + (p.shortId ? '（对方短 ID ' + p.shortId + '）' : ''));
+        return;
+      }
       this.value = this.value.toUpperCase().replace(/[^0-9A-Z-]/g, '').slice(0, 14);
     });
     $('p2p-code').addEventListener('keydown', e => { if (e.key === 'Enter') $('recv').click(); });
@@ -925,7 +1041,7 @@
       $('live-hint').textContent = '正在生成配对码…';
       $('live-hint').style.display = 'block';
       try {
-        await postJSON('pair/recv?registry=' + encodeURIComponent(registry), {});
+        await postJSON('pair/recv?registry=' + encodeURIComponent(registry) + trustFlag(), {});
       } catch (e) {
         resetAll();
         toast('发起失败: ' + (e.message || e));
@@ -942,7 +1058,7 @@
       role = 'recv';
       enterLive();
       try {
-        await postJSON('recv', { code: code, registry: registry });
+        await postJSON('recv', { code: code, registry: registry, trust: trustChecked() });
         curCode = code;
         setPhase('waiting');
       } catch (e) {
@@ -981,6 +1097,7 @@
         $('p2p-err').textContent = '传输异常退出（' + (p.err || ('code ' + p.exit)) + '）';
         $('logbox').open = true;
       }
+      if (curTab === 'devices') refreshDevices();
     }
 
     // ── 投递到柜 ──
@@ -1151,6 +1268,195 @@
     setInterval(tickTTL, 1000);
     refreshShares();
     setInterval(() => { if (curTab === 'share') refreshShares(); }, 15000);
+
+    // ── 我的设备（R2：设备表 / 撤销 / 审计 / opt-in 近场 presence）──
+    function fmtShortTime(iso) {
+      if (!iso) return '';
+      const d = new Date(iso);
+      if (isNaN(d.getTime())) return iso;
+      const pad = n => (n < 10 ? '0' + n : '' + n);
+      return (d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+    }
+    function makeBadge(text, cls) {
+      const b = document.createElement('span');
+      b.className = 'badge' + (cls ? ' ' + cls : '');
+      b.textContent = text;
+      return b;
+    }
+    function devButton(text, cls, fn) {
+      const b = document.createElement('button');
+      b.className = 'btn sm ' + (cls || 'ghost');
+      b.textContent = text;
+      b.onclick = fn;
+      return b;
+    }
+    function devMetaLine(text) {
+      const d = document.createElement('div');
+      d.className = 'dev-meta';
+      d.textContent = text;
+      return d;
+    }
+    function renderNearby(data) {
+      const wrap = $('nearby-wrap'), list = $('nearby-list');
+      const pres = data.presence || {};
+      $('presence-toggle').checked = !!pres.enabled;
+      st.presence_enabled = !!pres.enabled;
+      if (!pres.enabled) { wrap.classList.add('hide'); list.textContent = ''; return; }
+      wrap.classList.remove('hide');
+      list.textContent = '';
+      const items = pres.nearby || [];
+      if (!items.length) {
+        const empty = document.createElement('div');
+        empty.className = 'dev-empty';
+        empty.textContent = '未发现附近开启近场发现的设备';
+        list.appendChild(empty);
+        return;
+      }
+      for (const pr of items) {
+        const row = document.createElement('div');
+        row.className = 'dev-item';
+        const top = document.createElement('div');
+        top.className = 'dev-top';
+        const name = document.createElement('span');
+        name.className = 'dev-name';
+        name.textContent = pr.name || pr.short_id || '未知设备';
+        top.appendChild(name);
+        if (pr.short_id) {
+          const sid = document.createElement('span');
+          sid.className = 'dev-id';
+          sid.textContent = pr.short_id;
+          top.appendChild(sid);
+        }
+        if (pr.trusted) top.appendChild(makeBadge('已信任', 'ok'));
+        else if (pr.state === 'revoked') top.appendChild(makeBadge('已撤销', 'bad'));
+        else top.appendChild(makeBadge('未登记'));
+        row.appendChild(top);
+        row.appendChild(devMetaLine('近场可见 · ' + (pr.ip ? pr.ip + ' · ' : '') + '最近 ' + fmtShortTime(pr.last_seen)));
+        list.appendChild(row);
+      }
+    }
+    function renderDevices(data) {
+      const self = data.short_id || '';
+      $('dev-self').textContent = self
+        ? ('本机短 ID ' + self + (data.node_id ? ' · ' + data.node_id : ''))
+        : '本机身份尚未生成（首次直传时自动创建）';
+      const list = $('devices-list');
+      list.textContent = '';
+      const items = data.devices || [];
+      if (!items.length) {
+        const empty = document.createElement('div');
+        empty.className = 'dev-empty';
+        empty.textContent = '暂无已信任设备 —— 传输时勾选「传输成功后信任此设备」即可登记';
+        list.appendChild(empty);
+      } else {
+        for (const dv of items) {
+          const row = document.createElement('div');
+          row.className = 'dev-item';
+          const top = document.createElement('div');
+          top.className = 'dev-top';
+          const name = document.createElement('span');
+          name.className = 'dev-name';
+          name.textContent = dv.name || dv.short_id || '未知设备';
+          top.appendChild(name);
+          const sid = document.createElement('span');
+          sid.className = 'dev-id';
+          sid.textContent = dv.short_id || '';
+          top.appendChild(sid);
+          if (dv.state === 'trusted') top.appendChild(makeBadge('已信任', 'ok'));
+          else if (dv.state === 'revoked') top.appendChild(makeBadge('已撤销', 'bad'));
+          else top.appendChild(makeBadge(dv.state || '未知'));
+          if (dv.has_link_key) top.appendChild(makeBadge('链路密钥 ✓'));
+
+          const actions = document.createElement('span');
+          actions.className = 'dev-actions';
+          actions.appendChild(devButton('复制 ID', 'ghost', () => copyText(dv.node_id, '完整 node_id 已复制')));
+          if (dv.state === 'trusted') {
+            actions.appendChild(devButton('撤销', 'ghost', async () => {
+              const reason = prompt('撤销原因（可选；撤销后该设备新会话立即被拒，需先移除才能重新配对）', '');
+              if (reason === null) return;
+              try {
+                await postJSON('devices/revoke', { node_id: dv.node_id, reason: reason });
+                toast('已撤销设备 ' + (dv.short_id || ''));
+                refreshDevices();
+              } catch (e) { $('dev-err').textContent = '撤销失败: ' + (e.message || e); }
+            }));
+          } else {
+            actions.appendChild(devButton('移除', 'ghost', async () => {
+              if (!confirm('移除设备记录 ' + (dv.short_id || '') + '？移除后该设备可重新配对。')) return;
+              try {
+                await postJSON('devices/remove', { node_id: dv.node_id });
+                toast('已移除设备记录 ' + (dv.short_id || ''));
+                refreshDevices();
+              } catch (e) { $('dev-err').textContent = '移除失败: ' + (e.message || e); }
+            }));
+          }
+          top.appendChild(actions);
+          row.appendChild(top);
+
+          const meta = [];
+          meta.push(dv.node_id);
+          if (dv.trusted_at) meta.push('信任于 ' + fmtShortTime(dv.trusted_at));
+          if (dv.revoked_at) meta.push('撤销于 ' + fmtShortTime(dv.revoked_at));
+          if (dv.revoke_reason) meta.push('原因: ' + dv.revoke_reason);
+          if (dv.last_seen) meta.push('最近 ' + fmtShortTime(dv.last_seen));
+          row.appendChild(devMetaLine(meta.join(' · ')));
+          list.appendChild(row);
+        }
+      }
+
+      const auditBox = $('audit-list');
+      auditBox.textContent = '';
+      const audit = data.audit || [];
+      if (!audit.length) {
+        const empty = document.createElement('div');
+        empty.className = 'dev-empty';
+        empty.textContent = '暂无审计事件';
+        auditBox.appendChild(empty);
+      } else {
+        for (const ev of audit.slice().reverse()) {
+          const item = document.createElement('div');
+          item.className = 'audit-item';
+          const t = document.createElement('span');
+          t.className = 'audit-ev';
+          t.textContent = ev.event || '?';
+          item.appendChild(t);
+          item.appendChild(document.createTextNode(' · ' + fmtShortTime(ev.time) +
+            (ev.node_id ? ' · ' + ev.node_id.slice(0, 12) + '…' : '') +
+            (ev.detail ? ' · ' + ev.detail : '')));
+          auditBox.appendChild(item);
+        }
+      }
+      renderNearby(data);
+    }
+    async function refreshDevices() {
+      $('dev-err').textContent = '';
+      try {
+        const r = await fetch(api('devices'), { headers: auth() });
+        const data = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(data.error || ('HTTP ' + r.status));
+        renderDevices(data);
+      } catch (e) {
+        $('dev-err').textContent = '设备表读取失败: ' + (e.message || e);
+        $('devices-list').textContent = '';
+      }
+    }
+    $('dev-refresh').onclick = refreshDevices;
+    $('presence-toggle').onchange = async function () {
+      const want = this.checked;
+      $('presence-err').textContent = '';
+      try {
+        const pr = await postJSON('presence', { enabled: want });
+        st.presence_enabled = !!pr.enabled;
+        toast(want ? '已开启近场发现' : '已关闭近场发现');
+        refreshDevices();
+      } catch (e) {
+        this.checked = !want;
+        $('presence-err').textContent = e.message || '切换近场发现失败';
+      }
+    };
+    setInterval(() => {
+      if (curTab === 'devices' && !document.hidden && st.presence_enabled) refreshDevices();
+    }, 5000);
 
     // ── 设置自动保存（文件柜地址 + 注册中心一起持久化）──
     let saveTimer = null;
