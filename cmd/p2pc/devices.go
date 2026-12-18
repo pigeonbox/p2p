@@ -29,25 +29,9 @@ func trustPeerAfterSuccess(c *client.Client, opt *client.Options, enabled bool, 
 	if !enabled {
 		return nil
 	}
-	nodeID, linkKey, ok := c.LastPeer()
-	if !ok {
-		return fmt.Errorf("--trust: 未取得对端身份（会话未经过 PAKE 身份核对）")
-	}
-	path := effectiveDevicesPath(opt)
-	st, err := client.OpenDeviceStore(path)
+	rec, err := client.TrustPeerFromSession(c, effectiveDevicesPath(opt), name)
 	if err != nil {
-		return fmt.Errorf("--trust: 打开设备表: %w", err)
-	}
-	rec, err := st.Trust(nodeID, name, linkKey[:])
-	if err != nil {
-		return fmt.Errorf("--trust: 记录设备信任: %w", err)
-	}
-	if err := client.AppendAudit(client.DefaultAuditLogPath(path), client.AuditEvent{
-		Event:  "device_trusted",
-		NodeID: rec.NodeID,
-		Detail: "short_id=" + client.ShortNodeID(rec.NodeID),
-	}); err != nil {
-		return fmt.Errorf("--trust: 写审计: %w", err)
+		return fmt.Errorf("--trust: %w", err)
 	}
 	if jsonOut {
 		emitEvent("trust", map[string]any{

@@ -52,6 +52,36 @@ func TestQRCodeAssetServedUnderAuth(t *testing.T) {
 	}
 }
 
+// TestIndexWiresDevicesR2 R2 呈现面接线：我的设备页、信任复选框、配对二维码
+// payload（口令 + 短 ID）、近场 presence 开关与设备 API 调用都在。
+func TestIndexWiresDevicesR2(t *testing.T) {
+	b, err := webFS.ReadFile("web/index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	html := string(b)
+	for _, want := range []string{
+		`data-tab="devices"`,
+		`id="tab-devices"`,
+		`id="devices-list"`,
+		`id="trust-peer"`,
+		`id="presence-toggle"`,
+		`id="nearby-list"`,
+		`id="audit-list"`,
+		"function refreshDevices(",
+		"function parsePairPayload(",
+		"p2pc-pair:v1?",
+		"devices/revoke",
+		"devices/remove",
+		"postJSON('presence'",
+		"function pairQRText(",
+	} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("index.html 缺少 R2 接线 %q", want)
+		}
+	}
+}
+
 // TestIndexWiresQR 页面接线：外部脚本、二维码弹层、口令/配对码与浏览器直下
 // 二维码入口都在（纯前端，零服务端协议改动）。
 func TestIndexWiresQR(t *testing.T) {

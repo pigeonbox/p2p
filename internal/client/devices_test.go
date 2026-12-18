@@ -137,6 +137,59 @@ func TestSanitizeDeviceFieldsTruncateRunes(t *testing.T) {
 	}
 }
 
+func TestLocalNodeIDHelpers(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "node.key")
+	if id, ok := ReadLocalNodeID(path); ok || id != "" {
+		t.Fatalf("密钥不存在时 ReadLocalNodeID 应返回空: got=%q ok=%v", id, ok)
+	}
+	id1, err := LocalNodeID(path)
+	if err != nil {
+		t.Fatalf("LocalNodeID: %v", err)
+	}
+	id2, ok := ReadLocalNodeID(path)
+	if !ok || id1 != id2 {
+		t.Fatalf("LocalNodeID/ReadLocalNodeID 不一致: %q vs %q ok=%v", id1, id2, ok)
+	}
+	if !IsValidNodeID(id1) || IsValidNodeID("deadbeef") || IsValidNodeID(strings.Repeat("g", 64)) {
+		t.Fatal("IsValidNodeID 判据异常")
+	}
+}
+
+func TestTrustPeerFromSession(t *testing.T) {
+	dir := t.TempDir()
+	devPath := filepath.Join(dir, "devices.json")
+	c, err := New(Options{Registry: "http://127.0.0.1:1", NodeKeyPath: filepath.Join(dir, "node.key"), DevicesPath: devPath, Quiet: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := TrustPeerFromSession(c, "", "x"); err == nil {
+		t.Fatal("无 LastPeer 时应报错")
+	}
+	peer := testNodeID("peer-trust")
+	session := bytes.Repeat([]byte{9}, 32)
+	c.recordPeer(peer, session)
+	rec, err := TrustPeerFromSession(c, "", "对端")
+	if err != nil {
+		t.Fatalf("TrustPeerFromSession: %v", err)
+	}
+	st, err := OpenDeviceStore(devPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, ok := st.Get(peer)
+	if !ok || got.State != DeviceStateTrusted || got.Name != "对端" || got.LinkKey == "" || rec.NodeID != peer {
+		t.Fatalf("设备表记录异常: ok=%v got=%+v rec=%+v", ok, got, rec)
+	}
+	wantLK := DeriveDeviceLinkKey(session, c.id.id, peer)
+	if got.LinkKey != hex.EncodeToString(wantLK[:]) {
+		t.Fatal("链路密钥未按 PAKE 会话派生")
+	}
+	raw, _ := os.ReadFile(DefaultAuditLogPath(devPath))
+	if !strings.Contains(string(raw), `"event":"device_trusted"`) {
+		t.Fatalf("缺少 device_trusted 审计: %s", raw)
+	}
+}
+
 func TestDeviceStoreCorruptFailClosed(t *testing.T) {
 	dir := t.TempDir()
 	bad := filepath.Join(dir, "bad.json")

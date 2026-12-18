@@ -100,6 +100,11 @@ func isValidNodeIDHex(s string) bool {
 	return true
 }
 
+// IsValidNodeID 校验外部输入（LAN beacon/HTTP）的 node_id 形态：64 位 hex。
+func IsValidNodeID(s string) bool {
+	return isValidNodeIDHex(strings.ToLower(strings.TrimSpace(s)))
+}
+
 func normalizeNodeID(s string) (string, error) {
 	s = strings.ToLower(strings.TrimSpace(s))
 	if !isValidNodeIDHex(s) {
@@ -391,6 +396,38 @@ func DeriveDeviceLinkKey(session []byte, selfNodeID, peerNodeID string) [32]byte
 		a, b = b, a
 	}
 	return wire.DeriveKey(session, "device-link/v1:"+a+":"+b)
+}
+
+// TrustPeerFromSession 把当前会话经身份核对的对端（PAKE 会话密钥 HKDF
+// 派生的长期链路密钥）记入设备表并写 device_trusted 审计。
+// 仅在会话成功后调用；devicesPath 为空时用 Client 自身设备表路径。
+func TrustPeerFromSession(c *Client, devicesPath, name string) (DeviceRecord, error) {
+	if c == nil {
+		return DeviceRecord{}, fmt.Errorf("客户端为空")
+	}
+	nodeID, linkKey, ok := c.LastPeer()
+	if !ok {
+		return DeviceRecord{}, fmt.Errorf("未取得对端身份（会话未经过 PAKE 身份核对）")
+	}
+	if strings.TrimSpace(devicesPath) == "" {
+		devicesPath = c.opt.DevicesPath
+	}
+	st, err := OpenDeviceStore(devicesPath)
+	if err != nil {
+		return DeviceRecord{}, fmt.Errorf("打开设备表: %w", err)
+	}
+	rec, err := st.Trust(nodeID, name, linkKey[:])
+	if err != nil {
+		return DeviceRecord{}, fmt.Errorf("记录设备信任: %w", err)
+	}
+	if err := AppendAudit(DefaultAuditLogPath(devicesPath), AuditEvent{
+		Event:  "device_trusted",
+		NodeID: rec.NodeID,
+		Detail: "short_id=" + ShortNodeID(rec.NodeID),
+	}); err != nil {
+		return DeviceRecord{}, fmt.Errorf("写审计: %w", err)
+	}
+	return rec, nil
 }
 
 // LastPeer 返回本次会话经身份核对的对端 node_id 与长期链路密钥

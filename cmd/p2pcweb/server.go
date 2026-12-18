@@ -46,6 +46,12 @@ type Server struct {
 	shares    *shareTable
 	pairs     *pairStore    // 一次性配对码（p2p#58；可多次铸造供 LAN 登录二维码）
 	sessions  *sessionStore // 配对/令牌换来的会话 Cookie（p2p#58）
+
+	// R2 呈现面（Layer B P1）：设备表路径/本机密钥路径（空=走 client 缺省；
+	// 测试注入 temp 路径）/ 可选近场 presence 服务。
+	devicesPath string
+	nodeKeyPath string
+	presence    *presenceService
 }
 
 const (
@@ -444,6 +450,10 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/api/cancel", s.guard(s.handleCancel))
 	mux.HandleFunc("/api/events", s.guard(s.handleEvents))
 	mux.HandleFunc("POST /api/share", s.guard(s.handleShare))
+	mux.HandleFunc("GET /api/devices", s.guard(s.handleDevicesList))
+	mux.HandleFunc("POST /api/devices/revoke", s.guard(s.handleDevicesRevoke))
+	mux.HandleFunc("POST /api/devices/remove", s.guard(s.handleDevicesRemove))
+	mux.HandleFunc("POST /api/presence", s.guard(s.handlePresence))
 	mux.HandleFunc("GET /api/shares", s.guard(s.handleShareList))
 	mux.HandleFunc("POST /api/share/cancel", s.guard(s.handleShareCancel))
 	mux.HandleFunc("POST /api/deliver", s.guard(s.handleDeliver))
@@ -601,17 +611,23 @@ func (s *Server) handleState(w http.ResponseWriter, _ *http.Request) {
 	if lanURLs == nil {
 		lanURLs = []string{}
 	}
+	shortID := ""
+	if id, ok := client.ReadLocalNodeID(s.nodeKeyPath); ok {
+		shortID = client.ShortNodeID(id)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"busy":        s.mgr.Busy(),
-		"role":        s.mgr.Role(),
-		"code":        s.mgr.Code(),
-		"server_url":  cfg.ServerURL,
-		"registry":    cfg.Registry,
-		"has_box_key": cfg.BoxAPIKey != "",
-		"out_dir":     s.outDir,
-		"version":     version.Version,
-		"max_upload":  s.maxUpload,
-		"lan_urls":    lanURLs,
+		"busy":             s.mgr.Busy(),
+		"role":             s.mgr.Role(),
+		"code":             s.mgr.Code(),
+		"server_url":       cfg.ServerURL,
+		"registry":         cfg.Registry,
+		"has_box_key":      cfg.BoxAPIKey != "",
+		"out_dir":          s.outDir,
+		"version":          version.Version,
+		"max_upload":       s.maxUpload,
+		"lan_urls":         lanURLs,
+		"short_id":         shortID,
+		"presence_enabled": s.presence != nil && s.presence.Enabled(),
 	})
 }
 
@@ -678,7 +694,8 @@ func (s *Server) handleSend(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, "口令生成失败: "+err.Error())
 		return
 	}
-	if err := s.mgr.Start("send", registry, code, dest, "", s.relay, s.noPunch, cleanup); err != nil {
+	trust := r.URL.Query().Get("trust") == "1"
+	if err := s.mgr.Start("send", registry, code, dest, "", s.relay, s.noPunch, trust, cleanup); err != nil {
 		cleanup()
 		writeErr(w, http.StatusConflict, err.Error())
 		return
@@ -794,7 +811,8 @@ func (s *Server) handlePairSend(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if err := s.mgr.Start("send-pair", registry, "", dest, "", s.relay, s.noPunch, cleanup); err != nil {
+	trust := r.URL.Query().Get("trust") == "1"
+	if err := s.mgr.Start("send-pair", registry, "", dest, "", s.relay, s.noPunch, trust, cleanup); err != nil {
 		cleanup()
 		writeErr(w, http.StatusConflict, err.Error())
 		return
@@ -818,7 +836,8 @@ func (s *Server) handlePairRecv(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, ErrBusy.Error())
 		return
 	}
-	if err := s.mgr.Start("recv-pair-creator", registry, "", "", s.outDir, s.relay, s.noPunch, nil); err != nil {
+	trust := r.URL.Query().Get("trust") == "1"
+	if err := s.mgr.Start("recv-pair-creator", registry, "", "", s.outDir, s.relay, s.noPunch, trust, nil); err != nil {
 		writeErr(w, http.StatusConflict, err.Error())
 		return
 	}
@@ -844,7 +863,11 @@ func (s *Server) handlePairApprove(w http.ResponseWriter, r *http.Request) {
 // multipartPart 已移除（直接用 *multipart.Part）。
 
 func (s *Server) handleRecv(w http.ResponseWriter, r *http.Request) {
-	var in struct{ Code, Registry string }
+	var in struct {
+		Code     string `json:"code"`
+		Registry string `json:"registry"`
+		Trust    bool   `json:"trust"`
+	}
 	if err := json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&in); err != nil {
 		writeErr(w, http.StatusBadRequest, "请求体非法")
 		return
@@ -869,7 +892,7 @@ func (s *Server) handleRecv(w http.ResponseWriter, r *http.Request) {
 	if client.IsPairingCode(code) {
 		kind = "recv-pair"
 	}
-	if err := s.mgr.Start(kind, registry, code, "", s.outDir, s.relay, s.noPunch, nil); err != nil {
+	if err := s.mgr.Start(kind, registry, code, "", s.outDir, s.relay, s.noPunch, in.Trust, nil); err != nil {
 		writeErr(w, http.StatusConflict, err.Error())
 		return
 	}

@@ -21,7 +21,7 @@ func TestChildArgvHasNoSecret(t *testing.T) {
 	const secret = "ABCD-1234-WXYZ"
 	m := NewManager()
 	// 注册中心指向不可达端口：子进程会快速失败退出（本用例只关心 argv/env）
-	err := m.Start("recv", "http://127.0.0.1:1", secret, "", t.TempDir(), "", true, nil)
+	err := m.Start("recv", "http://127.0.0.1:1", secret, "", t.TempDir(), "", true, false, nil)
 	if err != nil {
 		t.Fatalf("启动子进程: %v", err)
 	}

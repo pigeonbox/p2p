@@ -41,6 +41,36 @@ func TestEncodeParseRoundTrip(t *testing.T) {
 	}
 }
 
+// TestPresenceZeroPortAllowed presence（opt-in 近场发现）无拨入监听，
+// tcp_port=0 合法；blind 流仍须真实临时端口（防敲码方拨 0 恒失败）。
+func TestPresenceZeroPortAllowed(t *testing.T) {
+	a := Announce{NodeID: strings.Repeat("a", 64), Kind: KindPresence, Value: "-", TCPPort: 0, Nonce: NewNonce(), Instance: NewInstance()}
+	got, err := ParseLine(Encode(a))
+	if err != nil {
+		t.Fatalf("presence tcp_port=0 应接受: %v", err)
+	}
+	if got.Kind != KindPresence || got.Value != "-" || got.TCPPort != 0 {
+		t.Fatalf("presence 解析漂移: %+v", got)
+	}
+	// blind 流 tcp_port=0 仍拒（保持原契约）
+	bad := a
+	bad.Kind = KindBlind
+	bad.Value = Blind("ABCD-1234-WXYZ")
+	if _, err := ParseLine(Encode(bad)); err == nil {
+		t.Fatal("blind tcp_port=0 应拒")
+	}
+	// 越界端口仍拒
+	over := a
+	over.TCPPort = 65536
+	if _, err := ParseLine(Encode(over)); err == nil {
+		t.Fatal("presence tcp_port=65536 应拒")
+	}
+	neg := []byte(Magic + " abcd presence - -1 n i\n")
+	if _, err := ParseLine(neg); err == nil {
+		t.Fatal("presence 负端口应拒")
+	}
+}
+
 // TestParseRejectsGarbage 垃圾包逐类拒（LAN 上任何主机都能发）。
 func TestParseRejectsGarbage(t *testing.T) {
 	a := testAnnounce()
