@@ -48,7 +48,9 @@
 
 **2026-12-18 P1 呈现面 R2 落地（用户「继续演进」授权；仍不改 v5 wire、默认 opt-in）**：p2pc-web 新增「我的设备」页（设备表列表/撤销/移除/最近审计，设备表损坏 fail-closed）；发送/接收支持「传输成功后信任此设备」（子进程 `--trust` → 双方设备表写入 PAKE 派生链路密钥 + `trusted` 事件）；勾选信任后的二维码携带 `p2pc-pair:v1?code=…&trust=1&sid=…`（口令+本机短 ID，对端粘贴/扫码进「我要接收」自动识别并勾选信任）；「我的设备」页 opt-in 近场发现（默认关，独立 UDP 41028 广播/监听 `kind=presence`、`value="-"`、`tcp_port=0` 零码材料，仅展示附近设备，不自动连接/信任/接受；开关持久化 `presence:false`）。**仍待**：P2 wire v6 同步本体、活跃会话撤销推送、安全评审外部签核、#517 收口后随包/发车编排。
 
-**2026-12-19 P2-A wire v6 + 文本/剪贴板小消息（用户「你来继续弄」授权；破坏性协议升级）**：`protoVersion` 5→6（严格等值延续，v5/v4 端在协商层可读拒绝）；新增 `wire.MsgText`(12)/`MsgTextAck`(13) 与同步子协议消息类型（20–25，预留待同步本体）；`p2pc send --text` / `p2pc recv` 文本会话（≤64KiB UTF-8、kind text/clipboard、展示名消毒；接收门缺省人工确认，--yes/--json/--stdout 自动接受；终端展示 `EscapeTextForDisplay` 控制字符转义；**绝不自动写系统剪贴板**）；`--json` 增 `text` 事件；连接建立后首个控制帧分流 manifest/text（文件传输状态机不变）。**仍待**：P2 同步索引交换本体（MsgSync*）、活跃会话撤销推送、安全评审外部签核、车队 v6 切换追踪/随包编排。
+**2026-12-19 P2-A wire v6 + 文本/剪贴板小消息（用户「你来继续弄」授权；破坏性协议升级）**：`protoVersion` 5→6（严格等值延续，v5/v4 端在协商层可读拒绝）；新增 `wire.MsgText`(12)/`MsgTextAck`(13) 与同步子协议消息类型（20–25）；`p2pc send --text` / `p2pc recv` 文本会话（≤64KiB UTF-8、kind text/clipboard、展示名消毒；接收门缺省人工确认，--yes/--json/--stdout 自动接受；终端展示 `EscapeTextForDisplay` 控制字符转义；**绝不自动写系统剪贴板**）；`--json` 增 `text` 事件；连接建立后首个控制帧分流 manifest/text（文件传输状态机不变）。**仍待**：活跃会话撤销推送、安全评审外部签核、车队 v6 切换追踪/随包编排（hub#559）。
+
+**2026-12-19 P2-B 同步索引交换引擎（用户「继续你来搞吧」授权）**：`internal/client/sync_index.go` + `sync_protocol.go` 落地同步子协议 v0（`MsgSync*` 20–25）：`FolderIndex` JSON 索引（`sync/<folder_id>.json`，version 1，0600 原子写，损坏 fail-closed，条目 name/size/mtime_ms/deleted/seq，本地 Upsert/Delete/Rename/PutBatch、`applyFull`/`applyUpdate` 严格校验）；`RunSyncSession` 双向索引交换（Hello sv=1 + 预期 peer node_id 校验、Config 双向、发起者全量/增量/空操作推送 → 对端应用确认 → 反向推送 → 确认；512KiB 分片不破 1MB 帧；10 万条/64MiB 限额；非空异 index_id 可读拒绝；中途错误 drain 防半双工互阻塞；每步 `CheckPeer` 信任/撤销复查）；测试覆盖随机条目全量→增量→反向收敛、1 万条目多分片、超限/异 index_id/非法条目负对照与 TOCTOU 门。**仍待**：CLI/daemon 同步接线与扫描器、P3 块交换、P4 版本向量/冲突、P5 网页同步面板、安全评审与 hub#559 随包。
 
 联邦（名录/信箱/口令联邦路由）**不在冻结范围内**，继续随 PigeonBox 产品迭代。
 
