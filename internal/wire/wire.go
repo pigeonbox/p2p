@@ -51,6 +51,20 @@ const (
 	MsgHash     byte = 9  // 发→收(控制流)：JSON {id,sha256}——hash_after 模式的补发全量校验
 	MsgFileAck  byte = 10 // 收→发(控制流)：JSON {id,ok,message}——单文件回执
 	MsgSwap     byte = 11 // 发→收(控制流)：空负载——文件边界换源标记(先通后优直连升级)
+
+	// v6 文本/剪贴板小消息（R3，Layer B P2；不自动写剪贴板）
+	MsgText    byte = 12 // 任一方→对端：JSON {id,kind,name?,text}（≤64KiB UTF-8）
+	MsgTextAck byte = 13 // 对端→发起方：JSON {id,ok,message?}
+
+	// v6 同步子协议 v0 消息（Layer B P2 同步本体；类型号按预研草案预留，
+	// 载荷/状态机随同步实现接入，帧格式与密码学不变）
+	MsgSyncHello       byte = 20 // 双向：JSON {sv,node_id,folders[],client?}
+	MsgSyncConfig      byte = 21 // 双向：JSON {folder_id,label?,index_id,max_seq}
+	MsgSyncIndex       byte = 22 // 双向：JSON {folder_id,index_id,seq_to,entries[],more}
+	MsgSyncIndexUpdate byte = 23 // 双向：JSON {folder_id,index_id,base_seq,seq_to,entries[],more}
+	MsgSyncNeedFull    byte = 24 // 双向：JSON {folder_id,reason}
+	MsgSyncError       byte = 25 // 双向：JSON {folder_id?,code,message}
+	// 26-31 预留给 P3 块交换（不在 v6 首批实现）。
 )
 
 // MaxMessageSize 单条消息明文上限(v4 提升至 1MB:压缩模式 256KB 明文批量

@@ -86,7 +86,7 @@ func usage() {
                   [--key PATH] [--no-punch] [--quiet] [--json]
                   [--invite-to NODE_ID] [--invite-note 附言] [--invite-name 显示名]
                   [--exclude 子串,...] [--exclude-file 相对路径,...]
-                  [--stdin [--name 文件名]] [--trust]
+                  [--stdin [--name 文件名]] [--text 文本 [--name 展示名]] [--trust]
                   [--pair] [--yes] [--log-level 级别]   配对码模式(亮四位定时码)
   p2pc recv <口令|配对码> [--registry URL] [--out DIR] [--yes] [--json]
                   [--relay HOST:PORT] [--key PATH] [--no-punch] [--quiet]
@@ -128,6 +128,10 @@ func usage() {
                (如 node_modules,.git) ;--exclude-file 逗号分隔相对路径精确匹配
   --stdin      send 从标准输入读内容为文件(配合 --name,缺省 stdin.bin;与位置
                路径互斥) ;recv --stdout 把收到的单文件原样写到标准输出(不落盘)
+  --text       send 发送文本/剪贴板小消息(wire v6,≤64KiB UTF-8;与文件路径/
+               --stdin/--pair/--invite-to 互斥;可配 --name 展示名)。接收方
+               recv 缺省人工确认(y/N),--yes/--json/--stdout 自动接受;文本
+               只在终端转义展示,--stdout 原样输出——绝不自动写入系统剪贴板
   --rename     recv 同名文件已存在时另存 name (1).ext(不覆盖);--overwrite 显式
                点名缺省覆盖行为(两者互斥)
   --trust      send/recv 会话成功后把对端 node_id 记入持久设备表（双方都加
@@ -202,16 +206,45 @@ func send(args []string) {
 	exclude := fs.String("exclude", "", "发送侧排除：逗号分隔子串（大小写不敏感，匹配相对路径）")
 	excludeFile := fs.String("exclude-file", "", "发送侧精确排除：逗号分隔相对路径")
 	stdinFlag := fs.Bool("stdin", false, "从标准输入读取内容作为文件发送（配合 --name；与位置路径互斥）")
-	stdinName := fs.String("name", "", "配合 --stdin 的文件名（缺省 stdin.bin，仅单层文件名）")
+	textFlag := fs.String("text", "", "发送文本/剪贴板小消息（wire v6，≤64KiB UTF-8；与文件路径/--stdin/--pair/--invite-to 互斥）")
+	stdinName := fs.String("name", "", "配合 --stdin 的文件名，或配合 --text 的展示名")
 	trust := fs.Bool("trust", false, "成功后把对端记入持久设备表（双方都加 --trust 才能共享长期链路密钥）")
 	if err := parseArgs(fs.FlagSet, args); err != nil {
 		os.Exit(2)
 	}
+	textSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "text" {
+			textSet = true
+		}
+	})
 	jsonOut = *jsonFlag
 	opt.SendExclude = splitCSVList(*exclude)
 	opt.SendExcludeFiles = splitCSVList(*excludeFile)
-	if !*stdinFlag && strings.TrimSpace(*stdinName) != "" {
-		fmt.Fprintln(os.Stderr, "✗ --name 仅配合 --stdin 使用")
+	if textSet {
+		if strings.TrimSpace(*textFlag) == "" {
+			fmt.Fprintln(os.Stderr, "✗ --text 不能为空")
+			os.Exit(2)
+		}
+		if *stdinFlag {
+			fmt.Fprintln(os.Stderr, "✗ --text 与 --stdin 互斥")
+			os.Exit(2)
+		}
+		if *pairMode {
+			fmt.Fprintln(os.Stderr, "✗ --text 暂不支持 --pair（请用普通口令会话接收文本）")
+			os.Exit(2)
+		}
+		if strings.TrimSpace(*inviteTo) != "" {
+			fmt.Fprintln(os.Stderr, "✗ --text 与 --invite-to 不兼容")
+			os.Exit(2)
+		}
+		if fs.NArg() > 0 {
+			fmt.Fprintln(os.Stderr, "✗ --text 与位置路径参数互斥")
+			os.Exit(2)
+		}
+	}
+	if !*stdinFlag && !textSet && strings.TrimSpace(*stdinName) != "" {
+		fmt.Fprintln(os.Stderr, "✗ --name 仅配合 --stdin 或 --text 使用")
 		os.Exit(2)
 	}
 	// 配对码模式与密封邀请语义互斥:邀请依附口令路径,配对模式由对方输码
@@ -221,29 +254,31 @@ func send(args []string) {
 		os.Exit(2)
 	}
 	var paths []string
-	if *stdinFlag {
-		if fs.NArg() > 0 {
-			fmt.Fprintln(os.Stderr, "✗ --stdin 与位置路径参数互斥")
-			os.Exit(2)
+	if !textSet {
+		if *stdinFlag {
+			if fs.NArg() > 0 {
+				fmt.Fprintln(os.Stderr, "✗ --stdin 与位置路径参数互斥")
+				os.Exit(2)
+			}
+			path, cleanup, serr := spoolStdinReader(os.Stdin, *stdinName)
+			if serr != nil {
+				failJSON(serr)
+			}
+			exitCleanup = cleanup
+			paths = []string{path}
+		} else {
+			if fs.NArg() < 1 {
+				fmt.Fprintln(os.Stderr, "✗ 缺少文件/目录参数")
+				os.Exit(2)
+			}
+			paths = fs.Args()
 		}
-		path, cleanup, serr := spoolStdinReader(os.Stdin, *stdinName)
-		if serr != nil {
-			failJSON(serr)
-		}
-		exitCleanup = cleanup
-		paths = []string{path}
-	} else {
-		if fs.NArg() < 1 {
-			fmt.Fprintln(os.Stderr, "✗ 缺少文件/目录参数")
-			os.Exit(2)
-		}
-		paths = fs.Args()
-	}
-	for _, p := range paths {
-		if _, err := os.Stat(p); err != nil {
-			fmt.Fprintf(os.Stderr, "✗ 路径不可用: %s\n", p)
-			runExitCleanup()
-			os.Exit(1)
+		for _, p := range paths {
+			if _, err := os.Stat(p); err != nil {
+				fmt.Fprintf(os.Stderr, "✗ 路径不可用: %s\n", p)
+				runExitCleanup()
+				os.Exit(1)
+			}
 		}
 	}
 
@@ -254,6 +289,34 @@ func send(args []string) {
 	c, err := client.New(*opt)
 	if err != nil {
 		failJSON(err)
+	}
+
+	// 文本/剪贴板小消息（wire v6）：普通口令会话；对端接受后才算送达。
+	if textSet {
+		code = strings.ToUpper(code)
+		if code == "" {
+			if code, err = client.GenerateCode(); err != nil {
+				failJSON(err)
+			}
+		}
+		if jsonOut {
+			emitEvent("code", map[string]any{"code": code})
+		} else {
+			printCode(code)
+		}
+		if _, err := c.SendText(*textFlag, client.TextKindText, *stdinName, code); err != nil {
+			failJSON(err)
+		}
+		if terr := trustPeerAfterSuccess(c, opt, *trust, ""); terr != nil {
+			failJSON(terr)
+		}
+		clearUIProgress()
+		if jsonOut {
+			emitEvent("done", map[string]any{"kind": "text"})
+		} else {
+			fmt.Println("\n✓ 文本已送达（对方已接受）")
+		}
+		return
 	}
 
 	// 配对码模式:亮码→接受门→兑换→传输,全部在 SendPaired 内编排
@@ -442,6 +505,33 @@ func receive(args []string) {
 	if jsonOut || *stdoutFlag {
 		*yes = true // JSON/字节流不可被交互提示污染
 	}
+	// 文本消息接受门（wire v6）：--yes/--json/--stdout 自动接受；否则终端
+	// 人工确认（缺省 N）。只回调展示，绝不自动写入系统剪贴板。
+	var gotText *client.TextMessage
+	opt.AcceptText = func(m client.TextMessage) (bool, string) {
+		if *yes {
+			gotText = &m
+			return true, ""
+		}
+		label := "文本"
+		if m.Kind == client.TextKindClipboard {
+			label = "剪贴板"
+		}
+		name := ""
+		if m.Name != "" {
+			name = "「" + client.EscapeTextForDisplay(m.Name) + "」"
+		}
+		fmt.Printf("\n对方发送%s消息%s（%d 字节）:\n%s\n接受? [y/N] ",
+			label, name, len(m.Text), client.EscapeTextForDisplay(m.Text))
+		var ans string
+		_, _ = fmt.Scanln(&ans)
+		ans = strings.ToLower(strings.TrimSpace(ans))
+		if ans == "y" || ans == "yes" {
+			gotText = &m
+			return true, ""
+		}
+		return false, "接收方拒绝"
+	}
 	// --stdout：先收到临时目录，成功后原样写到 stdout（不污染当前目录）
 	if *stdoutFlag {
 		tmp, terr := os.MkdirTemp("", "p2pc-stdout-")
@@ -470,7 +560,7 @@ func receive(args []string) {
 				failJSON(terr)
 			}
 		}
-		finishRecvOut(files, perr, *stdoutFlag)
+		finishRecvMaybeText(files, gotText, perr, *stdoutFlag)
 		return
 	}
 
@@ -494,7 +584,7 @@ func receive(args []string) {
 			if terr := trustPeerAfterSuccess(c, opt, *trust, ""); terr != nil {
 				failJSON(terr)
 			}
-			finishRecvOut(files, nil, *stdoutFlag)
+			finishRecvMaybeText(files, gotText, nil, *stdoutFlag)
 			return
 		}
 		if !errors.Is(perr, client.ErrPairUnknown) || *pairForce {
@@ -515,7 +605,7 @@ func receive(args []string) {
 			failJSON(terr)
 		}
 	}
-	finishRecvOut(files, err, *stdoutFlag)
+	finishRecvMaybeText(files, gotText, err, *stdoutFlag)
 }
 
 // directoryCmd 在线名录:JSON 输出 discoverable 节点列表。
@@ -797,6 +887,39 @@ func finishRecv(files []string, err error) {
 			fmt.Println("  " + f)
 		}
 	}
+}
+
+// finishRecvMaybeText 文本消息/文件接收统一收尾：收到文本时按模式展示
+// （终端控制字符转义；--stdout 原样输出；--json 发 text 事件后补 done）。
+func finishRecvMaybeText(files []string, text *client.TextMessage, err error, toStdout bool) {
+	if err != nil || text == nil {
+		finishRecvOut(files, err, toStdout)
+		return
+	}
+	m := *text
+	clearUIProgress()
+	if toStdout {
+		if _, werr := io.WriteString(os.Stdout, m.Text); werr != nil {
+			fail(fmt.Errorf("写标准输出: %w", werr))
+		}
+		runExitCleanup()
+		return
+	}
+	if jsonOut {
+		emitEvent("text", map[string]any{"kind": m.Kind, "name": m.Name, "text": m.Text})
+		finishRecv(nil, nil)
+		return
+	}
+	label := "文本"
+	if m.Kind == client.TextKindClipboard {
+		label = "剪贴板"
+	}
+	if m.Name != "" {
+		fmt.Printf("\n✓ 收到%s消息「%s」(%d 字节):\n%s\n", label, client.EscapeTextForDisplay(m.Name), len(m.Text), client.EscapeTextForDisplay(m.Text))
+	} else {
+		fmt.Printf("\n✓ 收到%s消息(%d 字节):\n%s\n", label, len(m.Text), client.EscapeTextForDisplay(m.Text))
+	}
+	fmt.Println("（未自动写入系统剪贴板；需要时请手动复制）")
 }
 
 // parseArgs 位置无关的 flag 解析:Go flag 包遇首个非 flag 参数即停,

@@ -702,22 +702,40 @@ func awaitSwappedCarrier(getX srcGetter, old *xport) (*xport, error) {
 // recvAll 接收主流程(v5:manifest 可能分片)。choose 非 nil 时由调用方
 // 决定接受哪些文件(部分接受)。rp 为可选本地接收策略（缺省零值=现状覆盖）。
 func recvAll(getX srcGetter, dir string, choose func(mf manifestMsg) []manifestEntry, progress func(got, total int64), rp ...recvPolicy) ([]string, error) {
+	x := getX()
+	msgType, body, err := x.ctrl.ReadMsgWithDeadline(ctrlWaitBudget)
+	if err != nil {
+		return nil, fmt.Errorf("manifest 接收: %w", err)
+	}
+	return recvAllAfterFirst(x, getX, dir, choose, progress, msgType, body, rp...)
+}
+
+// recvAllAfterFirst 接收主流程（wire v6 起首帧由 postGateRecv 统一读取后
+// 分流 manifest/text；本函数接收已读出的首帧断片与初始承载，其余分片继续
+// 从控制流读；换源仍经 getX 等待新承载）。
+func recvAllAfterFirst(x *xport, getX srcGetter, dir string, choose func(mf manifestMsg) []manifestEntry, progress func(got, total int64), firstType byte, firstBody []byte, rp ...recvPolicy) ([]string, error) {
 	var rpol recvPolicy
 	if len(rp) > 0 {
 		rpol = rp[0]
 	}
-	x := getX()
 	// 读到 more=false 为止。单片时循环体只跑一次,与 v4 行为一致;条目
 	// 逐片累积后再统一验(跨片重复 ID 也在同一 seen 表里查得出)。
 	// 累积上限在环内就地判——不让对端用无尽分片把内存拖爆。
 	var mf manifestMsg
 	for part := 0; ; part++ {
-		// 控制面有界读（2026-12-11）：manifest 必在有限时间内回；此前
-		// 纯 io.ReadFull ⇒ 对端走岔承载路径时永久阻塞（实测整包 -race
-		// 7 次有 2 次挂死 4 分钟超时）。超时映射回既有文案，调用方语义不变。
-		msgType, body, err := x.ctrl.ReadMsgWithDeadline(ctrlWaitBudget)
-		if err != nil {
-			return nil, fmt.Errorf("manifest 接收: %w", err)
+		var msgType byte
+		var body []byte
+		if part == 0 {
+			msgType, body = firstType, firstBody
+		} else {
+			// 控制面有界读（2026-12-11）：manifest 必在有限时间内回；此前
+			// 纯 io.ReadFull ⇒ 对端走岔承载路径时永久阻塞（实测整包 -race
+			// 7 次有 2 次挂死 4 分钟超时）。超时映射回既有文案，调用方语义不变。
+			var err error
+			msgType, body, err = x.ctrl.ReadMsgWithDeadline(ctrlWaitBudget)
+			if err != nil {
+				return nil, fmt.Errorf("manifest 接收: %w", err)
+			}
 		}
 		if msgType != wire.MsgManifest {
 			return nil, fmt.Errorf("期望 manifest 帧,得到 type=%d", msgType)

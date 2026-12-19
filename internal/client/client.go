@@ -63,6 +63,9 @@ type Options struct {
 	// ChooseFiles 接收侧逐文件授权回调(nil=全部接受)。CLI 交互提示/
 	// --yes 由上层实现后注入;网页/子进程模式传 nil。
 	ChooseFiles func(mf manifestMsg) []manifestEntry
+	// AcceptText 接收侧文本/剪贴板消息接受门（wire v6；nil=拒绝——缺省不
+	// 自动接受文本，也不自动写系统剪贴板）。返回 (是否接受, 拒绝原因)。
+	AcceptText func(msg TextMessage) (bool, string)
 	// DevicesPath 持久设备表路径（Layer B P1；空=随 NodeKeyPath 同目录
 	// devices.json，env PB_P2P_DEVICES_FILE 优先）。仅用于撤销校验/信任记录。
 	DevicesPath string
@@ -1457,7 +1460,18 @@ func (c *Client) postGateRecv(ch *channel, session []byte, code, dir, regBase st
 	defer func() { sw.finish(false) }()
 	c.log.Info("传输通道建立", "via", via)
 
-	out, err := recvAll(sw.get, dir, c.opt.ChooseFiles, c.progress(), recvPolicy{Rename: c.opt.RecvRename})
+	// wire v6：连接建立后首个控制帧决定会话类型（文件 manifest 或文本消息）。
+	firstType, firstBody, err := x.ctrl.ReadMsgWithDeadline(ctrlWaitBudget)
+	if err != nil {
+		return nil, fmt.Errorf("首个控制帧接收: %w", err)
+	}
+	if firstType == wire.MsgText {
+		if err := c.handleTextMessage(x.ctrl, firstBody); err != nil {
+			return nil, err
+		}
+		return []string{}, nil
+	}
+	out, err := recvAllAfterFirst(x, sw.get, dir, c.opt.ChooseFiles, c.progress(), firstType, firstBody, recvPolicy{Rename: c.opt.RecvRename})
 	if err != nil {
 		return out, err
 	}

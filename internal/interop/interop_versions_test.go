@@ -49,37 +49,36 @@ func negotiateOnce(t *testing.T, peerFrame string) (own []byte, err error) {
 	}
 }
 
-// TestInteropSameVersion 同版必通 + 本端出帧形态锁。
+// TestInteropSameVersion 同版必通 + 本端出帧形态锁（wire v6）。
 func TestInteropSameVersion(t *testing.T) {
 	t.Run("同版通过", func(t *testing.T) {
-		own, err := negotiateOnce(t, `{"proto":5}`)
+		own, err := negotiateOnce(t, `{"proto":6}`)
 		if err != nil {
 			t.Fatalf("同版应通过: %v", err)
 		}
-		// 形态锁：v5 严格等值 ⇒ 只出 proto 一个字段。
-		if string(own) != `{"proto":5}` {
+		// 形态锁：v6 严格等值 ⇒ 只出 proto 一个字段。
+		if string(own) != `{"proto":6}` {
 			t.Fatalf("本端出帧形态漂移: got %s", own)
 		}
 		var f struct {
 			Proto int `json:"proto"`
 		}
-		if err := json.Unmarshal(own, &f); err != nil || f.Proto != 5 {
-			t.Fatalf("本端出帧 proto 必须 == 5: %s（解析 err=%v）", own, err)
+		if err := json.Unmarshal(own, &f); err != nil || f.Proto != 6 {
+			t.Fatalf("本端出帧 proto 必须 == 6: %s（解析 err=%v）", own, err)
 		}
 	})
 
 	t.Run("对端带 floor 的旧形态按 proto 判同异", func(t *testing.T) {
 		// floor 是被忽略的未知字段：proto 同版即通过（它不构成协商输入）。
-		if _, err := negotiateOnce(t, `{"proto":5,"floor":4}`); err != nil {
+		if _, err := negotiateOnce(t, `{"proto":6,"floor":5}`); err != nil {
 			t.Fatalf("同版(忽略 floor)应通过: %v", err)
 		}
 	})
 }
 
-// TestInteropOlderPeerRejected 存量 v4 端必须被可读拒绝——这是 7.0 硬切断
-// 的验收：存量 fleet（NAS/desktop 钉版 v4）与 v5 端不再互操作，且错误必须
-// 指向升级（协议协商层错误，不是 AEAD 解密那种密码学报错），并同步返回
-// 不挂死（5s 限时在 negotiateOnce 内）。
+// TestInteropOlderPeerRejected 上一版/存量对端必须被可读拒绝：v6 端拒 v5/v4/v3，
+// 错误必须指向升级（协议协商层错误，不是 AEAD 解密那种密码学报错），并同步
+// 返回不挂死（5s 限时在 negotiateOnce 内）。
 func TestInteropOlderPeerRejected(t *testing.T) {
 	cases := []struct {
 		name  string
@@ -87,6 +86,8 @@ func TestInteropOlderPeerRejected(t *testing.T) {
 		ver   string // 对端版本点名片段（无协商帧形态为空）
 		want  string // 可读错误必含片段
 	}{
+		{"v5 上一版(等值代)", `{"proto":5}`, "对端 v5", "传输协议版本不兼容"},
+		{"v5 上一版(floor 代)", `{"proto":5,"floor":5}`, "对端 v5", "传输协议版本不兼容"},
 		{"v4 存量端(等值代)", `{"proto":4}`, "对端 v4", "传输协议版本不兼容"},
 		{"v4 存量端(floor 代)", `{"proto":4,"floor":4}`, "对端 v4", "传输协议版本不兼容"},
 		{"v3 过旧", `{"proto":3}`, "对端 v3", "传输协议版本不兼容"},
@@ -115,7 +116,7 @@ func TestInteropOlderPeerRejected(t *testing.T) {
 // TestInteropNewerPeerRejected 更高版本对端同样拒：本端不做降级、也不冒充
 // 能讲更高版本——负对照，防止「区间协商」以任何形式被加回来。
 func TestInteropNewerPeerRejected(t *testing.T) {
-	for _, frame := range []string{`{"proto":6}`, `{"proto":6,"floor":5}`, `{"proto":7}`} {
+	for _, frame := range []string{`{"proto":7}`, `{"proto":7,"floor":6}`, `{"proto":8}`} {
 		_, err := negotiateOnce(t, frame)
 		if err == nil {
 			t.Fatalf("更高版本对端应被拒绝却放行: %s", frame)

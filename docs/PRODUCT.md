@@ -48,6 +48,8 @@
 
 **2026-12-18 P1 呈现面 R2 落地（用户「继续演进」授权；仍不改 v5 wire、默认 opt-in）**：p2pc-web 新增「我的设备」页（设备表列表/撤销/移除/最近审计，设备表损坏 fail-closed）；发送/接收支持「传输成功后信任此设备」（子进程 `--trust` → 双方设备表写入 PAKE 派生链路密钥 + `trusted` 事件）；勾选信任后的二维码携带 `p2pc-pair:v1?code=…&trust=1&sid=…`（口令+本机短 ID，对端粘贴/扫码进「我要接收」自动识别并勾选信任）；「我的设备」页 opt-in 近场发现（默认关，独立 UDP 41028 广播/监听 `kind=presence`、`value="-"`、`tcp_port=0` 零码材料，仅展示附近设备，不自动连接/信任/接受；开关持久化 `presence:false`）。**仍待**：P2 wire v6 同步本体、活跃会话撤销推送、安全评审外部签核、#517 收口后随包/发车编排。
 
+**2026-12-19 P2-A wire v6 + 文本/剪贴板小消息（用户「你来继续弄」授权；破坏性协议升级）**：`protoVersion` 5→6（严格等值延续，v5/v4 端在协商层可读拒绝）；新增 `wire.MsgText`(12)/`MsgTextAck`(13) 与同步子协议消息类型（20–25，预留待同步本体）；`p2pc send --text` / `p2pc recv` 文本会话（≤64KiB UTF-8、kind text/clipboard、展示名消毒；接收门缺省人工确认，--yes/--json/--stdout 自动接受；终端展示 `EscapeTextForDisplay` 控制字符转义；**绝不自动写系统剪贴板**）；`--json` 增 `text` 事件；连接建立后首个控制帧分流 manifest/text（文件传输状态机不变）。**仍待**：P2 同步索引交换本体（MsgSync*）、活跃会话撤销推送、安全评审外部签核、车队 v6 切换追踪/随包编排。
+
 联邦（名录/信箱/口令联邦路由）**不在冻结范围内**，继续随 PigeonBox 产品迭代。
 
 ## 三阶段拆分路线
@@ -94,7 +96,7 @@
 ## 品牌约定
 
 - 品牌名 **PigeonBeam**，中文 **信鸽直传**（2026-10-16 选定）。`PigeonDrop` 已否决——pigeon drop 是知名诈骗手法名称（警方公告通用术语），检索污染严重。
-- **二进制名与协议名不改**：`p2pc` / `p2pc-web` / `p2pd` 维持原名；协议名 `wire` 不变（线上版本自 7.0.0 起为 v5），打包钉版（`P2PC_REF` / `.p2pc-version` / triple 资产名）与既有文档不破坏。
+- **二进制名与协议名不改**：`p2pc` / `p2pc-web` / `p2pd` 维持原名；协议名 `wire` 不变（线上版本自 7.0.0 起为 v5、p2p v0.24.0 起为 v6），打包钉版（`P2PC_REF` / `.p2pc-version` / triple 资产名）与既有文档不破坏。
 - UI 呈现：p2pc-web 标题「PigeonBeam 信鸽直传」，副署 PigeonBox 生态；仓库名 `pigeonbox/p2p` 暂不改（Phase 3 后再评估）。
 
 ## 直传维护模式的本次豁免范围（p2p#51）
