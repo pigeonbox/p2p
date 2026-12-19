@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -28,6 +29,9 @@ const (
 	syncFolderIDHexLen   = 32
 	syncIndexIDHexLen    = 16
 	maxSyncEntryNameLen  = 4096
+	// P3 块交换上限：单块 ≤16MiB；单文件块数 ≤2000（<2000 规则）。
+	maxSyncBlockBytes     = 16 << 20
+	maxSyncBlocksPerEntry = 2000
 )
 
 // 限额/分片目标为变量（沿用 transfer.go 的测试可注入风格；包内顺序测试无并发改写）。
@@ -37,13 +41,35 @@ var (
 	syncFragmentTarget = 512 << 10
 )
 
-// SyncEntry 同步索引条目（JSON 字段与设计稿 §4.2 对齐）。
+// SyncBlock 文件块描述（P3）：offset 起 size 字节，sha256 为小写 hex。
+type SyncBlock struct {
+	Offset int64  `json:"offset"`
+	Size   int64  `json:"size"`
+	SHA256 string `json:"sha256"`
+}
+
+// SyncEntry 同步索引条目（JSON 字段与设计稿 §4.2 对齐；Blocks 为 P3 可选扩展）。
 type SyncEntry struct {
-	Name    string `json:"name"`
-	Size    int64  `json:"size"`
-	MtimeMS int64  `json:"mtime_ms"`
-	Deleted bool   `json:"deleted,omitempty"`
-	Seq     uint64 `json:"seq"`
+	Name    string      `json:"name"`
+	Size    int64       `json:"size"`
+	MtimeMS int64       `json:"mtime_ms"`
+	Deleted bool        `json:"deleted,omitempty"`
+	Seq     uint64      `json:"seq"`
+	Blocks  []SyncBlock `json:"blocks,omitempty"`
+}
+
+func cloneSyncBlocks(blocks []SyncBlock) []SyncBlock {
+	if len(blocks) == 0 {
+		return nil
+	}
+	out := make([]SyncBlock, len(blocks))
+	copy(out, blocks)
+	return out
+}
+
+func cloneSyncEntry(e SyncEntry) SyncEntry {
+	e.Blocks = cloneSyncBlocks(e.Blocks)
+	return e
 }
 
 type syncIndexFile struct {
@@ -131,6 +157,37 @@ func validateSyncEntryName(name string) error {
 	return nil
 }
 
+// validateSyncBlocks 校验块表（若提供）：连续覆盖 [0,size)、sha256 小写 hex、
+// 单块 ≤16MiB、块数 ≤2000；Block 为空表示旧索引未带块表（P2 兼容）。
+func validateSyncBlocks(name string, size int64, blocks []SyncBlock) error {
+	if len(blocks) == 0 {
+		return nil
+	}
+	if len(blocks) > maxSyncBlocksPerEntry {
+		return fmt.Errorf("同步条目 %q 块数 %d > 上限 %d", name, len(blocks), maxSyncBlocksPerEntry)
+	}
+	if size == 0 {
+		return fmt.Errorf("同步条目 %q 大小 0 却带 %d 块", name, len(blocks))
+	}
+	var off int64
+	for i, b := range blocks {
+		if b.Size <= 0 || b.Size > maxSyncBlockBytes {
+			return fmt.Errorf("同步条目 %q 第 %d 块大小非法: %d", name, i, b.Size)
+		}
+		if b.Offset != off {
+			return fmt.Errorf("同步条目 %q 第 %d 块 offset=%d 不连续(期望 %d)", name, i, b.Offset, off)
+		}
+		if !isHexString(b.SHA256, 64) {
+			return fmt.Errorf("同步条目 %q 第 %d 块 sha256 非法", name, i)
+		}
+		off += b.Size
+	}
+	if off != size {
+		return fmt.Errorf("同步条目 %q 块表覆盖 %d ≠ 文件大小 %d", name, off, size)
+	}
+	return nil
+}
+
 func validateSyncEntry(e SyncEntry, seqTo uint64) error {
 	if err := validateSyncEntryName(e.Name); err != nil {
 		return err
@@ -141,7 +198,10 @@ func validateSyncEntry(e SyncEntry, seqTo uint64) error {
 	if e.Seq == 0 || e.Seq > seqTo {
 		return fmt.Errorf("同步条目 %q seq 越界: seq=%d seq_to=%d", e.Name, e.Seq, seqTo)
 	}
-	return nil
+	if e.Deleted && len(e.Blocks) > 0 {
+		return fmt.Errorf("删除墓碑 %q 不应带块表", e.Name)
+	}
+	return validateSyncBlocks(e.Name, e.Size, e.Blocks)
 }
 
 // SyncIndexPath 索引文件路径：与 devices.json 同目录下 sync/<folder_id>.json。
@@ -203,7 +263,7 @@ func OpenFolderIndex(devicesPath, folderID string) (*FolderIndex, error) {
 		if _, dup := f.entries[e.Name]; dup {
 			return nil, fmt.Errorf("同步索引重复条目: %s", e.Name)
 		}
-		f.entries[e.Name] = e
+		f.entries[e.Name] = cloneSyncEntry(e)
 	}
 	return f, nil
 }
@@ -245,7 +305,7 @@ func (f *FolderIndex) Snapshot() []SyncEntry {
 func (f *FolderIndex) snapshotLocked() []SyncEntry {
 	out := make([]SyncEntry, 0, len(f.entries))
 	for _, e := range f.entries {
-		out = append(out, e)
+		out = append(out, cloneSyncEntry(e))
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out
@@ -309,25 +369,37 @@ func (f *FolderIndex) Get(name string) (SyncEntry, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	e, ok := f.entries[name]
-	return e, ok
+	if !ok {
+		return SyncEntry{}, false
+	}
+	return cloneSyncEntry(e), true
 }
 
 // Upsert 记录文件条目（同值重复调用幂等不涨 seq）。返回条目（含新 seq）。
 func (f *FolderIndex) Upsert(name string, size, mtimeMS int64) (SyncEntry, error) {
+	return f.UpsertWithBlocks(name, size, mtimeMS, nil)
+}
+
+// UpsertWithBlocks 记录文件条目 + P3 块表（同值幂等；空 blocks 等价旧口径）。
+func (f *FolderIndex) UpsertWithBlocks(name string, size, mtimeMS int64, blocks []SyncBlock) (SyncEntry, error) {
 	if err := validateSyncEntryName(name); err != nil {
 		return SyncEntry{}, err
 	}
 	if size < 0 || mtimeMS < 0 {
 		return SyncEntry{}, fmt.Errorf("条目大小/mtime 非法: size=%d mtime=%d", size, mtimeMS)
 	}
+	if err := validateSyncBlocks(name, size, blocks); err != nil {
+		return SyncEntry{}, err
+	}
+	blocks = cloneSyncBlocks(blocks)
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if old, ok := f.entries[name]; ok && !old.Deleted && old.Size == size && old.MtimeMS == mtimeMS {
-		return old, nil
+	if old, ok := f.entries[name]; ok && !old.Deleted && old.Size == size && old.MtimeMS == mtimeMS && slices.Equal(old.Blocks, blocks) {
+		return cloneSyncEntry(old), nil
 	}
 	old, had := f.entries[name]
 	oldSeq := f.seq
-	rec := SyncEntry{Name: name, Size: size, MtimeMS: mtimeMS, Seq: oldSeq + 1}
+	rec := SyncEntry{Name: name, Size: size, MtimeMS: mtimeMS, Seq: oldSeq + 1, Blocks: blocks}
 	f.entries[name] = rec
 	f.seq = oldSeq + 1
 	if err := f.saveLocked(); err != nil {
@@ -339,7 +411,7 @@ func (f *FolderIndex) Upsert(name string, size, mtimeMS int64) (SyncEntry, error
 		}
 		return SyncEntry{}, err
 	}
-	return rec, nil
+	return cloneSyncEntry(rec), nil
 }
 
 // Delete 记录删除墓碑（不存在也落墓碑；已墓碑幂等）。
@@ -427,6 +499,13 @@ func (f *FolderIndex) PutBatch(entries []SyncEntry) error {
 		if e.Size < 0 || e.MtimeMS < 0 {
 			return fmt.Errorf("条目 %q 大小/mtime 非法: size=%d mtime=%d", e.Name, e.Size, e.MtimeMS)
 		}
+		if e.Deleted {
+			if len(e.Blocks) > 0 {
+				return fmt.Errorf("删除墓碑 %q 不应带块表", e.Name)
+			}
+		} else if err := validateSyncBlocks(e.Name, e.Size, e.Blocks); err != nil {
+			return err
+		}
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -442,6 +521,9 @@ func (f *FolderIndex) PutBatch(entries []SyncEntry) error {
 		if e.Deleted {
 			e.Size = 0
 			e.MtimeMS = 0
+			e.Blocks = nil
+		} else {
+			e.Blocks = cloneSyncBlocks(e.Blocks)
 		}
 		f.entries[e.Name] = e
 	}
@@ -469,7 +551,7 @@ func (f *FolderIndex) applyFull(indexID string, seqTo uint64, entries []SyncEntr
 		if _, dup := newMap[e.Name]; dup {
 			return fmt.Errorf("全量快照重复条目: %s", e.Name)
 		}
-		newMap[e.Name] = e
+		newMap[e.Name] = cloneSyncEntry(e)
 	}
 	if seqTo == 0 && len(newMap) > 0 {
 		return fmt.Errorf("全量快照 seq_to=0 但含 %d 条条目", len(newMap))
@@ -531,7 +613,7 @@ func (f *FolderIndex) applyUpdate(indexID string, baseSeq, seqTo uint64, entries
 	}
 	oldSeq := f.seq
 	for _, e := range entries {
-		f.entries[e.Name] = e
+		f.entries[e.Name] = cloneSyncEntry(e)
 	}
 	f.seq = seqTo
 	if err := f.saveLocked(); err != nil {

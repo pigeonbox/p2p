@@ -64,7 +64,12 @@ const (
 	MsgSyncIndexUpdate byte = 23 // 双向：JSON {folder_id,index_id,base_seq,seq_to,entries[],more}
 	MsgSyncNeedFull    byte = 24 // 双向：JSON {folder_id,reason}
 	MsgSyncError       byte = 25 // 双向：JSON {folder_id?,code,message}
-	// 26-31 预留给 P3 块交换（不在 v6 首批实现）。
+
+	// v6 同步子协议 v0 P3 块交换（26–29；30–31 后续预留）
+	MsgSyncRequest  byte = 26 // 请求方→提供方：JSON {folder_id,name,offset,size,sha256}
+	MsgSyncResponse byte = 27 // 提供方→请求方：JSON {folder_id,name,offset,size,sha256,ok,code?,message?}；ok 后随 MsgSyncBlock
+	MsgSyncBlock    byte = 28 // 提供方→请求方：原始块数据分片（≤256KiB/帧）
+	MsgSyncPullDone byte = 29 // 请求方→提供方：JSON {folder_id,ok,message?}——一轮拉取结束
 )
 
 // MaxMessageSize 单条消息明文上限(v4 提升至 1MB:压缩模式 256KB 明文批量

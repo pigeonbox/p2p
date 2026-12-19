@@ -1,10 +1,11 @@
 # Layer B P2 预研：wire v6 同步消息与文本/剪贴板消息设计草案（2026-12-17）
 
 > **状态：实现中（2026-12-19）**——wire v6 协商（`protoVersion=6`）、§3 文本/剪贴板
-> 消息（`MsgText` 12 / `MsgTextAck` 13，含 `p2pc send --text` / `recv` 接受门）与
-> §4 同步子协议 v0 索引交换引擎（`MsgSync*` 20–25：JSON 索引存储/全量增量分片/收敛/
-> 限额/信任门）已落地；CLI/daemon/网页同步面板与 P3 块交换/扫描/P4 冲突/P5 产品化
-> 待后续阶段。以下保留为设计真相源；已实现部分详见 §10。
+> 消息（`MsgText` 12 / `MsgTextAck` 13，含 `p2pc send --text` / `recv` 接受门）、
+> §4 同步子协议 v0 索引交换引擎（`MsgSync*` 20–25）与 §5 P3 块交换引擎（`MsgSyncRequest`
+> 26 / `MsgSyncResponse` 27 / `MsgSyncBlock` 28 / `MsgSyncPullDone` 29：块表/拉块/块级
+> 重传/续传）已落地；CLI/daemon/网页同步面板、扫描/P4 版本向量冲突/P5 产品化与块级
+> 多流优化待后续阶段。以下保留为设计真相源；已实现部分详见 §10。
 >
 > 原状态：预研草案（非最终协议；不写实现代码、不改 wire）。对应已批：
 > - D1：Layer B（P1–P5）全量立项；**P1 硬前置 hub#517 收口 + 安全评审**；
@@ -40,7 +41,11 @@
 | 23 | `MsgSyncIndexUpdate` | 双向 | JSON `{folder_id,index_id,base_seq,seq_to,entries[],more}` | 增量索引（P2） |
 | 24 | `MsgSyncNeedFull` | 双向 | JSON `{folder_id,reason}` | index_id 失配/seq 缺口→请求全量（P2） |
 | 25 | `MsgSyncError` | 双向 | JSON `{folder_id?,code,message}` | 可读拒绝/限流/非法条目（P2） |
-| 26–31 | `MsgSyncRequest/Response/...` | — | — | **P3 块交换预留**（本稿只列名，不实现） |
+| 26 | `MsgSyncRequest` | 请求方→提供方 | JSON `{folder_id,name,offset,size,sha256}` | P3 单块请求 |
+| 27 | `MsgSyncResponse` | 提供方→请求方 | JSON `{folder_id,name,offset,size,sha256,ok,code?,message?}` | P3 块响应头；ok 后随 MsgSyncBlock 数据帧 |
+| 28 | `MsgSyncBlock` | 提供方→请求方 | 原始块数据分片（≤256KiB/帧） | P3 块数据 |
+| 29 | `MsgSyncPullDone` | 请求方→提供方 | JSON `{folder_id,ok,message?}` | P3 一轮拉取结束哨兵 |
+| 30–31 | 预留 | — | — | 后续扩展 |
 
 **未知 type**：v6 同版双端本应实现 v6 全部 type；收到未知 type 直接 `MsgSyncError`/断开（可读错误），
 **不做忽略或降级**（避免悄悄丢数据）。
@@ -193,9 +198,25 @@
     多分片 → B 侧增删改名增量同步 → A 侧反向增删再收敛，断言增量条目与分片均 < 全量）；1 万条目默认
     512KiB 分片双端收敛且帧 ≤1MB；超限（条目数/体量/异 index_id/非法条目名，含中途分片 drain 防挂死）
     负对照；`CheckPeer` 初始失败即拒。
-- **未完成**：CLI/daemon 同步接线与扫描器（P2 引擎已就绪，daemon/P3 block 交换/P4 扫描·版本向量·冲突
-  /P5 网页同步面板为后续）、§7 v6 车队随包编排（hub#559）、COMPAT-MATRIX v6 格点、安全评审 §6 逐项签核。
+- **已完成（P3 块交换引擎，2026-12-19）**：
+  - `internal/client/sync_index.go`：`SyncBlock{offset,size,sha256}` + `SyncEntry.Blocks`（可选，P2 旧条目无块表仍兼容）；
+    `validateSyncBlocks`（连续覆盖 `[0,size)`、sha256 小写 hex、单块 ≤16MiB、单文件块数 ≤2000、墓碑不得带块表）；
+    `UpsertWithBlocks`/`PutBatch` 支持块表；深拷贝防共享 slice。
+  - `internal/client/sync_blocks.go`：`ChooseSyncBlockSize`（128KiB–16MiB 二次幂、`<2000 块` 规则）、
+    `ComputeSyncBlocks`（流式 sha256、拒符号链接/非普通文件）、`RunSyncFileSession`（先 `RunSyncSession` 索引交换，
+    随后每共同 folder 双向块交换：node_id 小者先拉后服、大者先服后拉，半双工兼容中继单管道）；请求方逐块比对
+    本地文件哈希（`inspectMissingBlocks`）**只请求缺失/损坏块**；支持 `.sync-part` 跨会话续传，全部块复验通过后
+    原子改名；空文件单独建 0 字节文件；`CheckPeer` 每轮复查；提供方只服务本机索引内且块表精确匹配的块，
+    拒符号链接，块内容 sha256 复验，数据帧 ≤256KiB。
+  - 测试 `internal/client/sync_blocks_test.go`：A→B 全量收敛（含空文件/子目录/块表经 JSON 往返）+ B 新增文件的
+    反向增量同步与 A 拉取；单块损坏仅重传 1 块（`BytesReceived=4096 < 全量 32768`）；`.sync-part` 半成品只重传
+    缺失 6 块（`24576 < 32768`）并原子落盘；单块 >256KiB 多帧分片；块大小规则/块表校验/非法块表拒绝；
+    提供方文件缺失双端可读失败不挂死。
+- **未完成**：CLI/daemon 同步接线与扫描器、真实可信会话建立（P1 设备表/链路密钥 → 同步连接）、直连 QUIC
+  多流块级并行（当前 P3 引擎走单 `wire.Conn` 顺序请求-应答，中继兼容；吞吐压测与多流优化待做）、
+  P4 扫描/版本向量/冲突副本/墓碑传播、P5 网页同步面板、§7 v6 车队随包编排（hub#559）、
+  COMPAT-MATRIX v6 格点、安全评审 §6 逐项签核。
 - **已知边界**：文本目前仅走普通口令会话（`--pair --text` 暂不支持，配对接收链路已具备
   `postGateRecv` 文本分流但发送侧未接配对铸码）；P5 文本子命令/网页文本展示后置。索引交换 v0 假设同一
-  `index_id` 线性 seq 谱系（P4 版本向量/冲突副本处理并发同 seq 分歧）；P2 引擎尚未接入真实可信会话
+  `index_id` 线性 seq 谱系（P4 版本向量/冲突副本处理并发同 seq 分歧）；P2/P3 引擎尚未接入真实可信会话
   建立（由后续 CLI/daemon 调用方用 P1 设备表/链路密钥提供已认证连接与 CheckPeer）。
