@@ -1,9 +1,10 @@
 # Layer B P2 预研：wire v6 同步消息与文本/剪贴板消息设计草案（2026-12-17）
 
-> **状态：实现中（2026-12-19）**——wire v6 协商（`protoVersion=6`）与 §3 文本/剪贴板
-> 消息（`MsgText` 12 / `MsgTextAck` 13，含 `p2pc send --text` / `recv` 接受门）已落地；
-> §4 同步子协议（`MsgSync*` 20–25 类型号已写入 `wire.go`）为下一阶段实现。以下保留为
-> 设计真相源；已实现部分详见 §10。
+> **状态：实现中（2026-12-19）**——wire v6 协商（`protoVersion=6`）、§3 文本/剪贴板
+> 消息（`MsgText` 12 / `MsgTextAck` 13，含 `p2pc send --text` / `recv` 接受门）与
+> §4 同步子协议 v0 索引交换引擎（`MsgSync*` 20–25：JSON 索引存储/全量增量分片/收敛/
+> 限额/信任门）已落地；CLI/daemon/网页同步面板与 P3 块交换/扫描/P4 冲突/P5 产品化
+> 待后续阶段。以下保留为设计真相源；已实现部分详见 §10。
 >
 > 原状态：预研草案（非最终协议；不写实现代码、不改 wire）。对应已批：
 > - D1：Layer B（P1–P5）全量立项；**P1 硬前置 hub#517 收口 + 安全评审**；
@@ -175,7 +176,26 @@
   `EscapeTextForDisplay`/`SendText`/接受门 `Options.AcceptText` 缺省拒绝）；`postGateRecv` 首个控制帧
   分流 `MsgText` 与 `MsgManifest`（文件传输 1–11 状态机零改动）；CLI `send --text` / `recv` 文本展示与
   `--json text` 事件；测试覆盖接受/拒绝/缺省拒绝/回执 ID 校验/超限/非法 UTF-8/展示名消毒/转义/端到端。
-- **未完成**：§4 同步子协议 v0（索引模型/JSON 存储/分片/收敛测试）、§7 v6 车队追踪单与随包编排、
-  COMPAT-MATRIX v6 格点、安全评审 §6 逐项签核。
+- **已完成（P2-B 索引交换引擎，2026-12-19）**：
+  - `internal/client/sync_index.go`：`FolderIndex` JSON 索引存储（`sync/<folder_id>.json`，version=1，
+    0600 临时文件+fsync+rename 原子写，损坏/高版本/重复条目/路径越界 fail-closed）；条目
+    `{name,size,mtime_ms,deleted,seq}`；`Upsert/Delete/Rename/PutBatch` 本地变更；`applyFull/applyUpdate`
+    校验（index_id/base_seq/seq 范围/重复 name/sanitizeRel+拒绝控制字符与反斜杠）；64-bit `index_id`。
+  - `internal/client/sync_protocol.go`：`RunSyncSession(ctrl, SyncSessionOptions)`（`Hello` sv=1/预期
+    peer node_id 校验 → 每共同 folder `Config` 双向 → 发起者推 `SyncIndex`/`SyncIndexUpdate`/空操作
+    Config → 对端应用并回 Config 确认 → 反向推 → 确认；node_id 小者为发起者，半双工防双端同写死锁）；
+    分片 target=512KiB、单帧 ≤1MB；累计 ≤10 万条/64MiB（超限回 `MsgSyncError{index_too_large}`）；
+    非空异 index_id 回 `index_id_mismatch`；未知帧/非法配置/条目一律显式 `MsgSyncError`（中途错误先 drain
+    剩余分片防半双工互阻塞）；每次推/应用前调 `CheckPeer`（P1 撤销/信任 fresh 复查，防 TOCTOU）；
+    结果 `SyncSessionResult` 带 `ModeSent/ModeRecv/SentEntries/RecvEntries/SentIndexFrames/RecvIndexFrames/
+    MaxFrameBytes` 供断言语义。
+  - 测试 `internal/client/sync_test.go`：索引存储/校验/损坏 fail-closed；双端随机 120 条目收敛（全量
+    多分片 → B 侧增删改名增量同步 → A 侧反向增删再收敛，断言增量条目与分片均 < 全量）；1 万条目默认
+    512KiB 分片双端收敛且帧 ≤1MB；超限（条目数/体量/异 index_id/非法条目名，含中途分片 drain 防挂死）
+    负对照；`CheckPeer` 初始失败即拒。
+- **未完成**：CLI/daemon 同步接线与扫描器（P2 引擎已就绪，daemon/P3 block 交换/P4 扫描·版本向量·冲突
+  /P5 网页同步面板为后续）、§7 v6 车队随包编排（hub#559）、COMPAT-MATRIX v6 格点、安全评审 §6 逐项签核。
 - **已知边界**：文本目前仅走普通口令会话（`--pair --text` 暂不支持，配对接收链路已具备
-  `postGateRecv` 文本分流但发送侧未接配对铸码）；P5 文本子命令/网页文本展示后置。
+  `postGateRecv` 文本分流但发送侧未接配对铸码）；P5 文本子命令/网页文本展示后置。索引交换 v0 假设同一
+  `index_id` 线性 seq 谱系（P4 版本向量/冲突副本处理并发同 seq 分歧）；P2 引擎尚未接入真实可信会话
+  建立（由后续 CLI/daemon 调用方用 P1 设备表/链路密钥提供已认证连接与 CheckPeer）。
