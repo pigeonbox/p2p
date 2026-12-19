@@ -441,6 +441,18 @@ func (c *Client) LastPeer() (nodeID string, linkKey [32]byte, ok bool) {
 	return c.lastPeerID, c.lastLinkKey, true
 }
 
+// notifyPeer 身份核对成功后通知上层（仅在 node_id 合法时；回调 panic 不由本层吞）。
+func (c *Client) notifyPeer(peerID string) {
+	if c == nil || c.opt.OnPeer == nil || !IsValidNodeID(peerID) {
+		return
+	}
+	id, err := normalizeNodeID(peerID)
+	if err != nil {
+		return
+	}
+	c.opt.OnPeer(id)
+}
+
 func (c *Client) recordPeer(peerID string, session []byte) {
 	if c == nil || c.id == nil || len(session) == 0 {
 		return

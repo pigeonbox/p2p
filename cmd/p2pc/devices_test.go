@@ -86,3 +86,34 @@ func TestDevicesAuditCmd(t *testing.T) {
 		t.Fatal("devicesCmd 返回后应恢复 jsonOut=false")
 	}
 }
+
+// TestDevicesListSelfIdentity devices list --json/人读均输出本机短 ID（便于配对核对）。
+func TestDevicesListSelfIdentity(t *testing.T) {
+	dir := t.TempDir()
+	devPath := filepath.Join(dir, "devices.json")
+	keyPath := filepath.Join(dir, "node.key")
+	selfID, err := client.LocalNodeID(keyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := captureStdout(t, func() {
+		devicesCmd([]string{"list", "--devices", devPath, "--key", keyPath, "--json"})
+	})
+	var doc struct {
+		SelfNodeID  string       `json:"self_node_id"`
+		SelfShortID string       `json:"self_short_id"`
+		Devices     []deviceJSON `json:"devices"`
+	}
+	if err := json.Unmarshal([]byte(out), &doc); err != nil {
+		t.Fatalf("devices list --json 非 JSON: %v\n%s", err, out)
+	}
+	if doc.SelfNodeID != selfID || doc.SelfShortID != client.ShortNodeID(selfID) {
+		t.Fatalf("本机身份字段不符: %+v", doc)
+	}
+	human := captureStdout(t, func() {
+		devicesCmd([]string{"list", "--devices", devPath, "--key", keyPath})
+	})
+	if !strings.Contains(human, "本机短 ID: "+client.ShortNodeID(selfID)) {
+		t.Fatalf("人读 list 缺本机短 ID: %s", human)
+	}
+}

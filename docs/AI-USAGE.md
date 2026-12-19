@@ -43,11 +43,16 @@ p2pc doctor --json          # 只读环境自检：{"ok":bool,"checks":[{name,st
 | `pair_request` | `from`,`name`,`short_id` | 对方请求连接（`short_id` = 前 8 hex + mod-37 校验位，两端同串，供人眼核对） |
 | `pair_denied` | `from` | 已拒绝敲门 |
 | `pair_expired` | — | 配对码过期（将重铸新码） |
+| `peer` | `node_id`,`short_id` | PAKE 成功且对端身份核对通过（早于传输/接受门；人类模式打印「对端身份已核对」） |
 | `trust` | `node_id`,`short_id` | `--trust` 成功写入设备表（双方都 `--trust` 才共享链路密钥） |
 | `progress` | `got`,`total` | 传输进度（`--json` 下由客户端每 ~1MB 进度日志转成结构化事件；`total=0` 表示未知） |
 | `text` | `kind`,`name?`,`text` | 收到文本/剪贴板消息（`kind ∈ text\|clipboard`；**不自动写剪贴板**） |
 | `invite` | `code`,`from`,`name`,`note` | `mailbox` 弹出密封邀请 |
 | `invite_sent` / `invite_error` | `to` / `msg` | 发送后邀请投递结果（失败不影响文件发送） |
+| `daemon_starting` | `node_id`,`short_id`,`heartbeat`,`lease_ttl` | `sync --json` 守护启动（开始注册前） |
+| `daemon_started` / `daemon_reconnected` | `node_id`,`short_id`,`heartbeat`,`lease_ttl` | 守护首次上线 / 断网退避后恢复上线 |
+| `daemon_reconnecting` | `node_id`,`short_id`,`backoff`,`err` | 守护注册/续租失败，退避后重试 |
+| `daemon_stopped` | `node_id`,`short_id` | 守护退出（ctx/信号取消并注销租约后） |
 | `done` | `kind` +（`recv`: `files`,`paths[]`） | 会话成功结束 |
 | `error` | `code`,`msg`,`hint?` +（`recv` 部分失败: `files`） | 运行时失败；`code` 为稳定错误码（见 §3） |
 
@@ -86,6 +91,7 @@ PB_P2P_CODE=XXXX-XXXX-XXXX p2pc recv - \
 ```
 
 - 接收成功的 `done` 事件含 `files` 与绝对路径 `paths[]`；`--trust` 双方成功后会各收到 `trust` 事件；
+- 配对完成后双方各自收到 `peer` 事件（完整 `node_id` + 短 ID），可在传输/接受门之前做身份核对；
 - 断点续传：接收目录存在 `<name>.part` 时自动从已有字节数续传；
 - 同名覆盖/重命名策略：接收方 `--rename` 或 `--overwrite`（互斥）。
 
@@ -121,7 +127,7 @@ p2pc recv 4823 --registry http://127.0.0.1:12346 --json --yes
 ### 3.4 设备表、信任与审计
 
 ```bash
-p2pc devices list --json                       # {"devices":[{"node_id","short_id","name","state","has_link_key",...}],"path":...}
+p2pc devices list --json                       # {"devices":[{...}],"path":...,"self_node_id","self_short_id"}（本机身份也列出）
 p2pc devices show <短ID|前缀|node_id> --json
 p2pc devices revoke <设备> --reason 丢失 --json   # 落墓碑并清空 link_key；新会话立即被拒
 p2pc devices remove <设备> --json                # 撤销墓碑重新配对的前置
@@ -132,7 +138,21 @@ p2pc devices audit --limit 20 --json           # {"path":...,"events":[{time,eve
 - 设备表/审计缺省与 `node.key` 同目录（`PB_P2P_DEVICES_FILE` 可改）；损坏 fail-closed；
 - 撤销后需显式 `devices remove` 才能重新配对/信任。
 
-### 3.5 环境自检与代理
+### 3.5 常驻守护（p2pc sync --json）
+
+```bash
+p2pc sync --registry http://127.0.0.1:12346 --heartbeat 30s --json
+# {"event":"daemon_starting","node_id":"...","short_id":"...","heartbeat":"30s","lease_ttl":"1h0m0s"}
+# {"event":"daemon_started","node_id":"...","short_id":"...","heartbeat":"30s","lease_ttl":"1h0m0s"}
+# 断网时：{"event":"daemon_reconnecting",...,"backoff":"1s","err":"..."} → {"event":"daemon_reconnected",...}
+# 进程退出/收到 SIGINT/SIGTERM：{"event":"daemon_stopped",...}
+```
+
+- 日志与告警仍走 stderr；stdout 只出 NDJSON 生命周期事件；退出码 0=正常停止、1=运行时失败；
+- 非 TTY 环境下 `send --pair` / `recv` 交互接受门会 stderr 提示改用 `--yes` / `--pair-stdin` / `--json`，
+  避免脚本在 EOF 上误判——自动化请显式带非交互旗标。
+
+### 3.6 环境自检与代理
 
 ```bash
 p2pc doctor --registry http://r:12346 --json
