@@ -2,10 +2,11 @@
 
 > **状态：实现中（2026-12-19）**——wire v6 协商（`protoVersion=6`）、§3 文本/剪贴板
 > 消息（`MsgText` 12 / `MsgTextAck` 13，含 `p2pc send --text` / `recv` 接受门）、
-> §4 同步子协议 v0 索引交换引擎（`MsgSync*` 20–25）与 §5 P3 块交换引擎（`MsgSyncRequest`
-> 26 / `MsgSyncResponse` 27 / `MsgSyncBlock` 28 / `MsgSyncPullDone` 29：块表/拉块/块级
-> 重传/续传）已落地；CLI/daemon/网页同步面板、扫描/P4 版本向量冲突/P5 产品化与块级
-> 多流优化待后续阶段。以下保留为设计真相源；已实现部分详见 §10。
+> §4 同步子协议 v0 索引交换引擎（`MsgSync*` 20–25）、§5 P3 块交换引擎（`MsgSyncRequest`
+> 26 / `MsgSyncResponse` 27 / `MsgSyncBlock` 28 / `MsgSyncPullDone` 29）与 P4-A 扫描/版本
+> 向量/冲突解决引擎（周期全扫、版本向量支配/并发冲突副本、删除-修改规则）已落地；
+> CLI/daemon/网页同步面板、实际文件冲突物化与 watcher、P5 产品化、块级多流优化待后续
+> 阶段。以下保留为设计真相源；已实现部分详见 §10。
 >
 > 原状态：预研草案（非最终协议；不写实现代码、不改 wire）。对应已批：
 > - D1：Layer B（P1–P5）全量立项；**P1 硬前置 hub#517 收口 + 安全评审**；
@@ -212,11 +213,29 @@
     反向增量同步与 A 拉取；单块损坏仅重传 1 块（`BytesReceived=4096 < 全量 32768`）；`.sync-part` 半成品只重传
     缺失 6 块（`24576 < 32768`）并原子落盘；单块 >256KiB 多帧分片；块大小规则/块表校验/非法块表拒绝；
     提供方文件缺失双端可读失败不挂死。
-- **未完成**：CLI/daemon 同步接线与扫描器、真实可信会话建立（P1 设备表/链路密钥 → 同步连接）、直连 QUIC
-  多流块级并行（当前 P3 引擎走单 `wire.Conn` 顺序请求-应答，中继兼容；吞吐压测与多流优化待做）、
-  P4 扫描/版本向量/冲突副本/墓碑传播、P5 网页同步面板、§7 v6 车队随包编排（hub#559）、
-  COMPAT-MATRIX v6 格点、安全评审 §6 逐项签核。
+- **已完成（P4-A 扫描 / 版本向量 / 冲突解决引擎，2026-12-19）**：
+  - `internal/client/sync_scan.go`：`DevicePrefixFromNodeID`（node_id 前 8 字节=16 hex 作为 64-bit 设备前缀）；
+    `ScanFolder`（周期全扫：只收普通文件，跳过符号链接/非普通文件/.sync-part；路径相对化+校验；块表按
+    `<2000 块` 规则或测试注入 BlockSize；条目带初始版本向量）；`FolderIndex.UpdateFromScan`（与现有索引
+    比对：内容未变（size+块表一致）幂等不涨版本；新增/修改/删除递增本地前缀计数与 seq；墓碑后同名文件
+    复活继续递增版本；单次原子保存+失败回滚）。
+  - `internal/client/sync_conflict.go`：`SyncVersion{device_prefix,count}` 并入 `SyncEntry.Version`（可选，
+    P2/P3 旧条目兼容；validateSyncVersions：16hex/计数>0/严格升序/≤256）；`CompareSyncVersions`
+    （支配/相等/并发）、`IncrementSyncVersion`、`CanonicalSyncVersion`、`MergeSyncEntries`（对称纯条目合并）：
+    一致/支配新者胜；同版本内容不一致显式报错；并发删除择一墓碑；**删除 vs 修改：修改胜（数据不丢）**；
+    并发双方修改按版本规范串确定性选 winner，loser 生成冲突副本条目
+    `<name>.sync-conflict-<loser_prefix>-<count>`（重名追加 -2/-3，Seq 取合并表最大+递增，保留 loser 块表
+    与版本）；输出按 name 排序，入参顺序无关。
+  - 测试 `internal/client/sync_p4_test.go`：设备前缀/扫描（symlink 与 .sync-part 跳过/块表/排序）；扫描落索引
+    幂等、修改/删除/复活版本递增与持久化；版本向量比较表；冲突矩阵（并发双方修改/离线交叉改/顺序支配/
+    删除-修改交叉/并发删除/同版本一致/同版本冲突报错/冲突副本重名追加）；200 轮属性测试（合并对称、数据
+    不丢、name 唯一排序、冲突名合法）。
+- **未完成**：CLI/daemon 同步接线、真实可信会话建立（P1 设备表/链路密钥 → 同步连接）、实际文件层冲突副本
+  物化（把 loser 内容写成冲突副本文件并与 P3 拉块协同）、文件系统 watcher（需新依赖单独拍板）、直连 QUIC
+  多流块级并行与吞吐压测、P4 版本向量接入 P2/P3 索引交换合并流程、P5 网页同步面板、§7 v6 车队随包编排
+  （hub#559）、COMPAT-MATRIX v6 格点、安全评审 §6 逐项签核。
 - **已知边界**：文本目前仅走普通口令会话（`--pair --text` 暂不支持，配对接收链路已具备
-  `postGateRecv` 文本分流但发送侧未接配对铸码）；P5 文本子命令/网页文本展示后置。索引交换 v0 假设同一
-  `index_id` 线性 seq 谱系（P4 版本向量/冲突副本处理并发同 seq 分歧）；P2/P3 引擎尚未接入真实可信会话
-  建立（由后续 CLI/daemon 调用方用 P1 设备表/链路密钥提供已认证连接与 CheckPeer）。
+  `postGateRecv` 文本分流但发送侧未接配对铸码）；P5 文本子命令/网页文本展示后置。P2 索引交换仍按
+  `index_id`+seq 线性谱系运行（P4 合并引擎/版本向量字段已就绪，接入 P2/P3 同步流程与真实冲突文件物化
+  为下一步）；P2/P3/P4 引擎尚未接入真实可信会话建立（由后续 CLI/daemon 调用方用 P1 设备表/链路密钥
+  提供已认证连接与 CheckPeer）。

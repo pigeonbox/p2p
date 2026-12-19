@@ -32,6 +32,9 @@ const (
 	// P3 块交换上限：单块 ≤16MiB；单文件块数 ≤2000（<2000 规则）。
 	maxSyncBlockBytes     = 16 << 20
 	maxSyncBlocksPerEntry = 2000
+	// P4 版本向量：64-bit 设备前缀（16 hex）+ 计数；单文件向量条目上限。
+	syncDevicePrefixHexLen = 16
+	maxSyncVersionEntries  = 256
 )
 
 // 限额/分片目标为变量（沿用 transfer.go 的测试可注入风格；包内顺序测试无并发改写）。
@@ -48,14 +51,22 @@ type SyncBlock struct {
 	SHA256 string `json:"sha256"`
 }
 
-// SyncEntry 同步索引条目（JSON 字段与设计稿 §4.2 对齐；Blocks 为 P3 可选扩展）。
+// SyncVersion 版本向量条目（P4）：64-bit 设备前缀（node_id 前 16 hex）+ 计数。
+type SyncVersion struct {
+	DevicePrefix string `json:"device_prefix"`
+	Count        uint64 `json:"count"`
+}
+
+// SyncEntry 同步索引条目（JSON 字段与设计稿 §4.2 对齐；Blocks 为 P3 可选扩展，
+// Version 为 P4 可选版本向量；旧条目缺省字段仍兼容）。
 type SyncEntry struct {
-	Name    string      `json:"name"`
-	Size    int64       `json:"size"`
-	MtimeMS int64       `json:"mtime_ms"`
-	Deleted bool        `json:"deleted,omitempty"`
-	Seq     uint64      `json:"seq"`
-	Blocks  []SyncBlock `json:"blocks,omitempty"`
+	Name    string        `json:"name"`
+	Size    int64         `json:"size"`
+	MtimeMS int64         `json:"mtime_ms"`
+	Deleted bool          `json:"deleted,omitempty"`
+	Seq     uint64        `json:"seq"`
+	Blocks  []SyncBlock   `json:"blocks,omitempty"`
+	Version []SyncVersion `json:"version,omitempty"`
 }
 
 func cloneSyncBlocks(blocks []SyncBlock) []SyncBlock {
@@ -67,8 +78,18 @@ func cloneSyncBlocks(blocks []SyncBlock) []SyncBlock {
 	return out
 }
 
+func cloneSyncVersions(v []SyncVersion) []SyncVersion {
+	if len(v) == 0 {
+		return nil
+	}
+	out := make([]SyncVersion, len(v))
+	copy(out, v)
+	return out
+}
+
 func cloneSyncEntry(e SyncEntry) SyncEntry {
 	e.Blocks = cloneSyncBlocks(e.Blocks)
+	e.Version = cloneSyncVersions(e.Version)
 	return e
 }
 
@@ -188,6 +209,31 @@ func validateSyncBlocks(name string, size int64, blocks []SyncBlock) error {
 	return nil
 }
 
+// validateSyncVersions 校验版本向量（可选）：device_prefix 16 位小写 hex、
+// count>0、按前缀严格升序且无重复；上限 256 个设备。
+func validateSyncVersions(name string, versions []SyncVersion) error {
+	if len(versions) == 0 {
+		return nil
+	}
+	if len(versions) > maxSyncVersionEntries {
+		return fmt.Errorf("同步条目 %q 版本向量过长: %d > %d", name, len(versions), maxSyncVersionEntries)
+	}
+	prev := ""
+	for i, v := range versions {
+		if !isHexString(v.DevicePrefix, syncDevicePrefixHexLen) {
+			return fmt.Errorf("同步条目 %q 第 %d 个版本 device_prefix 非法: %q", name, i, v.DevicePrefix)
+		}
+		if v.Count == 0 {
+			return fmt.Errorf("同步条目 %q 第 %d 个版本 count=0", name, i)
+		}
+		if i > 0 && v.DevicePrefix <= prev {
+			return fmt.Errorf("同步条目 %q 版本向量未严格升序/重复: %q", name, v.DevicePrefix)
+		}
+		prev = v.DevicePrefix
+	}
+	return nil
+}
+
 func validateSyncEntry(e SyncEntry, seqTo uint64) error {
 	if err := validateSyncEntryName(e.Name); err != nil {
 		return err
@@ -201,7 +247,10 @@ func validateSyncEntry(e SyncEntry, seqTo uint64) error {
 	if e.Deleted && len(e.Blocks) > 0 {
 		return fmt.Errorf("删除墓碑 %q 不应带块表", e.Name)
 	}
-	return validateSyncBlocks(e.Name, e.Size, e.Blocks)
+	if err := validateSyncBlocks(e.Name, e.Size, e.Blocks); err != nil {
+		return err
+	}
+	return validateSyncVersions(e.Name, e.Version)
 }
 
 // SyncIndexPath 索引文件路径：与 devices.json 同目录下 sync/<folder_id>.json。
@@ -399,7 +448,11 @@ func (f *FolderIndex) UpsertWithBlocks(name string, size, mtimeMS int64, blocks 
 	}
 	old, had := f.entries[name]
 	oldSeq := f.seq
-	rec := SyncEntry{Name: name, Size: size, MtimeMS: mtimeMS, Seq: oldSeq + 1, Blocks: blocks}
+	var ver []SyncVersion
+	if had {
+		ver = cloneSyncVersions(old.Version) // 旧 API 不改变版本向量（P4 写入走 UpdateFromScan）
+	}
+	rec := SyncEntry{Name: name, Size: size, MtimeMS: mtimeMS, Seq: oldSeq + 1, Blocks: blocks, Version: ver}
 	f.entries[name] = rec
 	f.seq = oldSeq + 1
 	if err := f.saveLocked(); err != nil {
@@ -506,6 +559,9 @@ func (f *FolderIndex) PutBatch(entries []SyncEntry) error {
 		} else if err := validateSyncBlocks(e.Name, e.Size, e.Blocks); err != nil {
 			return err
 		}
+		if err := validateSyncVersions(e.Name, e.Version); err != nil {
+			return err
+		}
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -525,6 +581,7 @@ func (f *FolderIndex) PutBatch(entries []SyncEntry) error {
 		} else {
 			e.Blocks = cloneSyncBlocks(e.Blocks)
 		}
+		e.Version = cloneSyncVersions(e.Version)
 		f.entries[e.Name] = e
 	}
 	f.seq = next
