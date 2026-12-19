@@ -1,6 +1,11 @@
 # Layer B P2 预研：wire v6 同步消息与文本/剪贴板消息设计草案（2026-12-17）
 
-> **状态：预研草案（非最终协议；不写实现代码、不改 wire）**。对应已批：
+> **状态：实现中（2026-12-19）**——wire v6 协商（`protoVersion=6`）与 §3 文本/剪贴板
+> 消息（`MsgText` 12 / `MsgTextAck` 13，含 `p2pc send --text` / `recv` 接受门）已落地；
+> §4 同步子协议（`MsgSync*` 20–25 类型号已写入 `wire.go`）为下一阶段实现。以下保留为
+> 设计真相源；已实现部分详见 §10。
+>
+> 原状态：预研草案（非最终协议；不写实现代码、不改 wire）。对应已批：
 > - D1：Layer B（P1–P5）全量立项；**P1 硬前置 hub#517 收口 + 安全评审**；
 > - D2：选项 1——**wire v6 加同步消息**（P2 启动时走破坏性变更流程，冻结区届时以 v6 解冻）；
 > - R3（2026-12-16）：**文本/剪贴板小消息并入 wire v6 设计清单**。
@@ -52,7 +57,11 @@
 - **接受门**：沿用逐文件授权口径——缺省人工确认（`--yes`/`--json` 自动接受）；**绝不自动写系统剪贴板**
   （仅显式复制动作；防剪贴板劫持/误覆盖）。终端/网页展示前做控制字符转义（防转义序列注入）。
 - **不在 v5 上做**：v5 阶段只能「生成 .txt 走文件 manifest」的临时演示，不进主线；正式承载在 v6。
-- **事件/CLI**：`--json` 增 `text` 事件（向后兼容：旧字段不动）；CLI 文本子命令形态留 P5/后续拍板。
+- **事件/CLI**（已实现 2026-12-19）：`p2pc send --text <文本> [--name 展示名]`（普通口令会话）；
+  `p2pc recv` 缺省交互 `y/N`，`--yes`/`--json`/`--stdout` 自动接受；`--json` 发
+  `{"event":"text","kind":...,"name":...,"text":...}` 后补 `done`；非 JSON 展示经
+  `client.EscapeTextForDisplay`（保留换行/制表、转义其余控制字符防终端转义注入），
+  `--stdout` 原样输出文本字节；没有任何自动剪贴板写入。
 
 ## 4. 同步子协议 v0（P2：索引交换）
 
@@ -156,3 +165,17 @@
 - COMPAT-MATRIX 新增 v6 格点；安全评审对 §6 逐项签核。
 
 *预研草案完。P1 完成 + 安全评审后，P2 kickoff 将本稿定稿为正式协议设计并走破坏性变更流程。*
+
+## 10. 实现进展（2026-12-19 P2-A）
+
+- **已完成**：`internal/client/protocol.go` `protoVersion=6`（严格等值；v5/v4 对端可读拒绝，
+  `internal/client/protocol_test.go` + `internal/interop/interop_versions_test.go` 更新并保持
+  `TestNoVersionCompatSneaksBack`）；`internal/wire/wire.go` 新增 type 12/13（文本）与 20–25
+  （同步消息类型号，载荷/状态机待接）；`internal/client/text.go`（`TextMessage`/`NormalizeTextMessage`/
+  `EscapeTextForDisplay`/`SendText`/接受门 `Options.AcceptText` 缺省拒绝）；`postGateRecv` 首个控制帧
+  分流 `MsgText` 与 `MsgManifest`（文件传输 1–11 状态机零改动）；CLI `send --text` / `recv` 文本展示与
+  `--json text` 事件；测试覆盖接受/拒绝/缺省拒绝/回执 ID 校验/超限/非法 UTF-8/展示名消毒/转义/端到端。
+- **未完成**：§4 同步子协议 v0（索引模型/JSON 存储/分片/收敛测试）、§7 v6 车队追踪单与随包编排、
+  COMPAT-MATRIX v6 格点、安全评审 §6 逐项签核。
+- **已知边界**：文本目前仅走普通口令会话（`--pair --text` 暂不支持，配对接收链路已具备
+  `postGateRecv` 文本分流但发送侧未接配对铸码）；P5 文本子命令/网页文本展示后置。
