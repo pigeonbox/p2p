@@ -25,7 +25,6 @@ import (
 	"time"
 
 	"github.com/oekit/concurrency/async"
-	"github.com/oekit/core/version"
 	"github.com/pigeonbox/p2p/internal/client"
 	"github.com/pigeonbox/p2p/internal/logx"
 )
@@ -76,7 +75,7 @@ func main() {
 	case "-h", "--help", "help":
 		usage()
 	case "-v", "--version":
-		fmt.Printf("p2pc %s (commit %s, built %s)\n", version.Version, version.BuildCommit, version.BuildTime)
+		versionCmd(os.Args[2:])
 	default:
 		fmt.Fprintf(os.Stderr, "未知子命令: %s\n\n", cmd)
 		usage()
@@ -104,12 +103,12 @@ func usage() {
                   持久设备表（P1）：信任/撤销墓碑；已撤销设备配对被拒
   p2pc devices audit [--limit 20] [--devices PATH] [--json]
                   查看最近审计事件（device_trusted/revoked/removed/peer_denied/daemon_*）
-  p2pc sync [--registry URL] [--key PATH] [--name 显示名]
+  p2pc sync [--registry URL] [--key PATH] [--name 显示名] [--json]
                   [--heartbeat 30s] [--lease-ttl 1h]    设备表常驻守护（P1）：
-                  租约续租 + 心跳重读设备表 + 断网指数退避重连
-  p2pc directory [--registry URL]                  列在线名录(JSON)
+                  租约续租 + 心跳重读设备表 + 断网指数退避重连（--json NDJSON 生命周期）
+  p2pc directory [--registry URL] [--json]         列在线名录(恒 JSON)
   p2pc mailbox [--registry URL] [--key PATH] [--watch] [--interval 5s]
-                  [--discoverable] [--name 显示名]  弹出/轮询密封邀请(NDJSON)
+                  [--discoverable] [--name 显示名] [--json]  弹出/轮询密封邀请(恒 NDJSON)
   p2pc doctor [--registry URL] [--key PATH] [--relay HOST:PORT] [--json]
                   [--timeout 3s]              直传环境自检(密钥/注册中心/
                   反射器/中继;退出码 1=有阻断项)
@@ -158,8 +157,9 @@ func usage() {
                --trust 才能共享同一条 PAKE 派生的长期链路密钥）；已撤销设备
                在配对门直接拒绝（需先 p2pc devices remove 才可重新配对）
   --devices    设备表路径（缺省随 --key 目录 devices.json；env PB_P2P_DEVICES_FILE）
-  --json       NDJSON 事件流(code/pair_code/pair_request/trust/text/done/
-               error 等;error 带 code/hint),供程序调用方与 AI agent 解析;
+  --json       NDJSON 事件流(code/pair_code/pair_request/peer/progress/
+               trust/text/done/error 等;error 带 code/hint),供程序调用方与
+               AI agent 解析; sync --json 输出 daemon_* 生命周期事件;
                缺省纯文本。单文档 --json 命令(doctor/devices/capabilities/
                version/directory)输出一个 JSON 对象,失败时 error 事件同码
   AI / 自动化 先看 p2pc capabilities --json；完整事件/错误码/退出码/配方见
@@ -220,6 +220,26 @@ func setupLogger(level string, pretty bool, dir string) {
 		}
 	}
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: lv})))
+}
+
+// attachPeerEvents 把 PAKE 身份核对成功后的对端身份回报到 CLI 输出面：
+// --json 发 peer 事件；人读模式走 slog（TTY 整形/文本面 stderr）。
+func attachPeerEvents(opt *client.Options) {
+	opt.OnPeer = func(nodeID string) {
+		short := client.ShortNodeID(nodeID)
+		if jsonOut {
+			emitEvent("peer", map[string]any{"node_id": nodeID, "short_id": short})
+			return
+		}
+		if !opt.Quiet {
+			slog.Info("对端身份已核对", "short_id", short, "node_id", nodeID[:12])
+		}
+	}
+}
+
+func stdinIsTTY() bool {
+	fi, err := os.Stdin.Stat()
+	return err == nil && fi.Mode()&os.ModeCharDevice != 0
 }
 
 func send(args []string) {
@@ -317,6 +337,10 @@ func send(args []string) {
 	// 必须先于 client.New:client 构造时捕获 slog.Default(),装晚了旧默认
 	// handler 经 log→slog 桥接双烤出一层「· INFO …」怪行。
 	setupLogger(logLevel, !jsonOut, "send")
+	attachPeerEvents(opt)
+	if *pairMode && !*yes && !*pairStdin && !jsonOut && !stdinIsTTY() {
+		fmt.Fprintln(os.Stderr, "提示: stdin 不是终端；配对码接受门在非交互环境会 EOF 拒绝，建议加 --yes / --pair-stdin / --json")
+	}
 	c, err := client.New(*opt)
 	if err != nil {
 		failJSON(err)
@@ -593,6 +617,10 @@ func receive(args []string) {
 
 	// 终端人性化输出（TTY 限定;--json/管道不受影响;先于 client.New,理由同 send）
 	setupLogger(logLevel, !jsonOut, "recv")
+	attachPeerEvents(opt)
+	if !*yes && !*jsonFlag && !*stdoutFlag && !*pairStdin && !stdinIsTTY() {
+		fmt.Fprintln(os.Stderr, "提示: stdin 不是终端；非交互环境建议加 --yes（接受全部）或 --json（事件流/自动接受），避免交互门在 EOF 上误判")
+	}
 	if !*yes {
 		opt.ChooseFiles = chooseInteractively
 	}
@@ -661,6 +689,7 @@ func receive(args []string) {
 func directoryCmd(args []string) {
 	fs := newFlagSet("p2pc directory")
 	opt := commonFlags(fs)
+	fs.BoolVar(new(bool), "json", false, "兼容旗标：directory 恒输出 JSON")
 	if err := fs.Parse(args); err != nil {
 		os.Exit(2)
 	}
@@ -670,8 +699,7 @@ func directoryCmd(args []string) {
 	if err != nil {
 		fail(err)
 	}
-	b, _ := json.MarshalIndent(map[string]any{"nodes": peers}, "", "  ")
-	fmt.Println(string(b))
+	printPrettyJSON(map[string]any{"nodes": peers})
 }
 
 // mailboxCmd 信箱取件:弹出(或 --watch 长驻轮询)密封邀请,开箱验真后
@@ -683,6 +711,7 @@ func mailboxCmd(args []string) {
 	interval := fs.Duration("interval", 5*time.Second, "轮询间隔(--watch)")
 	discoverable := fs.Bool("discoverable", false, "注册进在线名录(接收邀请的前提)")
 	name := fs.String("name", "", "名录显示名(缺省 p2pc)")
+	fs.BoolVar(new(bool), "json", false, "兼容旗标：mailbox 恒输出 NDJSON")
 	if err := parseArgs(fs.FlagSet, args); err != nil {
 		os.Exit(2)
 	}

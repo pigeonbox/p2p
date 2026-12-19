@@ -66,6 +66,9 @@ type Options struct {
 	// AcceptText 接收侧文本/剪贴板消息接受门（wire v6；nil=拒绝——缺省不
 	// 自动接受文本，也不自动写系统剪贴板）。返回 (是否接受, 拒绝原因)。
 	AcceptText func(msg TextMessage) (bool, string)
+	// OnPeer PAKE 成功且对端身份核对后回调对端 node_id（早于传输/接受门；
+	// CLI 用于输出 peer 事件/人读短 ID，p2pc-web 等不需要时可留 nil）。
+	OnPeer func(nodeID string)
 	// DevicesPath 持久设备表路径（Layer B P1；空=随 NodeKeyPath 同目录
 	// devices.json，env PB_P2P_DEVICES_FILE 优先）。仅用于撤销校验/信任记录。
 	DevicesPath string
@@ -1269,6 +1272,7 @@ func (c *Client) gateSend(ch *channel, code string) ([]byte, error) {
 	}
 	if ch != nil {
 		c.recordPeer(ch.peerID, session)
+		c.notifyPeer(ch.peerID)
 	}
 	return session, nil
 }
@@ -1425,6 +1429,7 @@ func (c *Client) gateRecv(ch *channel, code, expectedPeer string) ([]byte, error
 	}
 	if ch != nil {
 		c.recordPeer(ch.peerID, session)
+		c.notifyPeer(ch.peerID)
 	}
 	return session, nil
 }

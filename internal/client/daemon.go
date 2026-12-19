@@ -17,6 +17,17 @@ import (
 	"time"
 )
 
+// DaemonEvent 守护生命周期事件（CLI --json 转 NDJSON；OnEvent 可选）。
+type DaemonEvent struct {
+	Event     string `json:"event"` // daemon_starting|daemon_started|daemon_reconnecting|daemon_reconnected|daemon_stopped
+	NodeID    string `json:"node_id,omitempty"`
+	ShortID   string `json:"short_id,omitempty"`
+	Heartbeat string `json:"heartbeat,omitempty"`
+	LeaseTTL  string `json:"lease_ttl,omitempty"`
+	Backoff   string `json:"backoff,omitempty"`
+	Err       string `json:"err,omitempty"`
+}
+
 // DaemonOptions 常驻守护参数（零值自动补缺省）。
 type DaemonOptions struct {
 	Name        string
@@ -24,6 +35,7 @@ type DaemonOptions struct {
 	Heartbeat   time.Duration // 心跳/续租/设备表重读间隔（缺省 30s，≤ LeaseTTL/2）
 	BackoffBase time.Duration // 失败重试初始退避（缺省 1s）
 	BackoffMax  time.Duration // 退避上限（缺省 1m）
+	OnEvent     func(DaemonEvent)
 }
 
 // Daemon 常驻守护（P1 设备表/租约；P2 同步会话在 Run 上扩展）。
@@ -100,6 +112,12 @@ func (d *Daemon) DevicesPath() string { return d.devicesPath }
 // Heartbeats 已成功完成的心跳/续租次数（测试与排障用）。
 func (d *Daemon) Heartbeats() int64 { return d.heartbeats.Load() }
 
+func (d *Daemon) emitEvent(ev DaemonEvent) {
+	if d.opt.OnEvent != nil {
+		d.opt.OnEvent(ev)
+	}
+}
+
 func (d *Daemon) reloadDevices() error {
 	st, err := OpenDeviceStore(d.devicesPath)
 	if err != nil {
@@ -164,6 +182,10 @@ func (d *Daemon) Run(ctx context.Context) error {
 	backoff := d.opt.BackoffBase
 	online := false
 	hadFailure := false
+	d.emitEvent(DaemonEvent{
+		Event: "daemon_starting", NodeID: d.NodeID(), ShortID: d.ShortID(),
+		Heartbeat: d.opt.Heartbeat.String(), LeaseTTL: d.opt.LeaseTTL.String(),
+	})
 	for {
 		// 设备表心跳：每轮 fresh 重读（损坏保留上次快照，不打断租约维护）。
 		if err := d.reloadDevices(); err != nil {
@@ -177,13 +199,19 @@ func (d *Daemon) Run(ctx context.Context) error {
 				if online {
 					dereg()
 				}
+				d.emitEvent(DaemonEvent{Event: "daemon_stopped", NodeID: d.NodeID(), ShortID: d.ShortID()})
 				return nil
 			}
 			hadFailure = true
 			online = false
 			d.client.log.Warn("守护注册/续租失败，退避后重试", "err", err, "backoff", backoff.String())
+			d.emitEvent(DaemonEvent{
+				Event: "daemon_reconnecting", NodeID: d.NodeID(), ShortID: d.ShortID(),
+				Backoff: backoff.String(), Err: err.Error(),
+			})
 			select {
 			case <-ctx.Done():
+				d.emitEvent(DaemonEvent{Event: "daemon_stopped", NodeID: d.NodeID(), ShortID: d.ShortID()})
 				return nil
 			case <-time.After(backoff):
 			}
@@ -196,13 +224,19 @@ func (d *Daemon) Run(ctx context.Context) error {
 		backoff = d.opt.BackoffBase
 		d.heartbeats.Add(1)
 		if !online {
+			ev := "daemon_started"
 			if hadFailure {
 				d.client.log.Info("守护重连成功", "node_id", d.client.id.id[:12], "heartbeat", d.opt.Heartbeat.String())
 				audit("daemon_reconnected", "heartbeat="+d.opt.Heartbeat.String())
+				ev = "daemon_reconnected"
 			} else {
 				d.client.log.Info("守护已上线", "node_id", d.client.id.id[:12], "heartbeat", d.opt.Heartbeat.String())
 				audit("daemon_started", "heartbeat="+d.opt.Heartbeat.String())
 			}
+			d.emitEvent(DaemonEvent{
+				Event: ev, NodeID: d.NodeID(), ShortID: d.ShortID(),
+				Heartbeat: d.opt.Heartbeat.String(), LeaseTTL: d.opt.LeaseTTL.String(),
+			})
 			online = true
 			hadFailure = false
 		}
@@ -210,6 +244,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 		case <-ctx.Done():
 			dereg()
 			audit("daemon_stopped", "")
+			d.emitEvent(DaemonEvent{Event: "daemon_stopped", NodeID: d.NodeID(), ShortID: d.ShortID()})
 			return nil
 		case <-time.After(d.opt.Heartbeat):
 		}

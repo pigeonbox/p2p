@@ -208,14 +208,22 @@ func devicesCmd(args []string) {
 	switch action {
 	case "list":
 		recs := st.Snapshot()
+		selfID, selfOK := client.ReadLocalNodeID(keyPath)
 		if jsonFlag {
 			out := make([]deviceJSON, 0, len(recs))
 			for _, r := range recs {
 				out = append(out, toDeviceJSON(r))
 			}
-			b, _ := json.MarshalIndent(map[string]any{"devices": out, "path": path}, "", "  ")
-			fmt.Println(string(b))
+			body := map[string]any{"devices": out, "path": path}
+			if selfOK {
+				body["self_node_id"] = selfID
+				body["self_short_id"] = client.ShortNodeID(selfID)
+			}
+			printPrettyJSON(body)
 			return
+		}
+		if selfOK {
+			fmt.Printf("本机短 ID: %s（%s）\n", client.ShortNodeID(selfID), selfID)
 		}
 		if len(recs) == 0 {
 			fmt.Println("（设备表为空）")
@@ -304,9 +312,12 @@ func syncCmd(args []string) {
 	name := fs.String("name", "", "节点显示名（缺省 p2pc）")
 	heartbeat := fs.Duration("heartbeat", 30*time.Second, "心跳/续租/设备表重读间隔")
 	leaseTTL := fs.Duration("lease-ttl", time.Hour, "注册租约 TTL")
+	jsonFlag := fs.Bool("json", false, "NDJSON 生命周期事件（daemon_starting/started/reconnecting/reconnected/stopped）")
 	if err := parseArgs(fs.FlagSet, args); err != nil {
 		os.Exit(2)
 	}
+	jsonOut = *jsonFlag
+	defer func() { jsonOut = false }()
 	setupLogger(logLevel, false, "")
 	devicesPath := effectiveDevicesPath(opt)
 	// 启动前显式加载一次设备表：损坏 fail-closed（不静默带着坏表上线）。
@@ -317,15 +328,42 @@ func syncCmd(args []string) {
 		Name:      *name,
 		Heartbeat: *heartbeat,
 		LeaseTTL:  *leaseTTL,
+		OnEvent: func(ev client.DaemonEvent) {
+			if !*jsonFlag {
+				return
+			}
+			fields := map[string]any{}
+			if ev.NodeID != "" {
+				fields["node_id"] = ev.NodeID
+			}
+			if ev.ShortID != "" {
+				fields["short_id"] = ev.ShortID
+			}
+			if ev.Heartbeat != "" {
+				fields["heartbeat"] = ev.Heartbeat
+			}
+			if ev.LeaseTTL != "" {
+				fields["lease_ttl"] = ev.LeaseTTL
+			}
+			if ev.Backoff != "" {
+				fields["backoff"] = ev.Backoff
+			}
+			if ev.Err != "" {
+				fields["err"] = ev.Err
+			}
+			emitEvent(ev.Event, fields)
+		},
 	})
 	if err != nil {
-		fail(err)
+		failJSON(err)
 	}
-	fmt.Printf("p2pc sync 守护启动: node_id=%s short_id=%s devices=%s heartbeat=%s lease_ttl=%s\n",
-		d.NodeID(), d.ShortID(), d.DevicesPath(), heartbeat.String(), leaseTTL.String())
+	if !*jsonFlag {
+		fmt.Printf("p2pc sync 守护启动: node_id=%s short_id=%s devices=%s heartbeat=%s lease_ttl=%s\n",
+			d.NodeID(), d.ShortID(), d.DevicesPath(), heartbeat.String(), leaseTTL.String())
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := d.Run(ctx); err != nil {
-		fail(err)
+		failJSON(err)
 	}
 }

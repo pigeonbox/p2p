@@ -334,8 +334,12 @@ func TestRevocationGateAndLastPeer(t *testing.T) {
 	src := randomFile(t, srcDir, "dev.bin", 2048)
 	so := testOpts(f, "dev-send")
 	so.NodeKeyPath = sendKey
+	sendPeer := make(chan string, 1)
+	so.OnPeer = func(id string) { sendPeer <- id }
 	ro := testOpts(f, "dev-recv")
 	ro.NodeKeyPath = recvKey
+	recvPeer := make(chan string, 1)
+	ro.OnPeer = func(id string) { recvPeer <- id }
 	sendErr := make(chan error, 1)
 	var sender *Client
 	go func() {
@@ -373,6 +377,23 @@ func TestRevocationGateAndLastPeer(t *testing.T) {
 	}
 	if slk != rlk {
 		t.Fatal("双方派生的长期链路密钥不一致")
+	}
+	// OnPeer 在 PAKE 身份核对后回调双方各自对端 node_id（早于传输完成）
+	select {
+	case got := <-sendPeer:
+		if got != rc.id.id {
+			t.Fatalf("发送侧 OnPeer=%s want %s", got, rc.id.id)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("发送侧 OnPeer 未回调")
+	}
+	select {
+	case got := <-recvPeer:
+		if got != sender.id.id {
+			t.Fatalf("接收侧 OnPeer=%s want %s", got, sender.id.id)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("接收侧 OnPeer 未回调")
 	}
 
 	// 撤销接收方 → 发送方 gate 拒绝

@@ -78,8 +78,8 @@ p2pc doctor --json                     # 环境自检 {"ok":bool,"checks":[...]}
 ```
 
 **人类与 AI 使用流程（2026-12-19 易用性优化）**：
-- 人类：缺省全人读文案 + 交互接受门；错误在 stderr 追加 `提示:` 可操作建议；`p2pc doctor` 自检、`devices audit` 看审计、`send --text` 发文本、`recv` 控制字符转义展示且绝不自动写剪贴板。
-- AI/脚本：`p2pc capabilities --json` / `version --json` / `doctor --json` 三步发现；`send/recv --json` 输出 NDJSON 事件（`code`/`pair_code`/`pair_request`/`progress`/`trust`/`text`/`done`/`error`），`error` 事件带稳定 `code` + `hint`（未知错误 `command_failed`）；退出码统一 `0/1/2`；口令走 `PB_P2P_CODE` env（`p2pc recv -`）不进 argv。完整契约、错误码表与配方见 [docs/AI-USAGE.md](./docs/AI-USAGE.md)。
+- 人类：缺省全人读文案 + 交互接受门；错误在 stderr 追加 `提示:` 可操作建议；PAKE 后立即显示「对端身份已核对（短 ID）」，非 TTY 交互门有明确提示；`p2pc doctor` 自检、`devices list` 带本机短 ID、`devices audit` 看审计、`send --text` 发文本、`recv` 控制字符转义展示且绝不自动写剪贴板。
+- AI/脚本：`p2pc capabilities --json` / `version --json` / `doctor --json` 三步发现；`send/recv --json` 输出 NDJSON 事件（`code`/`pair_code`/`pair_request`/`peer`/`progress`/`trust`/`text`/`done`/`error`），`sync --json` 输出 `daemon_*` 生命周期事件；`error` 事件带稳定 `code` + `hint`（未知错误 `command_failed`）；退出码统一 `0/1/2`；口令走 `PB_P2P_CODE` env（`p2pc recv -`）不进 argv。完整契约、错误码表与配方见 [docs/AI-USAGE.md](./docs/AI-USAGE.md)。
 
 CLI 缺省 registry 是 `http://127.0.0.1:12346`（本机自建场景）；`--registry` 传裸域名自动走 DNS SRV（`_p2pc._tcp.<域>`）发现，多源 failover 用 `--registries`（或 `PB_P2P_REGISTRIES`）。
 

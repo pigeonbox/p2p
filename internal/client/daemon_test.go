@@ -45,11 +45,18 @@ func TestDaemonReconnectAndLeaseRenewal(t *testing.T) {
 
 	dir := t.TempDir()
 	opt := Options{Registry: srv.URL, NodeKeyPath: filepath.Join(dir, "node.key"), Quiet: true}
+	var evMu sync.Mutex
+	var events []DaemonEvent
 	d, err := NewDaemon(opt, DaemonOptions{
 		Heartbeat:   15 * time.Millisecond,
 		BackoffBase: 5 * time.Millisecond,
 		BackoffMax:  30 * time.Millisecond,
 		LeaseTTL:    time.Minute,
+		OnEvent: func(ev DaemonEvent) {
+			evMu.Lock()
+			events = append(events, ev)
+			evMu.Unlock()
+		},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -92,6 +99,22 @@ func TestDaemonReconnectAndLeaseRenewal(t *testing.T) {
 	audit, _ := os.ReadFile(DefaultAuditLogPath(ResolveDeviceStorePath(opt.NodeKeyPath)))
 	if !strings.Contains(string(audit), "daemon_reconnected") || !strings.Contains(string(audit), "daemon_stopped") {
 		t.Fatalf("审计缺少重连/停止事件: %s", audit)
+	}
+	// OnEvent 生命周期事件：starting → reconnecting* → reconnected → stopped
+	evMu.Lock()
+	got := append([]DaemonEvent(nil), events...)
+	evMu.Unlock()
+	seen := map[string]bool{}
+	for _, ev := range got {
+		seen[ev.Event] = true
+		if ev.NodeID == "" || ev.ShortID == "" {
+			t.Fatalf("事件缺 node/short id: %+v", ev)
+		}
+	}
+	for _, want := range []string{"daemon_starting", "daemon_reconnecting", "daemon_reconnected", "daemon_stopped"} {
+		if !seen[want] {
+			t.Fatalf("OnEvent 缺事件 %q（got=%v）", want, got)
+		}
 	}
 }
 
