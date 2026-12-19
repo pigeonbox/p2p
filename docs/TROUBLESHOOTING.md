@@ -23,6 +23,25 @@ p2pc doctor --registry http://r:12346 --json   # 机读(退出码 1=有阻断项
 
 自检只读：不创建密钥、不注册节点、不发公告。`warn` 不改退出码（降级仍可传）。
 
+## 机器可读错误码（`--json` error 事件）
+
+`p2pc send --json` / `p2pc recv --json` 的 `error` 事件带 `{"event":"error","code":"...","msg":"...","hint":"..."}`
+（人读模式在 `✗` 行后打印同一 `提示:`）。先用 `p2pc capabilities --json` 获取实时错误码清单，
+完整说明与自动化配方见 [AI-USAGE.md](./AI-USAGE.md) §2.2：
+
+| code | 含义 | 动作 |
+|---|---|---|
+| `version_mismatch` | 双端 wire 协议版本不同（严格等值；v6 拒 v5/v4） | 双端升级到同版本，`p2pc version --json` 核对 |
+| `device_revoked` | 对端处于设备表撤销墓碑 | `p2pc devices remove` 后双方重新 `--trust` |
+| `device_store_error` | 设备表/索引存储损坏、高版本或权限错误 | `p2pc devices list --json` 检查/修复或移走坏文件 |
+| `pair_code_invalid` | 配对码不存在/过期/被拒/已用 | 让对方重新亮码（5 分钟有效、一次性） |
+| `peer_not_found` | 注册中心解析不到口令 | 核对口令/注册中心（`p2pc doctor --json`）；确认发送方已公告 |
+| `proxy_invalid` | `PB_P2P_PROXY` 语法非法 | 修正为 `socks5://` 或 `http://`，或留空直连 |
+| `text_message_invalid` | 文本超限/非法 UTF-8/被拒收 | ≤64KiB UTF-8；大内容用文件发送；启用接受门 |
+| `no_files` | 发送过滤后无文件 | 检查路径与 `--exclude`/`--exclude-file` |
+| `timeout` | 网络/注册中心/控制面等待超时 | `p2pc doctor --json`；可加 `--no-punch` 走中继 |
+| `command_failed` | 其它运行时失败 | 读 `msg` / stderr 重试或排查 |
+
 ## 症状 → 排查路径
 
 | 症状 | 第一步 | 日志看点 |

@@ -9,7 +9,7 @@
 
 **Standalone device-to-device transfer**: passphrase-derived identity (PAKE), no accounts, no same-LAN requirement — UDP hole-punching first, encrypted-relay fallback, QUIC multi-stream resumable transfers. Works entirely on its own; optionally serves as the direct-transfer engine of PigeonBox.
 
-产品定位、与 PigeonBox 的边界与拆分路线见 [docs/PRODUCT.md](./docs/PRODUCT.md)；连不上/直传异常按症状查 [docs/TROUBLESHOOTING.md](./docs/TROUBLESHOOTING.md)（含 `p2pc doctor` 环境自检）。
+产品定位、与 PigeonBox 的边界与拆分路线见 [docs/PRODUCT.md](./docs/PRODUCT.md)；连不上/直传异常按症状查 [docs/TROUBLESHOOTING.md](./docs/TROUBLESHOOTING.md)（含 `p2pc doctor` 环境自检）；**AI agent / 自动化调用**见 [docs/AI-USAGE.md](./docs/AI-USAGE.md)（机器可读契约、NDJSON 事件、错误码与配方）。
 
 ## 三个组件
 
@@ -67,7 +67,19 @@ p2pc sync --registry http://home.enjoye.top:56788 --heartbeat 30s  # 守护：�
 # 文本/剪贴板小消息（wire v6；≤64KiB UTF-8；对端须 v6 同版）
 p2pc send --text "会议改到 15:00" --name "备注" --registry http://home.enjoye.top:56788
 p2pc recv XXXX-XXXX-XXXX --registry http://home.enjoye.top:56788 --yes  # 缺省人工确认；--json 发 text 事件；不自动写剪贴板
+
+# 设备表审计（与 p2pc-web「我的设备」页同源 audit.log）
+p2pc devices audit --limit 20          # --json 机读 {"path","events":[...]}
+
+# 能力发现 / 版本 / 机器可读契约（AI agent 与脚本首选入口）
+p2pc capabilities --json               # 命令/协议版本/事件/错误码/退出码/env 清单
+p2pc version --json                    # version/commit/built/wire_version/sync_subprotocol_version
+p2pc doctor --json                     # 环境自检 {"ok":bool,"checks":[...]}（退出码 1=有阻断）
 ```
+
+**人类与 AI 使用流程（2026-12-19 易用性优化）**：
+- 人类：缺省全人读文案 + 交互接受门；错误在 stderr 追加 `提示:` 可操作建议；`p2pc doctor` 自检、`devices audit` 看审计、`send --text` 发文本、`recv` 控制字符转义展示且绝不自动写剪贴板。
+- AI/脚本：`p2pc capabilities --json` / `version --json` / `doctor --json` 三步发现；`send/recv --json` 输出 NDJSON 事件（`code`/`pair_code`/`pair_request`/`progress`/`trust`/`text`/`done`/`error`），`error` 事件带稳定 `code` + `hint`（未知错误 `command_failed`）；退出码统一 `0/1/2`；口令走 `PB_P2P_CODE` env（`p2pc recv -`）不进 argv。完整契约、错误码表与配方见 [docs/AI-USAGE.md](./docs/AI-USAGE.md)。
 
 CLI 缺省 registry 是 `http://127.0.0.1:12346`（本机自建场景）；`--registry` 传裸域名自动走 DNS SRV（`_p2pc._tcp.<域>`）发现，多源 failover 用 `--registries`（或 `PB_P2P_REGISTRIES`）。
 

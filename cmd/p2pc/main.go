@@ -21,6 +21,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/oekit/concurrency/async"
@@ -68,9 +69,13 @@ func main() {
 		devicesCmd(os.Args[2:])
 	case "sync":
 		syncCmd(os.Args[2:])
+	case "capabilities":
+		capabilitiesCmd(os.Args[2:])
+	case "version":
+		versionCmd(os.Args[2:])
 	case "-h", "--help", "help":
 		usage()
-	case "-v", "--version", "version":
+	case "-v", "--version":
 		fmt.Printf("p2pc %s (commit %s, built %s)\n", version.Version, version.BuildCommit, version.BuildTime)
 	default:
 		fmt.Fprintf(os.Stderr, "未知子命令: %s\n\n", cmd)
@@ -96,7 +101,9 @@ func usage() {
                     服务进程调用方(server supervisor)的硬化通道）
   p2pc devices list|show <id>|revoke <id> [--reason 原因]|remove <id>
                   [--key PATH] [--devices PATH] [--json]
-                  持久设备表（P1）：信任/撤销墓碑/审计；已撤销设备配对被拒
+                  持久设备表（P1）：信任/撤销墓碑；已撤销设备配对被拒
+  p2pc devices audit [--limit 20] [--devices PATH] [--json]
+                  查看最近审计事件（device_trusted/revoked/removed/peer_denied/daemon_*）
   p2pc sync [--registry URL] [--key PATH] [--name 显示名]
                   [--heartbeat 30s] [--lease-ttl 1h]    设备表常驻守护（P1）：
                   租约续租 + 心跳重读设备表 + 断网指数退避重连
@@ -106,6 +113,19 @@ func usage() {
   p2pc doctor [--registry URL] [--key PATH] [--relay HOST:PORT] [--json]
                   [--timeout 3s]              直传环境自检(密钥/注册中心/
                   反射器/中继;退出码 1=有阻断项)
+  p2pc capabilities [--json]                  机器可读能力/协议版本/事件/错误码清单
+  p2pc version [--json]                       版本与协议信息（-v/--version 同文本）
+
+常用示例:
+  发文件(自动生成口令):      p2pc send 报告.pdf --registry http://r:12346
+  收文件(口令经 env 不进 argv): PB_P2P_CODE=XXXX-XXXX-XXXX p2pc recv - --yes
+  发文本(<=64KiB):          p2pc send --text "会议改到 15:00" --registry http://r:12346
+  机读全流程:               p2pc send 报告.pdf --json
+                            p2pc recv - --json --yes
+  设备/审计:                p2pc devices list --json
+                            p2pc devices audit --limit 20 --json
+  排障自检:                 p2pc doctor --json
+  AI/脚本发现能力:          p2pc capabilities --json
 
 说明:
   --registry   p2pd 注册中心基址(默认 http://127.0.0.1:12346)
@@ -138,8 +158,13 @@ func usage() {
                --trust 才能共享同一条 PAKE 派生的长期链路密钥）；已撤销设备
                在配对门直接拒绝（需先 p2pc devices remove 才可重新配对）
   --devices    设备表路径（缺省随 --key 目录 devices.json；env PB_P2P_DEVICES_FILE）
-  --json       NDJSON 事件流(code/pair_code/pair_request/done/error),供程序
-               调用方解析;缺省纯文本
+  --json       NDJSON 事件流(code/pair_code/pair_request/trust/text/done/
+               error 等;error 带 code/hint),供程序调用方与 AI agent 解析;
+               缺省纯文本。单文档 --json 命令(doctor/devices/capabilities/
+               version/directory)输出一个 JSON 对象,失败时 error 事件同码
+  AI / 自动化 先看 p2pc capabilities --json；完整事件/错误码/退出码/配方见
+               docs/AI-USAGE.md（stdout=数据,stderr=日志;退出码 0/1/2）
+  退出码       0=成功 · 1=运行时失败/doctor 阻断 · 2=参数/用法错误
   --invite-to  发送后向名录对端信箱投递密封邀请(收端 NAT 后可达;
                发邀请=自愿入名录;失败仅告警不影响发送)
   mailbox      邀请 = 口令 bearer;开箱以名录 box_pub 验真,失败即跳过;
@@ -178,6 +203,12 @@ func setupLogger(level string, pretty bool, dir string) {
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "✗", err)
 		os.Exit(2)
+	}
+	if jsonOut {
+		// --json：传输进度转 stdout progress 事件，其余日志仍走 stderr 文本面。
+		base := slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: lv})
+		slog.SetDefault(slog.New(&jsonProgressHandler{next: base}))
+		return
 	}
 	if pretty {
 		if h, _ := newUIHandler(os.Stderr, lv); h != nil {
@@ -435,6 +466,9 @@ func printCode(code string) {
 var jsonOut bool
 
 // emitEvent JSON 模式发一行 NDJSON 事件(非 JSON 模式静默)。
+// stdout 写串行化（后台 progress 日志协程与主流程事件不交错）。
+var emitMu sync.Mutex
+
 func emitEvent(kind string, fields map[string]any) {
 	if !jsonOut {
 		return
@@ -444,13 +478,28 @@ func emitEvent(kind string, fields map[string]any) {
 		m[k] = v
 	}
 	b, _ := json.Marshal(m)
+	emitMu.Lock()
 	fmt.Println(string(b))
+	emitMu.Unlock()
+}
+
+// emitErrorEvent 输出带稳定 code/可选 hint 的 error 事件（保留 msg 键兼容旧消费者）。
+func emitErrorEvent(err error, extra map[string]any) {
+	cls := classifyError(err)
+	fields := map[string]any{"msg": err.Error(), "code": cls.Code}
+	if cls.Hint != "" {
+		fields["hint"] = cls.Hint
+	}
+	for k, v := range extra {
+		fields[k] = v
+	}
+	emitEvent("error", fields)
 }
 
 // failJSON 错误路径(JSON 模式发 error 事件后按 fail 语义退出)。
 func failJSON(err error) {
 	if jsonOut {
-		emitEvent("error", map[string]any{"msg": err.Error()})
+		emitErrorEvent(err, nil)
 		runExitCleanup()
 		os.Exit(1)
 	}
@@ -862,7 +911,7 @@ func finishRecv(files []string, err error) {
 			fmt.Fprintf(os.Stderr, "✗ 部分失败(已收 %d 个): %v\n", len(files), err)
 		}
 		if jsonOut {
-			emitEvent("error", map[string]any{"msg": err.Error(), "files": len(files)})
+			emitErrorEvent(err, map[string]any{"files": len(files)})
 			os.Exit(1)
 		}
 		fail(err)
@@ -947,6 +996,9 @@ func parseArgs(fs *flag.FlagSet, args []string) error {
 func fail(err error) {
 	runExitCleanup()
 	fmt.Fprintf(os.Stderr, "✗ %v\n", err)
+	if hint := classifyError(err).Hint; hint != "" {
+		fmt.Fprintf(os.Stderr, "  提示: %s\n", hint)
+	}
 	os.Exit(1)
 }
 
