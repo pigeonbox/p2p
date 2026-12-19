@@ -126,6 +126,7 @@ make smoke                          # 冒烟:注册/公告/解析/信令/直传�
 | **传输协议 v6（破坏性）** | 文本/剪贴板小消息 `MsgText`/`MsgTextAck`（≤64KiB UTF-8、接受门缺省拒绝、展示控制字符转义、不自动写剪贴板）+ 同步子协议消息类型预留；帧格式/密码学/文件传输 1–11 不变，严格等值——**双端须同为 v6**（v5 端在协商层可读拒绝；v0.24.0 起） | ✅ v0.24.0 |
 | **同步索引交换 v0（P2 引擎）** | `FolderIndex` JSON 索引（0600 原子写、损坏 fail-closed、name/size/mtime/deleted/seq、tombstone/rename）+ `RunSyncSession`（Hello sv=1/预期 node_id 校验、全量/增量分片 512KiB ≤1MB、10 万条/64MiB 限额、异 index_id 可读拒绝、CheckPeer 撤销复查）；CLI/daemon/网页与块交换后续 | ✅ v0.25.0（引擎） |
 | **同步块交换 v0（P3 引擎）** | `SyncBlock` 块表（128KiB–16MiB、<2000 块规则、流式 sha256）+ `RunSyncFileSession`（索引交换后双向拉块、只重传缺失/损坏块、`.sync-part` 跨会话续传、原子改名、空文件、符号链接拒绝、单 `wire.Conn` 顺序请求-应答兼容中继、数据帧 ≤256KiB、`CheckPeer` 复查）；CLI/daemon/扫描/多流优化后续 | ✅ v0.28.0（引擎） |
+| **同步扫描/版本向量/冲突 v0（P4 引擎）** | `ScanFolder`（周期全扫、跳过符号链接/.sync-part、块表）+ `FolderIndex.UpdateFromScan`（幂等、版本计数/seq/墓碑/复活、原子写）+ `SyncVersion{device_prefix,count}` + `MergeSyncEntries`（支配/并发/删除-修改规则、确定性冲突副本 `<name>.sync-conflict-...`、对称合并不丢数据）；文件层物化/CLI/daemon/P5 后续 | ✅ v0.29.0（引擎） |
 | **投递到柜（PigeonBox 桥）** | p2pc-web 接收完成后经 Box 公开 API（`/share/file/` + X-API-Key）转存为快递柜分享换取 6 位取件码；配置文件柜地址+API Key 即用，Box 侧零改动（Wave A1，见 docs/PRODUCT.md） | ✅ v0.8.0 |
 
 **豁免四 R1 体验小包（2026-12-16 拍板）**：p2pc-web 二维码（口令/配对码/浏览器直下链接，前端本地生成）；p2pc-web LAN 轻接入（`--addr` 非回环 + 手机扫码一次性登录）；p2pc CLI `--exclude`/`--exclude-file`、`--stdin`/`--name`、`--rename`/`--overwrite`、`--stdout`（仅单文件）；详见 [docs/PRODUCT.md](./docs/PRODUCT.md)。以上均不改 wire。
