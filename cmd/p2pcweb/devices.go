@@ -12,7 +12,6 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
-	"os"
 	"strings"
 	"time"
 
@@ -112,7 +111,7 @@ func (s *Server) handleDevicesList(w http.ResponseWriter, _ *http.Request) {
 		"devices":  devices,
 		"path":     path,
 		"presence": pres,
-		"audit":    readAuditTail(client.DefaultAuditLogPath(path), 20),
+		"audit":    client.ReadAuditTail(client.DefaultAuditLogPath(path), 20),
 	}
 	if id, ok := client.ReadLocalNodeID(s.nodeKeyPath); ok {
 		resp["node_id"] = id
@@ -223,55 +222,4 @@ func (s *Server) handlePresence(w http.ResponseWriter, r *http.Request) {
 		"enabled": s.presence.Enabled(),
 		"port":    s.presence.Port(),
 	})
-}
-
-// readAuditTail 读取审计日志尾部（最多 128KiB 窗口）并返回最后 limit 条合法事件；
-// 文件缺失/损坏行按空/跳过处理（审计只作展示，不阻塞设备表 fail-closed 口径）。
-func readAuditTail(path string, limit int) []client.AuditEvent {
-	out := []client.AuditEvent{}
-	if limit <= 0 || strings.TrimSpace(path) == "" {
-		return out
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return out
-	}
-	defer func() { _ = f.Close() }()
-	fi, err := f.Stat()
-	if err != nil {
-		return out
-	}
-	const maxWindow = 128 << 10
-	off := int64(0)
-	if fi.Size() > maxWindow {
-		off = fi.Size() - maxWindow
-	}
-	if _, err := f.Seek(off, io.SeekStart); err != nil {
-		return out
-	}
-	b, err := io.ReadAll(io.LimitReader(f, maxWindow))
-	if err != nil {
-		return out
-	}
-	lines := strings.Split(string(b), "\n")
-	start := 0
-	if off > 0 && len(lines) > 0 {
-		start = 1 // 窗口起点可能截在行中间，丢首行
-	}
-	events := make([]client.AuditEvent, 0, limit)
-	for _, ln := range lines[start:] {
-		ln = strings.TrimSpace(ln)
-		if ln == "" {
-			continue
-		}
-		var ev client.AuditEvent
-		if err := json.Unmarshal([]byte(ln), &ev); err != nil {
-			continue
-		}
-		events = append(events, ev)
-	}
-	if len(events) > limit {
-		events = events[len(events)-limit:]
-	}
-	return events
 }

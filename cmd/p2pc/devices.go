@@ -135,6 +135,8 @@ func devicesUsage() {
   p2pc devices show <node_id|短ID|前缀> [--devices PATH] [--json]
   p2pc devices revoke <node_id|短ID|前缀> [--reason 原因] [--devices PATH]
   p2pc devices remove <node_id|短ID|前缀> [--devices PATH]   （撤销墓碑的重新配对前置）
+  p2pc devices audit [--limit 20] [--devices PATH] [--json]
+                   查看最近审计事件（device_trusted/revoked/removed/peer_denied/daemon_*）
 
 设备表缺省 ~/.fcb-p2p/devices.json（随 --key 目录；env PB_P2P_DEVICES_FILE 可覆盖）。
 信任由 p2pc send/recv --trust 在会话成功后写入（双方都加 --trust 才能共享链路密钥）。
@@ -152,20 +154,56 @@ func devicesCmd(args []string) {
 	devicesPath := ""
 	jsonFlag := false
 	reason := ""
+	limit := 20
 	fs.StringVar(&keyPath, "key", keyPath, "节点身份密钥路径（设备表缺省跟随其目录）")
 	fs.StringVar(&devicesPath, "devices", "", "设备表路径（缺省跟随 --key 目录 / env PB_P2P_DEVICES_FILE）")
 	fs.BoolVar(&jsonFlag, "json", false, "JSON 输出")
 	fs.StringVar(&reason, "reason", "", "撤销原因（revoke 用）")
+	fs.IntVar(&limit, "limit", 20, "audit 返回最近 N 条（1..200）")
 	if err := parseArgs(fs.FlagSet, args[1:]); err != nil {
 		os.Exit(2)
 	}
+	jsonOut = jsonFlag
+	defer func() { jsonOut = false }()
 	path := devicesPath
 	if path == "" {
 		path = client.ResolveDeviceStorePath(keyPath)
 	}
+	if action == "audit" {
+		lim := limit
+		if lim < 1 {
+			lim = 20
+		}
+		if lim > 200 {
+			lim = 200
+		}
+		auditPath := client.DefaultAuditLogPath(path)
+		events := client.ReadAuditTail(auditPath, lim)
+		if jsonFlag {
+			b, _ := json.MarshalIndent(map[string]any{"path": auditPath, "events": events}, "", "  ")
+			fmt.Println(string(b))
+			return
+		}
+		if len(events) == 0 {
+			fmt.Println("（暂无审计事件）")
+			return
+		}
+		for _, ev := range events {
+			short := ""
+			if ev.NodeID != "" {
+				short = client.ShortNodeID(ev.NodeID)
+			}
+			if ev.Detail != "" {
+				fmt.Printf("%s  %-16s  %-11s  %s\n", ev.Time.Local().Format(time.RFC3339), ev.Event, short, ev.Detail)
+			} else {
+				fmt.Printf("%s  %-16s  %s\n", ev.Time.Local().Format(time.RFC3339), ev.Event, short)
+			}
+		}
+		return
+	}
 	st, err := client.OpenDeviceStore(path)
 	if err != nil {
-		fail(err)
+		failJSON(err)
 	}
 	switch action {
 	case "list":
@@ -183,6 +221,7 @@ func devicesCmd(args []string) {
 			fmt.Println("（设备表为空）")
 			return
 		}
+		fmt.Printf("%-9s  %-8s  %-18s  %s\n", "SHORT_ID", "STATE", "NAME", "NODE_ID")
 		for _, r := range recs {
 			printDevice(r)
 		}
@@ -193,7 +232,7 @@ func devicesCmd(args []string) {
 		}
 		rec, err := findDevice(st, fs.Arg(0))
 		if err != nil {
-			fail(err)
+			failJSON(err)
 		}
 		if jsonFlag {
 			b, _ := json.MarshalIndent(toDeviceJSON(rec), "", "  ")
@@ -208,11 +247,11 @@ func devicesCmd(args []string) {
 		}
 		rec, err := findDevice(st, fs.Arg(0))
 		if err != nil {
-			fail(err)
+			failJSON(err)
 		}
 		updated, err := st.Revoke(rec.NodeID, reason)
 		if err != nil {
-			fail(err)
+			failJSON(err)
 		}
 		_ = client.AppendAudit(client.DefaultAuditLogPath(path), client.AuditEvent{
 			Event: "device_revoked", NodeID: updated.NodeID, Detail: reason,
@@ -231,18 +270,25 @@ func devicesCmd(args []string) {
 		}
 		rec, err := findDevice(st, fs.Arg(0))
 		if err != nil {
-			fail(err)
+			failJSON(err)
 		}
 		removed, err := st.Remove(rec.NodeID)
 		if err != nil {
-			fail(err)
+			failJSON(err)
 		}
 		if !removed {
-			fail(fmt.Errorf("设备不在表中: %s", rec.NodeID[:12]))
+			failJSON(fmt.Errorf("设备不在表中: %s", rec.NodeID[:12]))
 		}
 		_ = client.AppendAudit(client.DefaultAuditLogPath(path), client.AuditEvent{
 			Event: "device_removed", NodeID: rec.NodeID,
 		})
+		if jsonFlag {
+			b, _ := json.MarshalIndent(map[string]any{
+				"removed": true, "node_id": rec.NodeID, "short_id": client.ShortNodeID(rec.NodeID),
+			}, "", "  ")
+			fmt.Println(string(b))
+			return
+		}
 		fmt.Printf("已移除设备记录 %s（%s…）\n", client.ShortNodeID(rec.NodeID), rec.NodeID[:12])
 	default:
 		fmt.Fprintf(os.Stderr, "✗ 未知 devices 子命令: %s\n", action)

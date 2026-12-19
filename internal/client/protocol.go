@@ -39,6 +39,9 @@ import (
 //	                  文件传输帧 1-11 与帧格式/密码学不变，仍严格等值。
 const protoVersion = 6
 
+// WireProtocolVersion 返回当前直传 wire 协议版本（供 capabilities/诊断展示）。
+func WireProtocolVersion() int { return protoVersion }
+
 // versionFrame 协商帧。floor 字段已随 N-1 兼容窗口一并删除——本端不再
 // 声明可降级下限,收到含 floor 的对端帧也不再采信(那是旧协议形态)。
 type versionFrame struct {

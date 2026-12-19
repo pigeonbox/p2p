@@ -52,6 +52,8 @@
 
 **2026-12-19 P2-B 同步索引交换引擎（用户「继续你来搞吧」授权）**：`internal/client/sync_index.go` + `sync_protocol.go` 落地同步子协议 v0（`MsgSync*` 20–25）：`FolderIndex` JSON 索引（`sync/<folder_id>.json`，version 1，0600 原子写，损坏 fail-closed，条目 name/size/mtime_ms/deleted/seq，本地 Upsert/Delete/Rename/PutBatch、`applyFull`/`applyUpdate` 严格校验）；`RunSyncSession` 双向索引交换（Hello sv=1 + 预期 peer node_id 校验、Config 双向、发起者全量/增量/空操作推送 → 对端应用确认 → 反向推送 → 确认；512KiB 分片不破 1MB 帧；10 万条/64MiB 限额；非空异 index_id 可读拒绝；中途错误 drain 防半双工互阻塞；每步 `CheckPeer` 信任/撤销复查）；测试覆盖随机条目全量→增量→反向收敛、1 万条目多分片、超限/异 index_id/非法条目负对照与 TOCTOU 门。**仍待**：CLI/daemon 同步接线与扫描器、P3 块交换、P4 版本向量/冲突、P5 网页同步面板、安全评审与 hub#559 随包。
 
+**2026-12-19 易用性深优化（人类 + AI 使用流程）**：p2pc CLI 新增 `capabilities --json`（`p2pc.capabilities/v1`：命令/协议版本/事件/错误码/退出码/env/安全纪律）与 `version --json`；新增 `devices audit`（人读/`--json`，与 p2pc-web 共用 `client.ReadAuditTail`）；`--json` error 事件增稳定 `code`/`hint`（`version_mismatch`/`device_revoked`/`pair_code_invalid`/`peer_not_found`/`proxy_invalid`/`text_message_invalid`/`device_store_error`/`no_files`/`timeout`/`command_failed`），人读模式 stderr `✗` 后附 `提示:`；`devices remove --json`、`devices list` 表头、usage 示例/退出码说明补齐；新增 `docs/AI-USAGE.md`（契约、事件表、错误码、配方与安全纪律）并在 README/TROUBLESHOOTING 互链。
+
 联邦（名录/信箱/口令联邦路由）**不在冻结范围内**，继续随 PigeonBox 产品迭代。
 
 ## 三阶段拆分路线

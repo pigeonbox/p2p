@@ -1,9 +1,11 @@
 package main
 
 import (
+	"encoding/json"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/pigeonbox/p2p/internal/client"
 )
@@ -45,5 +47,42 @@ func TestFindDevice(t *testing.T) {
 	}
 	if _, err := findDevice(st, ""); err == nil {
 		t.Fatal("空参数应报错")
+	}
+}
+
+// TestDevicesAuditCmd devices audit --json 输出最近审计事件（人类/机器共用口径）。
+func TestDevicesAuditCmd(t *testing.T) {
+	dir := t.TempDir()
+	devPath := filepath.Join(dir, "devices.json")
+	auditPath := client.DefaultAuditLogPath(devPath)
+	id := strings.Repeat("a", 64)
+	for i, ev := range []string{"device_trusted", "device_revoked", "device_removed"} {
+		if err := client.AppendAudit(auditPath, client.AuditEvent{
+			Time: time.Date(2026, 12, 19, 1, 2, i, 0, time.UTC), Event: ev, NodeID: id, Detail: "test",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out := captureStdout(t, func() {
+		devicesCmd([]string{"audit", "--devices", devPath, "--limit", "2", "--json"})
+	})
+	var doc struct {
+		Path   string              `json:"path"`
+		Events []client.AuditEvent `json:"events"`
+	}
+	if err := json.Unmarshal([]byte(out), &doc); err != nil {
+		t.Fatalf("devices audit --json 非 JSON: %v\n%s", err, out)
+	}
+	if doc.Path != auditPath || len(doc.Events) != 2 || doc.Events[0].Event != "device_revoked" || doc.Events[1].Event != "device_removed" {
+		t.Fatalf("audit 输出异常: %+v", doc)
+	}
+	human := captureStdout(t, func() {
+		devicesCmd([]string{"audit", "--devices", devPath, "--limit", "2"})
+	})
+	if !strings.Contains(human, "device_revoked") || !strings.Contains(human, "device_removed") {
+		t.Fatalf("audit 人读输出异常: %s", human)
+	}
+	if jsonOut {
+		t.Fatal("devicesCmd 返回后应恢复 jsonOut=false")
 	}
 }
