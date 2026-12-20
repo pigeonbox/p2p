@@ -54,8 +54,8 @@ p2pc doctor --json          # 只读环境自检：{"ok":bool,"checks":[{name,st
 | `daemon_reconnecting` | `node_id`,`short_id`,`backoff`,`err` | 守护注册/续租失败，退避后重试 |
 | `daemon_stopped` | `node_id`,`short_id` | 守护退出（ctx/信号取消并注销租约后） |
 | `sync_scan` | `cycle`,`folder_id`,`root`,`added`,`updated`,`deleted`,`unchanged` | `sync-folder` 本地扫描更新索引结果（同步前，每周期一条） |
-| `sync_error` | `cycle`,`code`,`msg`,`hint?` | `sync-folder --interval` 单周期可恢复失败（不终止循环，等待下一周期） |
-| `sync_stopped` | `folder_id`,`cycles` | `sync-folder --interval` 收到 SIGINT/SIGTERM 优雅停止（退出码 0） |
+| `sync_error` | `folder_id`,`cycle`,`code`,`msg`,`hint?` | 周期同步单周期可恢复失败（不终止循环，等待下一周期） |
+| `sync_stopped` | `folder_id`,`cycles` | 周期同步/计划收到 SIGINT/SIGTERM 优雅停止（退出码 0） |
 | `done` | `kind` +（`recv`: `files`,`paths[]`; `sync-folder`: `cycle`,`folder_id`,`root`,`peer_node_id`,`peer_short_id`,`files_updated`,`files_skipped`,`blocks_requested`,`blocks_received`,`bytes_received`,`blocks_served`,`bytes_served`） | 会话成功结束（`sync-folder` 每周期一条） |
 | `error` | `code`,`msg`,`hint?` +（`recv` 部分失败: `files`） | 运行时失败；`code` 为稳定错误码（见 §3） |
 
@@ -189,7 +189,31 @@ p2pc sync-folder --peer <短ID|node_id> --folder-id <32位hex> --root ~/Sync/项
   `--interval >0` 时单周期失败改为 `sync_error` 并继续下一周期，信号停止输出 `sync_stopped`；
 - 周期模式不终止单周期失败（网络抖动/对端暂离会下周期重试）；长期配置/多目录编排当前以服务启动参数或 supervisor 承载。
 
-### 3.7 环境自检与代理
+### 3.7 持久同步计划与多目录编排（p2pc sync-plan）
+
+```bash
+# 登记计划（sync/plans.json，0600 原子写；folder_id 唯一；对端须已 --trust）
+p2pc sync-plan add --peer <短ID|node_id> --folder-id <32hex> --root ~/Sync/项目A \
+  --interval 30s --watch --json
+# {"plan":{"folder_id":"...","peer_node_id":"...","peer_short_id":"...","root":"...","interval":"30s","watch":true},"path":".../sync/plans.json"}
+p2pc sync-plan list --json     # {"path":"...", "plans":[...]}
+p2pc sync-plan remove <folder_id|唯一前缀> --json   # {"removed":true,"plan":{...}}
+
+# 运行全部计划直到 SIGINT/SIGTERM（双方设备各自运行）
+p2pc sync-plan run --registry http://127.0.0.1:12346 --json
+# 每计划独立周期循环：sync_scan → peer → done；失败 sync_error（带 folder_id/cycle）；
+# 同对端多目录串行（避免共用 rendezvous code 冲突）、不同对端并行；
+# --watch 计划额外用 fsnotify 监听本地目录变更（防抖）提前触发，周期全扫兜底；
+# 停止时每计划输出 {"event":"sync_stopped","folder_id":"...","cycles":N}（退出码 0）。
+```
+
+- 计划只存配置（folder_id / peer_node_id / root / interval / watch），不存密钥/口令；运行前逐条校验
+  对端设备表 trusted+link_key、根目录可用、索引可打开，任一失败即 fail-closed；
+- `--watch` 使用 `fsnotify`（依赖图中既有模块，转直接依赖）递归监听并自动补新子目录，忽略 `.sync-part`；
+  文件变更经 300ms 防抖触发下一轮；即使监听失败/漏事件，interval 全周期扫描仍兜底；
+- 单周期失败（对端暂离/撤销/网络抖动）继续等待下一周期；撤销后持续 `sync_error` 直到恢复信任或停止。
+
+### 3.8 环境自检与代理
 
 ```bash
 p2pc doctor --registry http://r:12346 --json
@@ -217,7 +241,7 @@ PB_P2P_PROXY=socks5://127.0.0.1:1080 p2pc send 报告.pdf --json
 
 ## 5. 未来/边界
 
-- 同步引擎已提供 CLI 入口 `p2pc sync-folder`（一次性与 `--interval` 周期循环：扫描 + 可信会话 + 索引/块交换）；
-  **仍待**：持久同步计划/多目录编排、文件层冲突副本物化、版本向量接入索引交换、watcher、p2pc-web 同步面板；
+- 同步引擎已提供 `p2pc sync-folder`（一次性/`--interval` 周期）与 `p2pc sync-plan`（持久计划/多目录编排/
+  `--watch` fsnotify 触发）；**仍待**：文件层冲突副本物化、版本向量接入索引交换、p2pc-web 同步面板；
   `p2pc capabilities --json` 的 `commands[]` 会随新命令同步更新。
 - `p2pc capabilities --json` 的 `schema` / `schema_version` 发生破坏性变更时会升版本；新增命令/字段为兼容增量。

@@ -71,6 +71,12 @@
 
 **2026-12-20 目录同步周期调度（用户「你来继续弄吧」授权，PR #149 / v0.34.0）**：`p2pc sync-folder` 新增 `--interval`（0=一次性；>0 周期循环直至 SIGINT/SIGTERM）：每周期「ScanFolder+UpdateFromScan（`sync_scan` 带 `cycle`）→ SyncWithPeer 索引+块交换（`done` 带 `cycle`）」；单周期失败（扫描/索引/对端未在线/撤销等）输出可恢复 `sync_error`（稳定 `code`/`hint`，复用 classifyError）并等待下一周期不终止；信号优雅停止输出 `sync_stopped`（`folder_id`/`cycles`，退出码 0）；新增 `runSyncFolderLoop` 调度循环单测；capabilities/usage/AI-USAGE/README/设计稿更新。**仍待**：持久同步计划与多目录编排、文件层冲突副本物化、版本向量接入 P2/P3、watcher、P5 面板、安全评审与随包。
 
+**2026-12-20 持久同步计划/多目录编排 + watcher（用户「你来弄吧 深度来弄」授权，PR #150 / v0.35.0）**：
+- `internal/client/sync_plan.go`：`sync/plans.json`（version 1，0600 原子写，损坏/高版本/重复/非法条目 fail-closed）`SyncPlanStore`（List/Add/Remove 唯一前缀/IntervalDuration，folder_id 唯一、root 绝对化、interval>0 缺省 30s）；
+- `p2pc sync-plan add|list|remove|run`：add 校验对端 trusted+link_key、根目录创建/符号链接拒绝；run 逐条预检（设备/根/索引/interval/watcher）后并发运行多计划——同对端多目录按 peer mutex 串行（避免共用 rendezvous code 冲突）、不同对端并行；单周期失败输出 `sync_error`（含 folder_id）并继续；信号停止每计划输出 `sync_stopped`（exit 0）；`--json` add/list/remove 单 JSON、run NDJSON；
+- `internal/client/watch.go`：`WatchFolder` 基于 `fsnotify`（依赖图中既有模块提升为直接依赖，零新模块）：递归目录监听、新建子目录自动补 watch、300ms 防抖合并通知、忽略 `.sync-part`、符号链接根拒绝；`--watch` 计划变更触发提前同步，interval 周期全扫兜底；
+- 测试：plan store CRUD/持久化/权限 0600/fail-closed/interval；WatchFolder 根/子目录触发、`.sync-part` 忽略、幂等 Close；runSyncPlans 多计划独立循环与错误续跑、watch 触发；CLI add/list/remove；capabilities/AI-USAGE/README/设计稿同步。**仍待**：文件层冲突副本物化、版本向量接入 P2/P3 交换流程、P5 网页同步面板、安全评审与 v6 随包。
+
 联邦（名录/信箱/口令联邦路由）**不在冻结范围内**，继续随 PigeonBox 产品迭代。
 
 ## 三阶段拆分路线
