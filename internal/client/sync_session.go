@@ -15,6 +15,7 @@ package client
 import (
 	"encoding/hex"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -145,6 +146,13 @@ func (c *Client) SyncWithPeer(peerID, folderID string, idx *FolderIndex, root st
 	// 审计：每次经可信会话发起的同步（成功/失败）写 audit.log（哈希链），
 	// 不含口令/会话密钥/文件内容；写审计失败仅告警不改变同步结果。
 	defer func() { c.recordSyncAudit(devPath, peer, fid, res, retErr) }()
+	// F4 缓解：同一设备同对端的同步会话跨进程互斥（rendezvous code 未含
+	// folder_id，避免 CLI/p2pc-web 并发抢同一注册中心信道；不同对端互不影响）。
+	lock, lerr := acquireLocalFileLock(SyncPeerLockPath(devPath, peer), syncPeerLockWait, syncPeerLockStale)
+	if lerr != nil {
+		return nil, fmt.Errorf("同对端同步会话互斥锁: %w", lerr)
+	}
+	defer lock.release()
 	st, err := OpenDeviceStore(devPath)
 	if err != nil {
 		return nil, fmt.Errorf("打开设备表: %w", err)
@@ -217,6 +225,19 @@ func (c *Client) SyncWithPeer(peerID, folderID string, idx *FolderIndex, root st
 		return nil, err
 	}
 	return c.runSyncOnChannel(ch, session, false, winner.base, self, peer, fid, idx, root, checkPeer)
+}
+
+var (
+	syncPeerLockWait  = 2 * time.Minute
+	syncPeerLockStale = 2 * time.Minute
+)
+
+// SyncPeerLockPath 同设备同对端同步会话锁路径（随设备表目录 sync/locks/）。
+func SyncPeerLockPath(devicesPath, peerNodeID string) string {
+	if strings.TrimSpace(devicesPath) == "" {
+		devicesPath = ResolveDeviceStorePath("")
+	}
+	return filepath.Join(filepath.Dir(devicesPath), "sync", "locks", strings.ToLower(peerNodeID)+".lock")
 }
 
 // recordSyncAudit 写同步成功/失败审计事件（best-effort，失败仅告警）。

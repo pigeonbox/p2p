@@ -197,3 +197,27 @@ func TestSSEStaleCursorFallsBackToSnapshot(t *testing.T) {
 		t.Fatalf("陈旧游标应回落 state 快照: %v", m)
 	}
 }
+
+// TestSSEReplayWindowBoundedByBytes F6：回放窗口同时受帧数与总字节上限
+// 约束（大日志帧不撑爆内存），仍保留最新帧。
+func TestSSEReplayWindowBoundedByBytes(t *testing.T) {
+	m := NewManager()
+	big := strings.Repeat("x", 300*1024)
+	for i := 0; i < 8; i++ {
+		m.broadcast(Event{Type: "log", Line: big})
+	}
+	evs := m.replaySSEEvents(context.Background(), 1)
+	if len(evs) == 0 || len(evs) >= 8 {
+		t.Fatalf("回放窗口未按字节裁剪: len=%d", len(evs))
+	}
+	total := 0
+	for _, e := range evs {
+		total += len(e.Data)
+	}
+	if total > sseReplayMaxBytes {
+		t.Fatalf("回放窗口超字节上限: %d > %d", total, sseReplayMaxBytes)
+	}
+	if evs[len(evs)-1].ID != m.LastEventID() {
+		t.Fatalf("回放窗口应保留最新帧: last=%d want=%d", evs[len(evs)-1].ID, m.LastEventID())
+	}
+}
