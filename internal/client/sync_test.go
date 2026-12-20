@@ -426,3 +426,67 @@ func TestSyncCheckPeerGate(t *testing.T) {
 		t.Fatalf("CheckPeer 失败应拒: %v", err)
 	}
 }
+
+// TestSyncDigestFastPathSkipsIndexExchange 索引摘要一致时跳过索引快照交换
+// （Mode=noop、0 索引帧）；任一端内容变化摘要失配即恢复完整合并；块修复
+// 仍由 P3 阶段独立执行（见 sync_blocks_test 的坏块/续传用例）。
+func TestSyncDigestFastPathSkipsIndexExchange(t *testing.T) {
+	dir := t.TempDir()
+	idxA := openTestIndex(t, filepath.Join(dir, "a", "devices.json"), testSyncFolderID)
+	idxB := openTestIndex(t, filepath.Join(dir, "b", "devices.json"), testSyncFolderID)
+	idA, idB := testSyncNodeID('a'), testSyncNodeID('b')
+	if _, err := idxA.Upsert("a.txt", 1, 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, errA, errB := runSyncPair(t, testSyncFolderID, idxA, idxB, idA, idB); errA != nil || errB != nil {
+		t.Fatalf("首次同步失败: a=%v b=%v", errA, errB)
+	}
+	dA, dB := idxA.Digest(), idxB.Digest()
+	if dA == "" || len(dA) != 64 || dA != dB {
+		t.Fatalf("收敛后摘要应相同: A=%q B=%q", dA, dB)
+	}
+	resA2, resB2, errA2, errB2 := runSyncPair(t, testSyncFolderID, idxA, idxB, idA, idB)
+	if errA2 != nil || errB2 != nil {
+		t.Fatalf("无变化同步失败: a=%v b=%v", errA2, errB2)
+	}
+	for _, r := range []*SyncSessionResult{resA2, resB2} {
+		if len(r.Folders) != 1 {
+			t.Fatalf("folder stats missing: %+v", r.Folders)
+		}
+		f := r.Folders[0]
+		if f.ModeSent != "noop" || f.ModeRecv != "noop" || f.SentIndexFrames != 0 || f.RecvIndexFrames != 0 ||
+			f.SentEntries != 0 || f.RecvEntries != 0 {
+			t.Fatalf("摘要相同应走 noop 快速路径: %+v", f)
+		}
+	}
+
+	// B 内容变化（版本递增）→ 摘要失配 → 恢复完整合并交换
+	old, ok := idxB.Get("a.txt")
+	if !ok {
+		t.Fatal("missing a.txt")
+	}
+	prefixB := idB[:syncDevicePrefixHexLen]
+	if err := idxB.PutBatch([]SyncEntry{{
+		Name: "a.txt", Size: 2, MtimeMS: 2,
+		Version: IncrementSyncVersion(old.Version, prefixB),
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if idxB.Digest() == idxA.Digest() {
+		t.Fatal("内容变化后摘要应改变")
+	}
+	resA3, resB3, errA3, errB3 := runSyncPair(t, testSyncFolderID, idxA, idxB, idA, idB)
+	if errA3 != nil || errB3 != nil {
+		t.Fatalf("摘要变化后同步失败: a=%v b=%v", errA3, errB3)
+	}
+	if resA3.Folders[0].ModeSent != "merge" && resA3.Folders[0].ModeRecv != "merge" {
+		t.Fatalf("摘要失配应走 merge 路径: %+v", resA3.Folders[0])
+	}
+	if idxA.Digest() != idxB.Digest() {
+		t.Fatalf("合并后摘要未收敛: A=%s B=%s", idxA.Digest(), idxB.Digest())
+	}
+	if e, ok := idxA.Get("a.txt"); !ok || e.Size != 2 {
+		t.Fatalf("变化未传播: %+v ok=%v", e, ok)
+	}
+	_ = resB3
+}

@@ -9,6 +9,7 @@
 |---|---|---|---|
 | wire 传输协议 | **v6**（严格等值） | 文件/目录直传、文本/剪贴板（`MsgText` 12 / `MsgTextAck` 13）、同步控制/块帧（20–29） | v5/v4/v3 对端在版本协商层可读拒绝：`传输协议版本不兼容: 本端 v6,对端 v5——请升级较旧的一端`；更高版本同样拒绝（不降级、不冒充） |
 | 同步子协议 | **sv2**（独立 `sv` 字段） | `SyncHello` sv=2；完整快照交换 + 版本向量合并 + 冲突副本/墓碑物化 + 双向合并结果确认 | sv1 对端：`同步子协议 sv=1 不支持（本端 sv=2）`（`sv_unsupported`）；sv2 不保证与 sv1 互通 |
+| 同步无变化快速路径 | sv2 可选 `Hello.folder_digests`（v0.40+） | 双方摘要一致 → 跳过索引快照/合并（noop，0 索引帧）；P3 块修复照常执行 | v0.24–v0.39 端不发送/忽略该字段 → 自动回退完整合并交换（sv2 内兼容增量，不破坏旧端） |
 | 同步消息类型 | wire v6 20–29 | `MsgSyncHello/Config/Index/IndexUpdate/NeedFull/Error`（20–25）+ `MsgSyncRequest/Response/Block/PullDone`（26–29） | 仅 v6 内有效；`MsgSyncIndexUpdate` 在 sv2 不再发送（类型保留解码） |
 | 注册中心 HTTP API | 当前版（v0.30+ 最新） | 节点注册**恒为扩展负载签名**（`node_id..ts|discoverable|public_url|box_pub`）；`/health` 必发 `relay_pool`；telemetry v2（`net`+`dur_ms`） | 旧八字段注册签名 → 401；`/health` 缺 `relay_pool` → 客户端明确报错（不再回退 `host:12347`）；telemetry v1 验签已删；`directory`/`mailbox` 的 `--json` 兼容旗标已删 |
 | 设备表/审计 | P1 当前版 + 哈希链（v0.33+） | `devices.json` v1；`audit.log` JSONL + `prev_hash`/`hash` sha256 链（UTC 微秒）；`devices audit --verify` | 无哈希旧前缀行可读且计入 `legacy`；链开始后的篡改/删行/未入链/损坏行判破损（退出 1）；`devices.json` 高版本/损坏 fail-closed |

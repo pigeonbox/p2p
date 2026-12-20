@@ -6,7 +6,7 @@ package client
 // 一轮同步在已建立/已认证的 wire 控制连接上运行（双向控制帧；节点 ID 小者
 // 为发起者，半双工严格交替避免双端同时写造成死锁）：
 //
-//	Hello（双向，sv=2 + node_id + folders）
+//	Hello（双向，sv=2 + node_id + folders + 可选 folder_digests）
 //	对每个共同 folder（按 folder_id 排序）：
 //	  发起者发本地完整索引快照（SyncIndex 分片，空索引也发一帧哨兵）
 //	  → 响应者接收并校验后发自己的完整索引快照
@@ -49,6 +49,10 @@ type SyncHello struct {
 	NodeID  string   `json:"node_id"`
 	Folders []string `json:"folders,omitempty"`
 	Client  string   `json:"client,omitempty"`
+	// FolderDigests 可选：folder_id→FolderIndex.Digest()。双方同 folder 摘要
+	// 相同即跳过该 folder 的索引快照交换（P3 块修复仍执行）；旧端忽略/不发送
+	// 该字段时自然回退完整合并交换（sv2 内向后兼容增量）。
+	FolderDigests map[string]string `json:"folder_digests,omitempty"`
 }
 
 // SyncConfig 合并结果确认/索引状态（MsgSyncConfig 21）。
@@ -108,7 +112,7 @@ type SyncSessionOptions struct {
 // SyncFolderStats 单文件夹本轮同步统计。
 type SyncFolderStats struct {
 	FolderID        string
-	ModeSent        string // sv2 恒为 merge（完整快照交换 + 合并）
+	ModeSent        string // merge=完整快照交换+合并；noop=双方摘要相同跳过
 	ModeRecv        string
 	SentEntries     int
 	RecvEntries     int
@@ -128,13 +132,15 @@ type SyncSessionResult struct {
 }
 
 type syncSession struct {
-	ctrl      *wire.Conn
-	opt       SyncSessionOptions
-	selfID    string
-	peerID    string
-	initiator bool
-	res       SyncSessionResult
-	cur       *SyncFolderStats
+	ctrl         *wire.Conn
+	opt          SyncSessionOptions
+	selfID       string
+	peerID       string
+	initiator    bool
+	res          SyncSessionResult
+	cur          *SyncFolderStats
+	localDigests map[string]string
+	peerDigests  map[string]string
 }
 
 func (s *syncSession) writeMsg(typ byte, v any) error {
@@ -265,9 +271,14 @@ func RunSyncSession(ctrl *wire.Conn, opt SyncSessionOptions) (*SyncSessionResult
 			return nil, fmt.Errorf("同步信任检查失败: %w", err)
 		}
 	}
+	localDigests := make(map[string]string, len(folders))
+	for fid, idx := range folders {
+		localDigests[fid] = idx.Digest()
+	}
 	s := &syncSession{
 		ctrl: ctrl, opt: opt, selfID: selfID, peerID: peerID,
-		initiator: selfID < peerID,
+		initiator: selfID < peerID, localDigests: localDigests,
+		peerDigests: map[string]string{},
 	}
 	s.res = SyncSessionResult{PeerNodeID: peerID, ConflictPlans: map[string]*SyncFolderConflictPlan{}}
 
@@ -288,6 +299,13 @@ func RunSyncSession(ctrl *wire.Conn, opt SyncSessionOptions) (*SyncSessionResult
 	sort.Strings(common)
 	for _, fid := range common {
 		stats := SyncFolderStats{FolderID: fid}
+		if pd, ok := s.peerDigests[fid]; ok && pd != "" && pd == s.localDigests[fid] {
+			// 双方索引摘要一致：跳过索引快照/合并交换；P3 块修复仍由
+			// RunSyncFileSession 依据本地缺失/损坏块执行。
+			stats.ModeSent, stats.ModeRecv = "noop", "noop"
+			s.res.Folders = append(s.res.Folders, stats)
+			continue
+		}
 		s.cur = &stats
 		err := s.syncFolder(folders[fid])
 		s.cur = nil
@@ -305,7 +323,14 @@ func (s *syncSession) handshake() ([]string, error) {
 		selfFolders = append(selfFolders, fid)
 	}
 	sort.Strings(selfFolders)
-	hello := SyncHello{SV: SyncSubprotocolVersion, NodeID: s.selfID, Folders: selfFolders, Client: s.opt.Client}
+	digests := make(map[string]string, len(selfFolders))
+	for _, fid := range selfFolders {
+		digests[fid] = s.localDigests[fid]
+	}
+	hello := SyncHello{
+		SV: SyncSubprotocolVersion, NodeID: s.selfID, Folders: selfFolders,
+		Client: s.opt.Client, FolderDigests: digests,
+	}
 	var body []byte
 	var err error
 	if s.initiator {
@@ -345,6 +370,24 @@ func (s *syncSession) handshake() ([]string, error) {
 		}
 	}
 	sort.Strings(out)
+	// 可选 folder_digests 校验：非法形态可读拒绝；旧端未带则保持空表（走完整交换）。
+	if len(peer.FolderDigests) > 0 {
+		seenDigest := make(map[string]bool, len(peer.FolderDigests))
+		for rawFID, dg := range peer.FolderDigests {
+			nf, derr := normalizeSyncFolderID(rawFID)
+			if derr != nil {
+				return nil, s.fail("", "bad_hello", "hello folder_digests folder_id 非法: %v", derr)
+			}
+			if !isHexString(dg, 64) {
+				return nil, s.fail("", "bad_hello", "hello folder_digests 摘要非法(folder=%s)", nf[:8])
+			}
+			if seenDigest[nf] {
+				return nil, s.fail("", "bad_hello", "hello folder_digests 重复 folder_id: %s", nf[:8])
+			}
+			seenDigest[nf] = true
+			s.peerDigests[nf] = dg
+		}
+	}
 	return out, nil
 }
 

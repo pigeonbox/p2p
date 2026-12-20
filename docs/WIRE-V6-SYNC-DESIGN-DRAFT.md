@@ -281,6 +281,12 @@
     F3 同步成功/失败审计 `sync_completed`/`sync_failed` 已修；F4–F8 残留/流程登记）；**外部独立评审签核仍待**；
   - `docs/COMPAT-MATRIX.md`（wire v6 / sync sv2 / 注册中心 / 状态文件 / 发布资产格点）；
   - `docs/V6-FLEET-ROLLOUT.md`（NAS 三端 P2PC_REF 列车 `SET="p2pc_ref=…"` 步骤、soak/验收/回滚边界；未绕列车手改）。
+- **已完成（同步无变化快速路径，2026-12-20，v0.40.0）**：
+  - `FolderIndex.Digest()`（folder_id/index_id/seq + 排序 entries 含 blocks/version 的 SHA-256）；
+  - `SyncHello.FolderDigests` 可选字段（sv2 内向后兼容：旧端忽略/不发送 digest 时自然回退完整合并交换）；
+    双方同 folder 摘要相同即跳过该 folder 的完整快照/合并交换（`ModeSent/Recv=noop`、0 索引帧）；
+    P3 块拉取/提供仍执行（坏块修复、缺失文件、.sync-part 续传不受影响）；
+  - 测试 `TestSyncDigestFastPathSkipsIndexExchange`。
 - **未完成（流程/后续）**：外部安全评审签核（owner）、§7 v6 车队随包实际发车（hub#559/#517，待 soak 与 owner 拍板）、
   直连 QUIC 多流块级并行与吞吐压测；F4–F6 残留项后续版本评估。
 - **已知边界**：文本目前仅走普通口令会话（`--pair --text` 暂不支持，配对接收链路已具备

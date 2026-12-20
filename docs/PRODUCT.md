@@ -104,6 +104,12 @@
 - **F6**：p2pc-web SSE 回放窗口在 256 帧基础上加 `sseReplayMaxBytes=1MiB` 总字节上限（至少保留最新帧）；
 - 测试：`TestLocalFileLockExclusiveReleaseAndStale`、`TestSyncWithPeerHonorsPeerLock`、`TestSSEReplayWindowBoundedByBytes`；SECURITY-REVIEW 更新 F4/F5/F6 状态；全量测试/vet/lint/CI 绿；**v0.39.0 已发**。**仍待流程项**：外部安全评审签核、soak 到期后经列车抬 NAS `P2PC_REF`。
 
+**2026-12-20 同步无变化快速路径（用户「你来弄吧 深度去弄」授权，PR #155 / v0.40.0）**：
+- `FolderIndex.Digest()`：folder_id/index_id/seq + 排序 entries（含 blocks/version）SHA-256 确定性摘要；
+- `SyncHello` 可选 `folder_digests`（sv2 内向后兼容增量，旧端忽略/不发送则自动回退完整合并交换）；双方同 folder 摘要相同 → 跳过该 folder 的完整索引快照/合并交换（Mode=noop、0 索引帧），周期同步在无变化时不再重传全量索引；
+- P3 块修复仍独立执行：摘要相同也照常走块拉取/服务，坏块/缺失文件/.sync-part 续传修复不受影响（sync_blocks 测试全绿验证）；
+- 测试 `TestSyncDigestFastPathSkipsIndexExchange`（收敛后 noop/0 帧；一端版本变化摘要失配恢复 merge 并传播；合并后摘要再收敛）；全量测试/vet/lint/CI 绿；**v0.40.0 已发**。
+
 联邦（名录/信箱/口令联邦路由）**不在冻结范围内**，继续随 PigeonBox 产品迭代。
 
 ## 三阶段拆分路线
