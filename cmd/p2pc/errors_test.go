@@ -17,6 +17,7 @@ func TestClassifyError(t *testing.T) {
 	}{
 		{"version", errors.New("传输协议版本不兼容: 本端 v6,对端 v5——请升级较旧的一端"), "version_mismatch", "双端"},
 		{"revoked", errors.New("设备已撤销，拒绝会话: abcd"), "device_revoked", "devices remove"},
+		{"peer_not_trusted", errors.New("对端设备未信任: abcd"), "peer_not_trusted", "devices list"},
 		{"pair_code", errors.New("配对码 4823 不存在或已失效"), "pair_code_invalid", "重新亮码"},
 		{"peer_not_found", errors.New("解析: 全部注册中心均无该口令"), "peer_not_found", "注册中心"},
 		{"proxy", errors.New("PB_P2P_PROXY 语法非法: foo"), "proxy_invalid", "socks5://"},
@@ -42,7 +43,7 @@ func TestClassifyError(t *testing.T) {
 	}
 }
 
-// TestEmitErrorEventJSON error 事件带稳定 code/hint 且保留旧 msg/files 字段。
+// TestEmitErrorEventJSON error 事件带稳定 code/hint 且保留 msg/files 字段。
 func TestEmitErrorEventJSON(t *testing.T) {
 	jsonOut = true
 	t.Cleanup(func() { jsonOut = false })

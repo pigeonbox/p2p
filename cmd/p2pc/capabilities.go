@@ -78,6 +78,7 @@ func currentCapabilities() capabilitiesInfo {
 			{Name: "recv", Summary: "接收文件/文本消息；缺省交互接受门，--yes/--json/--stdout 非交互", MachineReadable: "ndjson", Usage: "p2pc recv <口令|配对码|-> [--out DIR] [--yes] [--json] [--stdout] [--trust]"},
 			{Name: "devices", Summary: "持久设备表：list/show/revoke/remove/audit", MachineReadable: "json", Usage: "p2pc devices list|show|revoke|remove|audit [...] [--json]"},
 			{Name: "sync", Summary: "常驻守护：租约续租 + 心跳重读设备表 + 断网指数退避重连（--json 输出 daemon_* 生命周期事件）", MachineReadable: "ndjson", Usage: "p2pc sync [--registry URL] [--heartbeat 30s] [--lease-ttl 1h] [--json]"},
+			{Name: "sync-folder", Summary: "与已信任对端一次性同步共享目录（扫描索引 + 索引交换 + 块交换；--json 输出 sync_scan/peer/done 事件）", MachineReadable: "ndjson", Usage: "p2pc sync-folder --peer <id|短ID> --folder-id <32hex> --root <目录> [--json]"},
 			{Name: "doctor", Summary: "只读环境自检（key/registry/reflector/relay/crossnet）", MachineReadable: "json", Usage: "p2pc doctor [--registry URL] [--json]"},
 			{Name: "directory", Summary: "列出在线名录节点（输出 JSON）", MachineReadable: "json", Usage: "p2pc directory [--registry URL]"},
 			{Name: "mailbox", Summary: "弹出/轮询密封邀请（输出 NDJSON）", MachineReadable: "ndjson", Usage: "p2pc mailbox [--registry URL] [--watch] [--discoverable] [--name 显示名]"},
@@ -88,7 +89,7 @@ func currentCapabilities() capabilitiesInfo {
 			"code", "pair_code", "pair_request", "pair_denied", "pair_expired", "peer",
 			"progress", "trust", "text", "invite", "invite_sent", "invite_error",
 			"daemon_starting", "daemon_started", "daemon_reconnecting", "daemon_reconnected", "daemon_stopped",
-			"done", "error",
+			"sync_scan", "done", "error",
 		},
 		JSONEventSchema: 1,
 		ExitCodes: map[string]string{

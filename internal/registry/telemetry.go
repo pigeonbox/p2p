@@ -33,7 +33,7 @@ const (
 const (
 	NetPublic  = "public"  // 本机持有公网地址(裸机/云主机)
 	NetNAT     = "nat"     // 本机只有私网/CGNAT 地址 ⇒ 处于 NAT 之后
-	NetUnknown = "unknown" // 判定不了(缺省:旧客户端不上报该维度)
+	NetUnknown = "unknown" // 判定不了(缺省/未上报该维度)
 )
 
 // 直连升级结果枚举(p2p#51)。
@@ -71,7 +71,7 @@ type TelemetryInput struct {
 	Kind   string `json:"kind"`
 	Path   string `json:"path,omitempty"`
 	Reason string `json:"reason,omitempty"`
-	// Net 网络环境分桶(public|nat|unknown);旧客户端不上报 ⇒ 空。
+	// Net 网络环境分桶(public|nat|unknown);未上报 ⇒ 空(归一为 unknown)。
 	Net string `json:"net,omitempty"`
 	// DurMS 耗时(毫秒):回退触发耗时/直连升级耗时;不适用时为 0。
 	DurMS int64  `json:"dur_ms,omitempty"`

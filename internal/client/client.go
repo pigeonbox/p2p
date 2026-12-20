@@ -12,7 +12,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,7 +19,6 @@ import (
 
 	"github.com/oekit/concurrency/async"
 	"github.com/oekit/concurrency/retry"
-	"github.com/oekit/pkg/convert"
 	"github.com/oekit/pkg/httpjson"
 	"github.com/pigeonbox/p2p/internal/directpolicy"
 	"github.com/pigeonbox/p2p/internal/registry"
@@ -196,51 +194,30 @@ func GenerateCode() (string, error) {
 	return sb.String(), nil
 }
 
-// relayAddrs 中继池（p2p#89 / Layer A2）：拨号/探测按此列表**配置序顺延**。
-// 显式 RelayAddr ⇒ 单元素；否则读 /health 的 relay_pool（服务器自报列表）；
-// 老服务器无该字段 ⇒ 回退旧推导（registry host + relay_port/12347）单元素
-// ——缺省与旧版逐字一致（单元素=旧行为）。
-func (c *Client) relayAddrs() []string {
+// relayAddrs 中继地址（p2p#89）：显式 RelayAddr ⇒ 单元素；否则读注册中心
+// /health 的 relay_pool（必须非空）。结果按 Client 缓存，不再回退历史端口。
+func (c *Client) relayAddrs() ([]string, error) {
 	if c.opt.RelayAddr != "" {
-		return []string{c.opt.RelayAddr}
+		return []string{c.opt.RelayAddr}, nil
 	}
 	c.relayMu.Lock()
 	defer c.relayMu.Unlock()
 	if len(c.relayCache) > 0 {
-		return c.relayCache
+		return c.relayCache, nil
 	}
-	// registry 常带端口(http://host:22346),取主机后换中继端口
-	// ——直接拼接会得到 host:22346:12347(215 部署实测踩坑)。
-	// pkg/convert.HostOnly 单源(收编本仓 HostOnly 型逻辑):
-	host := convert.HostOnly(hostOf(c.opt.Registry))
 	h, err := c.discoverHealth()
-	source := "历史默认 12347"
-	var addrs []string
-	switch {
-	case err == nil && len(h.RelayPool) > 0:
-		addrs = append(addrs, h.RelayPool...)
-		source = "registry /health relay_pool"
-	default:
-		// 中继端口经注册中心 /health 的 relay_port 自发现(服务器自报,端口拓扑任意);
-		// 老服务器无该字段 → 回退历史默认 12347。
-		port := 12347
-		if err == nil && h.RelayPort > 0 {
-			port = h.RelayPort
-			source = "registry /health relay_port"
-		}
-		addrs = []string{net.JoinHostPort(host, strconv.Itoa(port))}
+	if err != nil {
+		return nil, fmt.Errorf("中继地址发现: /health: %w", err)
 	}
+	if len(h.RelayPool) == 0 {
+		return nil, fmt.Errorf("中继地址发现: /health 缺少 relay_pool")
+	}
+	addrs := append([]string(nil), h.RelayPool...)
 	c.relayCache = addrs
 	// 排障:「连不上中继」先看这里——拨哪个、池里几个、从哪发现的。
-	// addr=优先级头名(旧字段,TROUBLESHOOTING 引用面不变);pool>1 才有顺延意义。
-	c.debug("中继地址发现", "addr", addrs[0], "pool", addrs, "source", source, "registry", c.opt.Registry)
-	return addrs
-}
-
-// relayAddr 优先级头名地址。单地址消费方(旧语义面)用;拨号/探测走
-// relayAddrs 池顺延。
-func (c *Client) relayAddr() string {
-	return c.relayAddrs()[0]
+	c.debug("中继地址发现", "addr", addrs[0], "pool", addrs,
+		"source", "registry /health relay_pool", "registry", c.opt.Registry)
+	return addrs, nil
 }
 
 // relayReachable 逐个探测中继(p2p#89 池语义:任一可连通即有兜底)。
@@ -268,7 +245,7 @@ type healthResp struct {
 	Status    string   `json:"status"`
 	Version   string   `json:"version"`
 	RelayPort int      `json:"relay_port"`
-	RelayPool []string `json:"relay_pool"` // 中继池(p2p#89);老服务器无该字段=空
+	RelayPool []string `json:"relay_pool"` // 中继池(p2p#89);/health 必发，客户端不再回退单端口
 }
 
 // fetchHealth GET {base}/health,带超时;非 200/解码失败报错。
@@ -491,7 +468,7 @@ func (c *Client) punchSockets() (sock4, sock6 *net.UDPConn, mapped string, relea
 
 // buildCandidates 双栈候选:反射公网映射+LAN 候选(v4/v6 各自)+端口映射地址。
 func (c *Client) buildCandidates(sock4, sock6 *net.UDPConn, mapped string) *candInfo {
-	ci := &candInfo{UDPLAN: lanCandidates(sock4), UDPLAN6: lanCandidates(sock6), UDPMapped: mapped, VerdictCap: true}
+	ci := &candInfo{UDPLAN: lanCandidates(sock4), UDPLAN6: lanCandidates(sock6), UDPMapped: mapped, VerdictCap: true, FamCap: true}
 	if pub, err := reflectOwn(sock4, c.opt.Registry); err == nil {
 		ci.UDPPublic = pub.String()
 	} else {
@@ -676,9 +653,8 @@ func (c *Client) startListen(parent context.Context, socks []*net.UDPConn, sessi
 	return out
 }
 
-// waitAck 拨号方等回执；旧对端（无族协商）⇒ ackOK 已被直接关闭 ⇒ 立即返回。
-//
-// 回执超时（对端坏了）⇒ 照旧拨号（最坏退回现状行为，不劣化）。
+// waitAck 拨号方等回执；无信令信道（测试/兜底路径）时 ackOK 已关闭 ⇒ 立即返回。
+// 回执超时（对端失联/信道受损）时降级为直接拨号。
 func (c *Client) waitAck(ackOK <-chan struct{}) {
 	select {
 	case <-ackOK:
@@ -735,33 +711,26 @@ func (c *Client) establish(sw *xswap, sock4, sock6 *net.UDPConn, mapped string, 
 	// ⇒ 对端只会拨发送侧 ⇒ 承载错配（一中继/一直连）⇒ 正是 S1 要消灭的挂死形态
 	// ⇒ 必须先知道「对端会不会拨入」再定承载 ⇒ 结论只能来自对端自己的 punch 结果。
 	//
-	// 只有对端广告了能力才发 ⇒ 旧对端零影响（行为与改动前逐字节一致）。
 	// ============ 打洞后自述 + 族协商（S3）============
 	//
 	// 本侧自述两件事：
 	//   failed=我打洞失败没有（对端据此判断「我会不会拨入」）
 	//   fam   =我要拨的那一族（对端据此**定向监听**那一族 ⇒ 消除双族错位扑空）
 	//
-	// 形状随对端能力：只有对端广告 FamCap 才发带族的 post 与回执 ⇒ 旧对端（v0.17.0）
-	// 收到的一直是它认识的 verdict 帧 ⇒ 互操作不劣化（旧对端走现状路径）。
-	//
+	// v6 协议必选路径：不再保留旧 verdict 帧或按对端能力位降级。
 	// ⚠️ 一个信道槽位只允许**一个**读者 ⇒ 自述/回执的收发全部在这一个协程里完成
 	// （否则与升级路径的读帧并发 ⇒ gorilla 只允许单读者）。
 	peerPost := make(chan controlFrame, 1)
 	ackOK := make(chan struct{})
 	postDone := make(chan struct{})
-	if peer.VerdictCap && ch != nil {
+	if ch != nil {
 		myFam := ""
 		if tgt != nil {
 			myFam = famOf(tgt.sock)
 		}
 		async.GoSafeLabeled("p2p-post-exchange", func() {
 			defer close(postDone)
-			shape := controlPost
-			if !peer.FamCap {
-				shape = controlVerdict
-			}
-			if err := sendControl(ch, k, controlFrame{T: shape, Failed: punchErr != nil, Fam: myFam}); err != nil {
+			if err := sendControl(ch, k, controlFrame{T: controlPost, Failed: punchErr != nil, Fam: myFam}); err != nil {
 				c.debug("打洞自述发送失败", "err", err)
 				return
 			}
@@ -774,11 +743,6 @@ func (c *Client) establish(sw *xswap, sock4, sock6 *net.UDPConn, mapped string, 
 			if !isSender && punchErr == nil {
 				// 接收侧（拨号方）：等发送侧回执（它定向监听就绪后才发）
 				// ⇒ 拨号不早于监听就绪 ⇒ 不会扑空。
-				if !peer.FamCap {
-					// 旧对端（不支持族协商）⇒ 不会有回执 ⇒ **立即**可拨（不劣化）。
-					close(ackOK)
-					return
-				}
 				if err := recvAck(ch, k); err == nil {
 					close(ackOK)
 				}
@@ -786,21 +750,21 @@ func (c *Client) establish(sw *xswap, sock4, sock6 *net.UDPConn, mapped string, 
 		})
 	} else {
 		close(postDone)
+		close(ackOK)
 	}
 
 	// 发送侧（监听方）等对端自述：据此决定「定向监听哪一族」或「直接落中继」。
 	peerFailed := false
 	peerFam := ""
 	havePeerPost := false
-	if isSender && peer.VerdictCap && ch != nil {
+	if isSender && ch != nil {
 		select {
 		case f := <-peerPost:
 			peerFailed = f.Failed
 			peerFam = f.Fam
 			havePeerPost = true
 		case <-time.After(postExchangeTimeout):
-			// 对端广告了能力却沉默 ⇒ 按现状路径（双族竞速）继续，不劣化。
-			c.log.Info("对端打洞自述超时,按现状路径继续")
+			c.log.Info("对端打洞自述超时,按双族竞速继续")
 		}
 		c.log.Info("族协商:对端自述", "failed", peerFailed, "fam", peerFam)
 	}
@@ -815,18 +779,15 @@ func (c *Client) establish(sw *xswap, sock4, sock6 *net.UDPConn, mapped string, 
 		if isSender {
 			// 发送侧：**定向监听**对端那一族（S3）——族已知 ⇒ 不丢族 ⇒ 消除
 			// 「双族错位下对端拨的那族被放弃 ⇒ 拨入扑空」（p2p#33 根因①的残余）。
-			// 族未知（旧对端 / 自述超时）⇒ 双族竞速（现状行为，不劣化）。
+			// 族未知（自述超时/无信道）⇒ 双族竞速。
 			if peerFailed {
 				// 对端打洞失败 ⇒ 对端不会拨入 ⇒ 监听无意义 ⇒ 直接落中继
 				// （省掉一个 quicOpBudget 的空转，与 S1 并行化的早退同源）。
 				derr = fmt.Errorf("对端打洞失败:对端不会拨入")
 			} else {
-				socks := []*net.UDPConn{sock4, sock6}
-				if havePeerPost && peerFam != "" {
-					socks = []*net.UDPConn{sockOf(sock4, sock6, peerFam)}
-				}
+				socks := targetPunchSocks(sock4, sock6, havePeerPost, peerFam)
 				lo := <-c.startListen(context.Background(), socks, session, cert, peer.CertFP,
-					havePeerPost && peerFam != "" && peer.FamCap, ch, k)
+					havePeerPost && peerFam != "", ch, k)
 				x, derr = lo.x, lo.err
 				via = "quic-direct(" + lo.fam + ")"
 			}
@@ -852,8 +813,17 @@ func (c *Client) establish(sw *xswap, sock4, sock6 *net.UDPConn, mapped string, 
 	// 池语义(p2p#89):任一中继可连通即有兜底,预算按池均分。
 	noRelay := c.opt.NoRelay || !c.opt.Direct.RelayFallbackEnabled
 	relayOK := false
+	var relayPool []string
+	var relayDiscErr error
 	if !noRelay {
-		relayOK = relayReachable(c.relayAddrs(), c.opt.Direct.RelayProbeTimeout)
+		addrs, derr := c.relayAddrs()
+		if derr != nil {
+			relayDiscErr = derr
+			c.log.Warn("中继地址发现失败", "err", derr)
+		} else {
+			relayPool = addrs
+			relayOK = relayReachable(addrs, c.opt.Direct.RelayProbeTimeout)
+		}
 	}
 	if !relayOK {
 		fallReason := "中继不可用"
@@ -865,6 +835,9 @@ func (c *Client) establish(sw *xswap, sock4, sock6 *net.UDPConn, mapped string, 
 		}
 		if c.opt.DisablePunch {
 			teleReason = "relay_failed"
+			if relayDiscErr != nil {
+				return nil, "", fmt.Errorf("--no-punch 强制走中继，但中继地址发现失败: %w", relayDiscErr)
+			}
 			return nil, "", fmt.Errorf("--no-punch 强制走中继，但%s（检查 --relay/注册中心/中继开关）", fallReason)
 		}
 		c.log.Info(fallReason+",长打洞兜底", "budget", c.opt.PunchBudget.String())
@@ -952,7 +925,7 @@ func (c *Client) establish(sw *xswap, sock4, sock6 *net.UDPConn, mapped string, 
 		}
 		relayCh := make(chan relayRes, 1)
 		async.GoSafeLabeled("p2p-s1-relay-preconnect", func() {
-			rx, rerr := establishRelayPool(session, c.relayAddrs(), relayToken(session), isSender)
+			rx, rerr := establishRelayPool(session, relayPool, relayToken(session), isSender)
 			relayCh <- relayRes{x: rx, err: rerr}
 		})
 
@@ -970,12 +943,9 @@ func (c *Client) establish(sw *xswap, sock4, sock6 *net.UDPConn, mapped string, 
 		} else {
 			// ② 兜底监听：**定向**监听对端那一族（族已知 ⇒ 不丢族 ⇒ 消除扑空）
 			//    ③ 回执「可以拨了」（对端拨入前必须先让它知道监听已就绪）。
-			socks := []*net.UDPConn{sock4, sock6}
-			if havePeerPost && peerFam != "" {
-				socks = []*net.UDPConn{sockOf(sock4, sock6, peerFam)}
-			}
+			socks := targetPunchSocks(sock4, sock6, havePeerPost, peerFam)
 			lo := <-c.startListen(ctx, socks, session, cert, peer.CertFP,
-				havePeerPost && peerFam != "" && peer.FamCap, ch, k)
+				havePeerPost && peerFam != "", ch, k)
 			if lo.err == nil {
 				// 对端拨入 ⇒ 直连成立；预连接的中继随即作废（不在中继侧空挂）。
 				cancel()
@@ -1021,8 +991,14 @@ func (c *Client) establish(sw *xswap, sock4, sock6 *net.UDPConn, mapped string, 
 	var rerr error
 	if relayPre != nil {
 		x = relayPre
+	} else if len(relayPool) == 0 {
+		teleReason = "relay_failed"
+		if relayDiscErr != nil {
+			return nil, "", fmt.Errorf("中继接入失败: %w", relayDiscErr)
+		}
+		return nil, "", fmt.Errorf("中继接入失败: 未配置/发现中继池")
 	} else {
-		x, rerr = establishRelayPool(session, c.relayAddrs(), relayToken(session), isSender)
+		x, rerr = establishRelayPool(session, relayPool, relayToken(session), isSender)
 	}
 	if rerr != nil {
 		teleReason = "relay_failed"
@@ -1036,7 +1012,7 @@ func (c *Client) establish(sw *xswap, sock4, sock6 *net.UDPConn, mapped string, 
 	// 接收侧在 punchErr!=nil 路径不与 peerPost 同步，可能先于该协程完成
 	// recvControl 就进入升级读 offer ⇒ -race 并发读（#133 CI 实录）。
 	// 超时则放弃后台升级（仍在中继上，安全降级）。
-	if peer.VerdictCap && ch != nil {
+	if ch != nil {
 		select {
 		case <-postDone:
 		case <-time.After(postExchangeTimeout):
@@ -1081,6 +1057,17 @@ func sockOf(sock4, sock6 *net.UDPConn, family string) *net.UDPConn {
 		return sock6
 	}
 	return sock4
+}
+
+// targetPunchSocks 发送侧监听套接字集合：对端族已知且本端该族套接字存在
+// ⇒ 定向单族；否则双族竞速。
+func targetPunchSocks(sock4, sock6 *net.UDPConn, havePeerPost bool, peerFam string) []*net.UDPConn {
+	if havePeerPost && peerFam != "" {
+		if s := sockOf(sock4, sock6, peerFam); s != nil {
+			return []*net.UDPConn{s}
+		}
+	}
+	return []*net.UDPConn{sock4, sock6}
 }
 
 // startUpgradeSender 升级编排(发送侧):监听窗口 25s + offer(带新候选);

@@ -142,7 +142,7 @@ func registerNode(base, url, name string) (string, ed25519.PrivateKey, error) {
 		"node_id": nodeID, "url": url, "name": name, "version": "dev",
 		"caps": []string{"download"}, "ttl_seconds": 3600,
 		"nonce": "smoke-nonce", "ts": ts,
-		"sig": signPayload(priv, registry.BuildPayload(nodeID, url, name, "dev", "download", "3600", "smoke-nonce", fmt.Sprint(ts))),
+		"sig": signPayload(priv, registry.BuildPayload(nodeID, url, name, "dev", "download", "3600", "smoke-nonce", fmt.Sprint(ts), "0", "", "")),
 	}
 	if err := post(base, "/v1/nodes/register", body, http.StatusOK); err != nil {
 		return "", nil, fmt.Errorf("register %s: %w", name, err)

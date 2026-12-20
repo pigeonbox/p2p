@@ -31,8 +31,8 @@ var (
 	ErrPairBusy    = errors.New("配对码已被其他设备待确认")
 )
 
-// IsPairingCode 4-8 位纯数字形态识别。legacy 口令为 12 位分组建制，无形状
-// 冲突；`--code 1234` 自定义短口令的兼容由调用方 claim-404-回退兜住。
+// IsPairingCode 4-8 位纯数字形态识别。口令为 12 位分组建制，无形状冲突；
+// `--code 1234` 自定义短口令由调用方 claim-404-回退兜住。
 func IsPairingCode(s string) bool {
 	if len(s) < 4 || len(s) > 8 {
 		return false

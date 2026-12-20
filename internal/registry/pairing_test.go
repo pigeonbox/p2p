@@ -250,7 +250,7 @@ func registerWithName(t *testing.T, f *fixture, n testNode, name string) {
 		Caps: []string{"download"}, TTLSeconds: 3600, Nonce: nonce, TS: time.Now().Unix(),
 	}
 	in.Sig = n.sign(t, in.NodeID, in.URL, in.Name, in.Version, "download",
-		itoa(in.TTLSeconds), in.Nonce, itoa(in.TS))
+		itoa(in.TTLSeconds), in.Nonce, itoa(in.TS), "0", "", "")
 	if _, err := f.svc.RegisterNode(context.Background(), in, "10.0.0.1"); err != nil {
 		t.Fatalf("注册失败: %v", err)
 	}

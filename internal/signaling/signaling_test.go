@@ -72,7 +72,7 @@ func registerNode(t *testing.T, svc *registry.Service, baseURL string) keyPair {
 		Caps: []string{"download"}, TTLSeconds: 600, Nonce: "nc", TS: ts,
 	}
 	in.Sig = k.sign(t, registry.BuildPayload(in.NodeID, in.URL, in.Name, in.Version,
-		"download", "600", "nc", fmt.Sprint(ts)))
+		"download", "600", "nc", fmt.Sprint(ts), "0", "", ""))
 	if _, err := svc.RegisterNode(context.Background(), in, "10.0.0.1"); err != nil {
 		t.Fatalf("注册节点: %v", err)
 	}

@@ -63,6 +63,7 @@ p2pc devices list                      # 查看可信/已撤销设备（--json �
 p2pc devices revoke <短ID|node_id前缀> --reason 丢失   # 落撤销墓碑；之后配对门直接拒
 p2pc devices remove <短ID|node_id前缀>                  # 显式移除墓碑后才可重新 --trust
 p2pc sync --registry http://home.enjoye.top:56788 --heartbeat 30s  # 守护：租约续租+设备表心跳+断网退避重连
+p2pc sync-folder --peer <短ID> --folder-id <32hex> --root DIR    # 已信任设备间一次性目录同步（双方同时运行）
 
 # 文本/剪贴板小消息（wire v6；≤64KiB UTF-8；对端须 v6 同版）
 p2pc send --text "会议改到 15:00" --name "备注" --registry http://home.enjoye.top:56788
@@ -79,7 +80,7 @@ p2pc doctor --json                     # 环境自检 {"ok":bool,"checks":[...]}
 
 **人类与 AI 使用流程（2026-12-19 易用性优化）**：
 - 人类：缺省全人读文案 + 交互接受门；错误在 stderr 追加 `提示:` 可操作建议；PAKE 后立即显示「对端身份已核对（短 ID）」，非 TTY 交互门有明确提示；`p2pc doctor` 自检、`devices list` 带本机短 ID、`devices audit` 看审计、`send --text` 发文本、`recv` 控制字符转义展示且绝不自动写剪贴板。
-- AI/脚本：`p2pc capabilities --json` / `version --json` / `doctor --json` 三步发现；`send/recv --json` 输出 NDJSON 事件（`code`/`pair_code`/`pair_request`/`peer`/`progress`/`trust`/`text`/`done`/`error`），`sync --json` 输出 `daemon_*` 生命周期事件；`error` 事件带稳定 `code` + `hint`（未知错误 `command_failed`）；退出码统一 `0/1/2`；口令走 `PB_P2P_CODE` env（`p2pc recv -`）不进 argv。完整契约、错误码表与配方见 [docs/AI-USAGE.md](./docs/AI-USAGE.md)。
+- AI/脚本：`p2pc capabilities --json` / `version --json` / `doctor --json` 三步发现；`send/recv --json` 输出 NDJSON 事件（`code`/`pair_code`/`pair_request`/`peer`/`progress`/`trust`/`text`/`done`/`error`），`sync --json` 输出 `daemon_*` 生命周期事件，`sync-folder --json` 输出 `sync_scan`/`peer`/`done`；`error` 事件带稳定 `code` + `hint`（未知错误 `command_failed`）；退出码统一 `0/1/2`；口令走 `PB_P2P_CODE` env（`p2pc recv -`）不进 argv。完整契约、错误码表与配方见 [docs/AI-USAGE.md](./docs/AI-USAGE.md)。
 
 CLI 缺省 registry 是 `http://127.0.0.1:12346`（本机自建场景）；`--registry` 传裸域名自动走 DNS SRV（`_p2pc._tcp.<域>`）发现，多源 failover 用 `--registries`（或 `PB_P2P_REGISTRIES`）。
 
@@ -128,6 +129,9 @@ make smoke                          # 冒烟:注册/公告/解析/信令/直传�
 | **同步块交换 v0（P3 引擎）** | `SyncBlock` 块表（128KiB–16MiB、<2000 块规则、流式 sha256）+ `RunSyncFileSession`（索引交换后双向拉块、只重传缺失/损坏块、`.sync-part` 跨会话续传、原子改名、空文件、符号链接拒绝、单 `wire.Conn` 顺序请求-应答兼容中继、数据帧 ≤256KiB、`CheckPeer` 复查）；CLI/daemon/扫描/多流优化后续 | ✅ v0.28.0（引擎） |
 | **同步扫描/版本向量/冲突 v0（P4 引擎）** | `ScanFolder`（周期全扫、跳过符号链接/.sync-part、块表）+ `FolderIndex.UpdateFromScan`（幂等、版本计数/seq/墓碑/复活、原子写）+ `SyncVersion{device_prefix,count}` + `MergeSyncEntries`（支配/并发/删除-修改规则、确定性冲突副本 `<name>.sync-conflict-...`、对称合并不丢数据）；文件层物化/CLI/daemon/P5 后续 | ✅ v0.29.0（引擎） |
 | **可信设备同步会话（P4-B 引擎）** | `DeriveSyncRendezvousCode`（链路密钥 + 排序 node_id HKDF 域分隔 64hex）+ `Client.SyncWithPeer`（设备表 trusted/link_key/撤销硬校验 → registry 公告/解析身份钉定 → PAKE → 传输承载 → `RunSyncFileSession` 索引+块交换；node_id 排序定角色，CheckPeer 全程撤销复查）；CLI/daemon/网页同步入口后续 | ✅ v0.31.0（引擎） |
+| **可信目录同步 CLI（`p2pc sync-folder`）** | 一次性 CLI 入口：本地 `ScanFolder`/`UpdateFromScan` → `SyncWithPeer`（P2 索引 + P3 块交换）；`--json` 输出 `sync_scan`→`peer`→`done`；`--peer` 支持短 ID/前缀解析；未信任/已撤销直接拒绝；`peer_not_trusted` 稳定错误码 | ✅ v0.32.0 |
+
+| **旧版本兼容代码清理（破坏性）** | 删除剩余旧版本兼容路径：注册中心只接受扩展负载签名（目录/名录字段恒参与签名，旧八字段签名拒绝）；打洞后自述/回执/族协商为 v6 必选（删旧 verdict 帧与能力位降级分支，`VerdictCap/FamCap` 恒发 true）；中继发现只认 `/health` 的 `relay_pool`（删旧服务器单端口回退）；p2pc-web 删除 exit 事件旧 `path` 字段（前端改用 `paths`）；文档清理旧兼容表述 | ✅ v0.32.0（破坏性） |
 | **投递到柜（PigeonBox 桥）** | p2pc-web 接收完成后经 Box 公开 API（`/share/file/` + X-API-Key）转存为快递柜分享换取 6 位取件码；配置文件柜地址+API Key 即用，Box 侧零改动（Wave A1，见 docs/PRODUCT.md） | ✅ v0.8.0 |
 
 **豁免四 R1 体验小包（2026-12-16 拍板）**：p2pc-web 二维码（口令/配对码/浏览器直下链接，前端本地生成）；p2pc-web LAN 轻接入（`--addr` 非回环 + 手机扫码一次性登录）；p2pc CLI `--exclude`/`--exclude-file`、`--stdin`/`--name`、`--rename`/`--overwrite`、`--stdout`（仅单文件）；详见 [docs/PRODUCT.md](./docs/PRODUCT.md)。以上均不改 wire。
@@ -305,8 +309,7 @@ make smoke                          # 冒烟:注册/公告/解析/信令/直传�
 
 - **端点语义**：claim 首调以 `claim_id` 占 pending 位（他人抢入 409）；approve
   accept 挂起发放、deny 即烧码；secret 一次性发放即出表，无重放窗口。
-- **客户端形态识别**：4-8 位纯数字自动按配对码认领（legacy 口令为 12 位分组建制
-  无形状冲突）；查无此码回退口令解析，`--pair` 强制只走配对。CLI `p2pc send
+- **客户端形态识别**：4-8 位纯数字自动按配对码认领（口令为 12 位分组建制，无形状冲突）；查无此码回退口令解析，`--pair` 强制只走配对。CLI `p2pc send
   --pair`（亮码发送）/ `p2pc recv --pair`（反向亮码）/ `p2pc send <码4-8位>`（敲码
   推送）；p2pcweb 发送页「改用 4 位配对码」开关 + 接受门卡片，接收框自动识别。
 - **降级**：`pairing.enabled=false` 或旧注册中心（无端点 404）→ 客户端明确报错

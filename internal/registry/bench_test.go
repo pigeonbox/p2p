@@ -40,7 +40,7 @@ func newBenchEnv(b *testing.B) *benchEnv {
 		Caps: []string{"download"}, TTLSeconds: 3600, Nonce: "n", TS: ts,
 	}
 	in.Sig = base64.StdEncoding.EncodeToString(ed25519.Sign(priv,
-		BuildPayload(id, in.URL, in.Name, in.Version, "download", "3600", "n", fmt.Sprint(ts))))
+		BuildPayload(id, in.URL, in.Name, in.Version, "download", "3600", "n", fmt.Sprint(ts), "0", "", "")))
 	if _, err := svc.RegisterNode(context.Background(), in, "1.2.3.4"); err != nil {
 		b.Fatal(err)
 	}

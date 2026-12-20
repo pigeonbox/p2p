@@ -203,17 +203,14 @@ func (s *Server) route(mux *http.ServeMux, pattern, name string, l *limitedKeyed
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
-	// relay_port 自报中继端口:客户端据此发现中继(不再依赖写死的 12347),
-	// 老服务器缺该字段时客户端回退历史默认 registry host:12347。
+	// /health 自报 status/version/relay_port 与 relay_pool（中继发现的主字段）。
+	// relay_pool：配置了 relay.pool 则原样自报（配置序=优先级）；缺省 =
+	// [请求 Host:relay_port] 单元素，客户端按此列表顺序拨号/探测。
 	resp := map[string]any{
 		"status":     "ok",
 		"version":    s.version,
 		"relay_port": s.cfg.Relay.Port,
 	}
-	// relay_pool 中继池自发现（p2p#89 / Layer A2）：配置了 relay.pool 则
-	// 原样自报（配置序=优先级）；缺省 = [请求 Host:relay_port] 单元素——
-	// 与客户端旧推导（registry host + relay_port）逐字一致，单元素即旧行为，
-	// 老客户端仍只读 relay_port 零感知。
 	pool := s.cfg.Relay.Pool
 	if len(pool) == 0 {
 		host := r.Host
@@ -352,7 +349,7 @@ func (s *Server) handleMailboxPost(w http.ResponseWriter, r *http.Request) {
 //
 // 顺序要紧:先 Validate(枚举白名单)再验签——集合外取值直接 400,不消耗
 // 验签成本;签名绑定 node_id+kind+path+reason+net+dur_ms+ts(重放窗口
-// ±MaxClockSkew,与其余写面同款;旧客户端的 v1 负载由 registry 侧兼容校验)。
+// ±MaxClockSkew,与其余写面同款)。
 // 指标只吃白名单枚举,故匿名/伪造无法注入任意 label。
 func (s *Server) handleTelemetrySession(w http.ResponseWriter, r *http.Request) {
 	var in registry.TelemetryInput

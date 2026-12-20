@@ -18,6 +18,7 @@ type errorClass struct {
 var errorCodes = []string{
 	"version_mismatch",
 	"device_revoked",
+	"peer_not_trusted",
 	"pair_code_invalid",
 	"peer_not_found",
 	"proxy_invalid",
@@ -44,6 +45,11 @@ func classifyError(err error) errorClass {
 		return errorClass{
 			Code: "device_revoked",
 			Hint: "执行 p2pc devices remove <设备> 后由双方重新配对（双方都加 --trust）",
+		}
+	case strings.Contains(msg, "对端设备未信任") || strings.Contains(msg, "缺少可信链路密钥") || strings.Contains(msg, "未找到设备"):
+		return errorClass{
+			Code: "peer_not_trusted",
+			Hint: "双方先完成一次配对并加 --trust 写入设备表；用 p2pc devices list --json 核对已信任设备与链路密钥",
 		}
 	case strings.Contains(msg, "设备表"):
 		return errorClass{

@@ -68,6 +68,8 @@ func main() {
 		devicesCmd(os.Args[2:])
 	case "sync":
 		syncCmd(os.Args[2:])
+	case "sync-folder":
+		syncFolderCmd(os.Args[2:])
 	case "capabilities":
 		capabilitiesCmd(os.Args[2:])
 	case "version":
@@ -106,6 +108,10 @@ func usage() {
   p2pc sync [--registry URL] [--key PATH] [--name 显示名] [--json]
                   [--heartbeat 30s] [--lease-ttl 1h]    设备表常驻守护（P1）：
                   租约续租 + 心跳重读设备表 + 断网指数退避重连（--json NDJSON 生命周期）
+  p2pc sync-folder --peer <id|短ID> --folder-id <32hex> --root <目录> [--json]
+                  [--registry URL] [--key PATH] [--devices PATH]
+                  与已信任对端一次性同步共享目录（扫描→索引交换→块交换；
+                  双方同时运行；--json 输出 sync_scan/peer/done/error）
   p2pc directory [--registry URL]                  列在线名录(JSON)
   p2pc mailbox [--registry URL] [--key PATH] [--watch] [--interval 5s]
                   [--discoverable] [--name 显示名]  弹出/轮询密封邀请(NDJSON)
@@ -123,6 +129,7 @@ func usage() {
                             p2pc recv - --json --yes
   设备/审计:                p2pc devices list --json
                             p2pc devices audit --limit 20 --json
+  可信目录同步:             p2pc sync-folder --peer <短ID> --folder-id <32hex> --root DIR --json
   排障自检:                 p2pc doctor --json
   AI/脚本发现能力:          p2pc capabilities --json
 
@@ -178,7 +185,7 @@ func commonFlags(fs *flagSet) *client.Options {
 	opt := &client.Options{Registry: "http://127.0.0.1:12346"}
 	fs.StringVar(&opt.Registry, "registry", opt.Registry, "p2pd 基址(裸域名触发 DNS SRV 发现)")
 	fs.StringVar(&opt.RegistriesJoined, "registries", "", "额外注册中心(逗号分隔,多源 failover;亦可用 PB_P2P_REGISTRIES)")
-	fs.StringVar(&opt.RelayAddr, "relay", "", "中继地址(缺省经注册中心 /health 的 relay_port 自动发现;老服务器回退 registry host:12347)")
+	fs.StringVar(&opt.RelayAddr, "relay", "", "中继地址(缺省经注册中心 /health 的 relay_pool 自动发现)")
 	fs.StringVar(&opt.NodeKeyPath, "key", client.DefaultNodeKeyPath(), "节点身份密钥路径")
 	fs.StringVar(&opt.DevicesPath, "devices", "", "设备表路径(缺省随 --key 目录 devices.json;env PB_P2P_DEVICES_FILE)")
 	fs.BoolVar(&opt.DisablePunch, "no-punch", false, "跳过打洞直接走中继")
@@ -399,7 +406,7 @@ func send(args []string) {
 		}
 	}
 	// 敲码发送(反向配对的发送侧):4-8 位纯数字先按配对码认领;查无此码回退
-	// 口令直传(自定义短口令兼容,与 recv 侧对称)。回退时告知真实原因——
+	// 口令直传(支持自定义短口令,与 recv 侧对称)。回退时告知真实原因——
 	// 被拒/过期的码只报「无该口令」是灾难级误导(2026-10-19 易用性走查)
 	pairTried := false
 	if client.IsPairingCode(code) {
@@ -507,7 +514,7 @@ func emitEvent(kind string, fields map[string]any) {
 	emitMu.Unlock()
 }
 
-// emitErrorEvent 输出带稳定 code/可选 hint 的 error 事件（保留 msg 键兼容旧消费者）。
+// emitErrorEvent 输出带稳定 code/可选 hint 的 error 事件（含 msg 键）。
 func emitErrorEvent(err error, extra map[string]any) {
 	cls := classifyError(err)
 	fields := map[string]any{"msg": err.Error(), "code": cls.Code}

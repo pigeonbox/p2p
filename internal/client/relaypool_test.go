@@ -12,8 +12,7 @@ import (
 	"github.com/pigeonbox/p2p/internal/relay"
 )
 
-// TestRelayPoolDiscovery /health 带 relay_pool ⇒ 池整体下发（p2p#89）；
-// relayAddr() = 优先级头名（单地址消费方旧语义面）；缓存一次命中。
+// TestRelayPoolDiscovery /health 带 relay_pool ⇒ 池整体下发（p2p#89）；缓存一次命中。
 func TestRelayPoolDiscovery(t *testing.T) {
 	var hits int
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -26,34 +25,26 @@ func TestRelayPoolDiscovery(t *testing.T) {
 
 	c := &Client{opt: Options{Registry: ts.URL}}
 	want := []string{"r1.example:12347", "r2.example:12348"}
-	got := c.relayAddrs()
-	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
-		t.Fatalf("relayAddrs = %v, want %v", got, want)
+	got, err := c.relayAddrs()
+	if err != nil || len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("relayAddrs = %v err=%v, want %v", got, err, want)
 	}
-	if c.relayAddr() != want[0] {
-		t.Fatalf("relayAddr 应为池首（优先级头名）: %q", c.relayAddr())
-	}
-	if got2 := c.relayAddrs(); len(got2) != 2 || hits != 1 {
-		t.Fatalf("缓存失效: %v hits=%d", got2, hits)
+	if got2, err2 := c.relayAddrs(); err2 != nil || len(got2) != 2 || hits != 1 {
+		t.Fatalf("缓存失效: %v err=%v hits=%d", got2, err2, hits)
 	}
 }
 
-// TestRelayPoolSingleElementEqualsLegacy 单元素池 = 旧行为：老服务器
-// （无 relay_pool）回退推导的地址与旧版逐字一致（已有 TestRelayAddrDiscovery
-// 锁 host:port 形态），且 relayAddrs 单元素可直接被单地址消费方使用。
-func TestRelayPoolSingleElementEqualsLegacy(t *testing.T) {
+// TestRelayPoolSingleElement 单元素池合法且按配置序返回；空池明确报错。
+func TestRelayPoolSingleElement(t *testing.T) {
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`{"status":"ok","version":"old","relay_port":56787}`))
+		_, _ = w.Write([]byte(`{"status":"ok","version":"test","relay_pool":["r1.example:56787"]}`))
 	}))
 	defer ts.Close()
 
 	c := &Client{opt: Options{Registry: ts.URL}}
-	addrs := c.relayAddrs()
-	if len(addrs) != 1 {
-		t.Fatalf("老服务器应单元素池: %v", addrs)
-	}
-	if addrs[0] != c.relayAddr() {
-		t.Fatalf("单元素池首应等于 relayAddr: %q vs %q", addrs[0], c.relayAddr())
+	addrs, err := c.relayAddrs()
+	if err != nil || len(addrs) != 1 || addrs[0] != "r1.example:56787" {
+		t.Fatalf("单元素池异常: %v err=%v", addrs, err)
 	}
 }
 
@@ -83,7 +74,7 @@ func TestRelayReachableFailover(t *testing.T) {
 	if relayReachable(nil, 2*time.Second) {
 		t.Fatal("空池应判不可达")
 	}
-	// 单元素语义：活地址单独在池 → true（=旧单地址探测）
+	// 单元素池：活地址 → true
 	if !relayReachable([]string{live.Addr().String()}, 2*time.Second) {
 		t.Fatal("单元素活地址应可达")
 	}

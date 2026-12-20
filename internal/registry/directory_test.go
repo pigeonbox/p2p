@@ -11,7 +11,7 @@ import (
 
 const testBoxPub = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" // 32 字节 hex
 
-// dirRegister 注册（可带名录扩展字段；新字段齐发=扩展负载签名）。
+// dirRegister 注册（带名录扩展字段；签名恒覆盖扩展负载）。
 func dirRegister(t *testing.T, f *fixture, n testNode, discoverable bool, publicURL, boxPub string) {
 	t.Helper()
 	in := RegisterInput{
@@ -19,9 +19,13 @@ func dirRegister(t *testing.T, f *fixture, n testNode, discoverable bool, public
 		Caps: []string{"download"}, TTLSeconds: 3600, Nonce: "n-" + n.id[:8], TS: time.Now().Unix(),
 		Discoverable: &discoverable, PublicURL: publicURL, BoxPub: boxPub,
 	}
+	disc := "0"
+	if discoverable {
+		disc = "1"
+	}
 	in.Sig = n.sign(t, in.NodeID, in.URL, in.Name, in.Version, "download",
 		itoa(in.TTLSeconds), in.Nonce, itoa(in.TS),
-		"1", publicURL, boxPub) // 扩展负载:追加 discoverable|public_url|box_pub
+		disc, publicURL, boxPub) // 扩展负载:追加 discoverable|public_url|box_pub
 	if _, err := f.svc.RegisterNode(context.Background(), in, "10.0.0.1"); err != nil {
 		t.Fatalf("注册失败: %v", err)
 	}
@@ -31,7 +35,7 @@ func TestDirectoryOnlyDiscoverable(t *testing.T) {
 	f := newFixture(t)
 	a, b := newNode(t), newNode(t)
 	dirRegister(t, f, a, true, "https://a.example.com", testBoxPub)
-	f.register(t, b, 3600) // 旧格式注册=不可发现
+	f.register(t, b, 3600) // 不带名录字段注册=不可发现
 
 	entries, err := f.svc.Directory(context.Background())
 	if err != nil {
@@ -83,24 +87,24 @@ func TestRegisterExtendedFieldsForgedRejected(t *testing.T) {
 	}
 }
 
-func TestRegisterOldClientPresenceSticky(t *testing.T) {
+func TestRegisterLeaseOnlyPresenceSticky(t *testing.T) {
 	f := newFixture(t)
 	a := newNode(t)
 	dirRegister(t, f, a, true, "https://a.example.com", testBoxPub)
-	// 旧格式续租(不带扩展字段): 名录状态必须保留而非清零
+	// 不带名录字段的续租: 名录状态必须保留而非清零
 	// (federation 心跳/p2pc 直传双写同一 node_id,非 sticky 互踩)
 	in := RegisterInput{
 		NodeID: a.id, URL: "http://direct.invalid", Name: "renamed", Version: "v2",
 		Caps: []string{"direct"}, TTLSeconds: 3600, Nonce: "n2", TS: time.Now().Unix(),
 	}
 	in.Sig = a.sign(t, in.NodeID, in.URL, in.Name, in.Version, "direct",
-		itoa(in.TTLSeconds), in.Nonce, itoa(in.TS))
+		itoa(in.TTLSeconds), in.Nonce, itoa(in.TS), "0", "", "")
 	if _, err := f.svc.RegisterNode(context.Background(), in, "10.0.0.2"); err != nil {
 		t.Fatal(err)
 	}
 	entries, _ := f.svc.Directory(context.Background())
 	if len(entries) != 1 || entries[0].BoxPub != testBoxPub || entries[0].URL != "https://a.example.com" {
-		t.Fatalf("旧格式续租不得清除名录状态: %+v", entries)
+		t.Fatalf("不带名录字段续租不得清除名录状态: %+v", entries)
 	}
 }
 

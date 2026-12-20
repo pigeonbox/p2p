@@ -239,7 +239,14 @@
   - 测试 `internal/client/sync_session_test.go`：口令派生对称/域分隔/非法输入负对照；真实 fixture 端到端
     （双客户端互 trust → P4 扫描索引 → 并发 `SyncWithPeer` → B 落盘/索引/块统计收敛）；未信任/已撤销/
     非法参数拒绝。
-- **未完成**：CLI/daemon 同步接线、实际文件层冲突副本
+- **已完成（一次性 CLI 入口，2026-12-20）**：
+  - `cmd/p2pc/syncfolder.go`：`p2pc sync-folder --peer <id|短ID|前缀> --folder-id <32hex> --root <dir> [--json]`：
+    本地扫描/索引更新（`sync_scan` 事件）→ 设备表解析+未信任/已撤销拒绝 → `Client.SyncWithPeer`
+    （索引交换+块交换）→ `done` 事件（kind=`sync-folder`，含拉取/提供字节与块统计）；根目录不存在自动创建，
+    符号链接根/文件拒绝；新增错误码 `peer_not_trusted`。
+  - 测试 `cmd/p2pc`：capabilities 收录 `sync-folder`/`sync_scan`/`peer_not_trusted`；错误分类用例；
+    库级端到端沿用 `sync_session_test.go`。
+- **未完成**：daemon 周期同步调度/持久配置、实际文件层冲突副本
   物化（把 loser 内容写成冲突副本文件并与 P3 拉块协同）、文件系统 watcher（需新依赖单独拍板）、直连 QUIC
   多流块级并行与吞吐压测、P4 版本向量接入 P2/P3 索引交换合并流程、P5 网页同步面板、§7 v6 车队随包编排
   （hub#559）、COMPAT-MATRIX v6 格点、安全评审 §6 逐项签核。

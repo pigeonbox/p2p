@@ -25,8 +25,7 @@ import (
 // 本文件四条判据：
 //   ① 定向：双族错位下发送侧仍接住对端拨入（**核心**，现状实现必红）；
 //   ② 不误降级：族已知且两侧同族 ⇒ 仍走直连（协商不改正常路径）；
-//   ③ 兼容：对端不广告 FamCap ⇒ 不等回执、走现状双族竞速（不劣化）；
-//   ④ 时序：回执必须在监听**启动之后**才发（否则对端拨号早于监听 ⇒ 扑空）。
+//   ③ 时序：回执必须在监听**启动之后**才发（否则对端拨号早于监听 ⇒ 扑空）。
 
 // s3Lab 族协商判据现场。
 type s3Lab struct {
@@ -152,31 +151,7 @@ func TestS3FamilyNegotiationKeepsDirectPath(t *testing.T) {
 	t.Logf("族协商未降级直连：via=%s", via)
 }
 
-// TestS3NoAckWaitWithoutFamilyCap 判据 ③（**兼容/不劣化**）：
-// 对端**不广告** FamCap（旧对端）⇒ 接收侧**不等回执**立即拨号，
-// 发送侧走**现状双族竞速**（族未知）⇒ 行为与改动前一致。
-//
-// 判据面：发送侧从 establish 到拿到直连的耗时必须**远小于**回执超时
-// （postExchangeTimeout=2s）⇒ 若在等回执 ⇒ 必然 ≥2s ⇒ 红。
-func TestS3NoAckWaitWithoutFamilyCap(t *testing.T) {
-	f := newFixture(t, true)
-	lab := newS3Lab(t, f, "compat")
-	// 双方都不支持族协商 ⇒ 只有旧版判定帧（failed）⇒ 无族、无回执。
-	lab.peerA.FamCap = false
-	lab.peerB.FamCap = false
-
-	via, elapsed := runS3Pair(t, lab)
-	if !strings.Contains(via, "quic-direct") {
-		t.Fatalf("发送侧未走直连(via=%q)⇒ 旧对端路径劣化", via)
-	}
-	// 旧对端 ⇒ 不等回执 ⇒ 整体耗时应远小于回执超时（2s）。
-	if elapsed > 1500*time.Millisecond {
-		t.Fatalf("旧对端路径耗时 %s：疑似在等族协商回执 ⇒ 对旧对端劣化（应立即拨号）", elapsed)
-	}
-	t.Logf("旧对端（无族协商）路径未劣化：耗时 %s，via=%s", elapsed, via)
-}
-
-// TestS3AckSentAfterListenStarted 判据 ④（**时序**）：回执必须在监听**启动之后**才发。
+// TestS3AckSentAfterListenStarted 判据 ③（**时序**）：回执必须在监听**启动之后**才发。
 //
 // 为什么：回执是「可以拨了」的信号 ⇒ 先发回执而后启动监听 ⇒ 对端的拨号可能早于
 // 监听就绪 ⇒ 扑空（UDP 收包有缓冲可缓解，但窗口不可依赖）⇒

@@ -397,7 +397,7 @@ func pullFolderBlocks(ctrl *wire.Conn, fid string, idx *FolderIndex, root string
 			continue
 		}
 		if len(e.Blocks) == 0 {
-			continue // 旧索引无块表条目：P3 不搬运（P4 扫描补块表）
+			continue // 条目未带块表：本阶段不搬运（扫描器写入块表后可同步）
 		}
 		if err := pullOneFileBlocks(ctrl, fid, e, root, checkPeer, stats); err != nil {
 			var le *syncLocalError

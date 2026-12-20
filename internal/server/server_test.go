@@ -139,7 +139,7 @@ func (c testClient) register(k nodeKey, url string) *http.Response {
 		"node_id": k.id, "url": url, "name": "t", "version": "v",
 		"caps": []string{"download"}, "ttl_seconds": 600,
 		"nonce": "n", "ts": ts,
-		"sig": k.sign(c.t, k.id, url, "t", "v", "download", "600", "n", fmt.Sprint(ts)),
+		"sig": k.sign(c.t, k.id, url, "t", "v", "download", "600", "n", fmt.Sprint(ts), "0", "", ""),
 	}
 	resp, _ := c.do(http.MethodPost, "/v1/nodes/register", body, nil)
 	return resp
@@ -301,7 +301,7 @@ func TestBehindProxyClientIP(t *testing.T) {
 		"node_id": k.id, "url": "https://b.example.com", "name": "t", "version": "v",
 		"caps": []string{"download"}, "ttl_seconds": 600,
 		"nonce": "n", "ts": tsNow,
-		"sig": k.sign(t, k.id, "https://b.example.com", "t", "v", "download", "600", "n", fmt.Sprint(tsNow)),
+		"sig": k.sign(t, k.id, "https://b.example.com", "t", "v", "download", "600", "n", fmt.Sprint(tsNow), "0", "", ""),
 	}
 	resp, _ := c.do(http.MethodPost, "/v1/nodes/register", body, map[string]string{
 		"X-Forwarded-For": "203.0.113.7, 10.0.0.1",

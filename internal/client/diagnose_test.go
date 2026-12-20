@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -96,6 +97,7 @@ func TestDiagnoseAllGreen(t *testing.T) {
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"status": "ok", "version": "test", "relay_port": relayPort,
+			"relay_pool": []string{relayLn.Addr().String()},
 		})
 	})
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 2 * time.Second}
@@ -214,9 +216,11 @@ func startHealthServer(t *testing.T, relayPort int) string {
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
-		_ = json.NewEncoder(w).Encode(map[string]any{
-			"status": "ok", "version": "test", "relay_port": relayPort,
-		})
+		body := map[string]any{"status": "ok", "version": "test", "relay_port": relayPort}
+		if relayPort > 0 {
+			body["relay_pool"] = []string{net.JoinHostPort("127.0.0.1", strconv.Itoa(relayPort))}
+		}
+		_ = json.NewEncoder(w).Encode(body)
 	})
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 2 * time.Second}
 	go func() { _ = srv.Serve(ln) }()
@@ -242,8 +246,7 @@ func TestExpandFirstLocked(t *testing.T) {
 	}
 }
 
-// TestFetchHealthStatus 非 200 报错(doctor 与 discoverHealth 同判据),
-// 老服务器无 status 字段不算错。
+// TestFetchHealthStatus 非 200 报错(doctor 与 discoverHealth 同判据)。
 func TestFetchHealthStatus(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
