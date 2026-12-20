@@ -247,5 +247,7 @@ PB_P2P_PROXY=socks5://127.0.0.1:1080 p2pc send 报告.pdf --json
 
 - 同步引擎已提供 `p2pc sync-folder`（一次性/`--interval` 周期）、`p2pc sync-plan`（持久计划/多目录/
   `--watch` fsnotify 触发）与 p2pc-web「目录同步」面板（计划管理/索引摘要/立即同步/SSE 同步事件）；
-  sv2 版本向量合并 + 冲突副本/墓碑物化已接入 P2/P3；**仍待**：安全评审与 v6 随包编排。
+  sv2 版本向量合并 + 冲突副本/墓碑物化已接入 P2/P3；内部安全评审底稿见
+  `docs/SECURITY-REVIEW-2026-12-20.md`、兼容矩阵 `docs/COMPAT-MATRIX.md`、随包编排 `docs/V6-FLEET-ROLLOUT.md`；
+  **仍待外部安全评审签核与列车实际发车（owner 拍板）**。
 - `p2pc capabilities --json` 的 `schema` / `schema_version` 发生破坏性变更时会升版本；新增命令/字段为兼容增量。

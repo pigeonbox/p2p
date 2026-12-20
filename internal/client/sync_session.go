@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/oekit/pkg/stringx"
 	"github.com/pigeonbox/p2p/internal/wire"
 )
 
@@ -109,7 +110,7 @@ func (c *Client) SyncFolderCycle(peerID, folderID string, idx *FolderIndex, root
 // 前置：双方设备表中对端为 trusted 且带 32B link_key（先经 --trust 建立），
 // 双方以同一 folderID/index 根目录并发调用本方法；node_id 小者负责公告与
 // 发起，大者解析并响应。返回本端结果（含索引交换统计与块拉取/提供统计）。
-func (c *Client) SyncWithPeer(peerID, folderID string, idx *FolderIndex, root string) (*SyncFileSessionResult, error) {
+func (c *Client) SyncWithPeer(peerID, folderID string, idx *FolderIndex, root string) (res *SyncFileSessionResult, retErr error) {
 	if c == nil || c.id == nil {
 		return nil, fmt.Errorf("客户端未初始化")
 	}
@@ -141,6 +142,9 @@ func (c *Client) SyncWithPeer(peerID, folderID string, idx *FolderIndex, root st
 	if strings.TrimSpace(devPath) == "" {
 		devPath = ResolveDeviceStorePath(c.opt.NodeKeyPath)
 	}
+	// 审计：每次经可信会话发起的同步（成功/失败）写 audit.log（哈希链），
+	// 不含口令/会话密钥/文件内容；写审计失败仅告警不改变同步结果。
+	defer func() { c.recordSyncAudit(devPath, peer, fid, res, retErr) }()
 	st, err := OpenDeviceStore(devPath)
 	if err != nil {
 		return nil, fmt.Errorf("打开设备表: %w", err)
@@ -213,6 +217,31 @@ func (c *Client) SyncWithPeer(peerID, folderID string, idx *FolderIndex, root st
 		return nil, err
 	}
 	return c.runSyncOnChannel(ch, session, false, winner.base, self, peer, fid, idx, root, checkPeer)
+}
+
+// recordSyncAudit 写同步成功/失败审计事件（best-effort，失败仅告警）。
+func (c *Client) recordSyncAudit(devPath, peer, fid string, res *SyncFileSessionResult, err error) {
+	if c == nil || strings.TrimSpace(devPath) == "" {
+		return
+	}
+	ev := AuditEvent{NodeID: peer}
+	if err != nil {
+		detail, _ := stringx.TruncRunes(err.Error(), 200)
+		ev.Event = "sync_failed"
+		ev.Detail = "folder=" + fid + " err=" + detail
+	} else {
+		ev.Event = "sync_completed"
+		detail := "folder=" + fid
+		if res != nil && len(res.Folders) > 0 {
+			st := res.Folders[0]
+			detail += fmt.Sprintf(" files_updated=%d files_skipped=%d bytes_received=%d bytes_served=%d conflicts=%d",
+				st.FilesUpdated, st.FilesSkipped, st.BytesReceived, st.BytesServed, st.Conflicts)
+		}
+		ev.Detail = detail
+	}
+	if aerr := AppendAudit(DefaultAuditLogPath(devPath), ev); aerr != nil && c.log != nil {
+		c.log.Warn("同步审计写入失败", "err", aerr)
+	}
 }
 
 // runSyncOnChannel 在已过 PAKE 门的信道上建传输通道并跑一轮索引+块交换。

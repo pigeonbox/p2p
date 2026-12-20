@@ -10,6 +10,13 @@
 | latest（main 分支 + 最新 release） | ✅ 支持 |
 | 旧版本 | ❌ 请升级 |
 
+## 安全评审文档
+
+- 内部安全评审底稿（2026-12-20，Layer B P1–P5 + wire v6 / sync sv2，§6 逐项证据 + 发现处置）：
+  [docs/SECURITY-REVIEW-2026-12-20.md](./docs/SECURITY-REVIEW-2026-12-20.md)
+  （**内部评审**；外部独立安全评审/签核仍待）。
+- 兼容矩阵：[docs/COMPAT-MATRIX.md](./docs/COMPAT-MATRIX.md)；v6/sv2 随包切换编排：[docs/V6-FLEET-ROLLOUT.md](./docs/V6-FLEET-ROLLOUT.md)。
+
 ## 报告漏洞
 
 **请不要在公开 Issue/PR/Discussion 中披露安全漏洞。**

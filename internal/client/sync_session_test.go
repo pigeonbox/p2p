@@ -183,6 +183,25 @@ func TestSyncWithPeerTrustedEndToEnd(t *testing.T) {
 	if ob.res.Folders[0].FilesUpdated != 3 {
 		t.Fatalf("B FilesUpdated=%d want 3", ob.res.Folders[0].FilesUpdated)
 	}
+	// 同步成功/失败写审计哈希链（A 记对端 B，B 记对端 A）
+	for _, tc := range []struct{ devPath, peer string }{
+		{ca.opt.DevicesPath, cb.id.id}, {cb.opt.DevicesPath, ca.id.id},
+	} {
+		auditPath := DefaultAuditLogPath(tc.devPath)
+		evs := ReadAuditTail(auditPath, 20)
+		found := false
+		for _, ev := range evs {
+			if ev.Event == "sync_completed" && ev.NodeID == tc.peer && strings.Contains(ev.Detail, "folder="+testSyncFolderID) {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("审计缺少 sync_completed(%s): %+v", tc.peer[:8], evs)
+		}
+		if vr, verr := VerifyAuditFile(auditPath); verr != nil || !vr.OK {
+			t.Fatalf("同步审计链校验失败: %+v err=%v", vr, verr)
+		}
+	}
 }
 
 func TestSyncWithPeerRejectsUntrustedAndRevoked(t *testing.T) {
@@ -211,6 +230,15 @@ func TestSyncWithPeerRejectsUntrustedAndRevoked(t *testing.T) {
 	_, err = ca.SyncWithPeer(cb.id.id, testSyncFolderID, idxA, rootA)
 	if err == nil || !strings.Contains(err.Error(), "未信任") {
 		t.Fatalf("未信任设备应明确拒绝, got %v", err)
+	}
+	sawFailAudit := false
+	for _, ev := range ReadAuditTail(DefaultAuditLogPath(ca.opt.DevicesPath), 20) {
+		if ev.Event == "sync_failed" && ev.NodeID == cb.id.id {
+			sawFailAudit = true
+		}
+	}
+	if !sawFailAudit {
+		t.Fatal("未信任同步失败应写 sync_failed 审计事件")
 	}
 
 	linkKey := bytes.Repeat([]byte{7}, 32)

@@ -276,10 +276,13 @@
     Event 增同步字段并经既有 SSE 推送 `sync_scan`/`sync_done`/`sync_error`；
   - `web/index.html` 新增「目录同步」tab：计划表单/列表/立即同步/全部同步/实时日志；
   - 测试 `cmd/p2pcweb/sync_panel_test.go`（API CRUD+负对照、真实端到端落盘+SSE 事件、运行态/索引摘要）。
-- **未完成**：安全评审与
-  物化（把 loser 内容写成冲突副本文件并与 P3 拉块协同）、文件系统 watcher（需新依赖单独拍板）、直连 QUIC
-  多流块级并行与吞吐压测、P4 版本向量接入 P2/P3 索引交换合并流程、P5 网页同步面板、§7 v6 车队随包编排
-  （hub#559）、COMPAT-MATRIX v6 格点、安全评审 §6 逐项签核。
+- **已完成（安全评审内部底稿 + 兼容矩阵 + 随包编排，2026-12-20，v0.38.0）**：
+  - `docs/SECURITY-REVIEW-2026-12-20.md`：§6/§7 逐项证据 + F1–F8（F1 物化 TOCTOU 指纹复核、F2 合并后条目上限、
+    F3 同步成功/失败审计 `sync_completed`/`sync_failed` 已修；F4–F8 残留/流程登记）；**外部独立评审签核仍待**；
+  - `docs/COMPAT-MATRIX.md`（wire v6 / sync sv2 / 注册中心 / 状态文件 / 发布资产格点）；
+  - `docs/V6-FLEET-ROLLOUT.md`（NAS 三端 P2PC_REF 列车 `SET="p2pc_ref=…"` 步骤、soak/验收/回滚边界；未绕列车手改）。
+- **未完成（流程/后续）**：外部安全评审签核（owner）、§7 v6 车队随包实际发车（hub#559/#517，待 soak 与 owner 拍板）、
+  直连 QUIC 多流块级并行与吞吐压测；F4–F6 残留项后续版本评估。
 - **已知边界**：文本目前仅走普通口令会话（`--pair --text` 暂不支持，配对接收链路已具备
   `postGateRecv` 文本分流但发送侧未接配对铸码）；P5 文本子命令/网页文本展示后置。P2 索引交换仍按
   `index_id`+seq 线性谱系运行（P4 合并引擎/版本向量字段已就绪，接入 P2/P3 同步流程与真实冲突文件物化

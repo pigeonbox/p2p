@@ -85,6 +85,18 @@
 
 **2026-12-20 P5 网页同步面板（用户「继续你来搞吧」授权，PR #152 / v0.37.0）**：p2pc-web 新增「目录同步」页与后端 API：`GET /api/sync`（同步计划/对端信任态/设备列表/索引摘要：条目·墓碑·冲突副本·seq·mtime/运行态/sv2）、`POST /api/sync/plan/add|remove`（计划管理，根目录须已存在普通目录、拒 symlink）、`POST /api/sync/run`（后台单飞立即同步单计划或全部，逐条预检设备信任/根目录/注册中心，复用 `client.SyncFolderCycle` sv2 合并+冲突副本物化）；同步事件经既有 SSE 事件流推送 `sync_scan`/`sync_done`/`sync_error`（Event 增 folder_id/peer_short_id/新增·更新·删除·未变/文件数/冲突数/收发字节）；前端「目录同步」页展示/增删计划、索引摘要、立即同步按钮与实时同步日志；`SyncFolderCycle` 抽为客户端共用周期函数（CLI/网页同语义）。测试：面板 API CRUD/负对照 + p2pc-web→真实 PAKE/中继→B 落盘端到端 + SSE 事件断言 + JS 语法检查；全量测试/vet/lint 绿；PR/main CI 绿；v0.37.0 发布。**仍待**：安全评审与 v6 随包编排。
 
+**2026-12-20 安全评审底稿 + 兼容矩阵 + v6 随包编排 + 评审加固（用户「继续」授权，PR #153 / v0.38.0）**：
+- 新增 `docs/SECURITY-REVIEW-2026-12-20.md`：资产/攻击面/§6 检查表逐项证据；内部评审发现 F1–F8；
+  新增 `docs/COMPAT-MATRIX.md`（wire v6 / sync sv2 / 注册中心 / 状态文件 / 发布资产与回滚边界）与
+  `docs/V6-FLEET-ROLLOUT.md`（soak、列车 `SET="p2pc_ref=…"` 步骤、验收清单、回滚边界；明确外部签核与发车需 owner 拍板）；
+- 评审加固：F1 `materializeSyncConflictPlan` 应用前按扫描时大小+块哈希复核本地文件（`verifyLocalFileMatches`），
+  扫描后改动则 fail-closed 拒绝冲突复制/墓碑删除（`TestMaterializeSyncConflictPlanRefusesChangedLocalFiles`）；
+  F2 `mergeSyncFolder` 合并后条目数上限（`TestMergeSyncFolderRejectsTooManyEntries`）；
+  F3 `SyncWithPeer` 成功/失败写哈希链审计 `sync_completed`/`sync_failed`（e2e 断言 + 审计链校验）；
+- 残留风险登记：F4 rendezvous code 未含 folder_id（跨进程并发需后续协议版本或锁）、F5 审计跨进程锁、F6 SSE 回放字节上限、
+  F7 外部独立安全评审未签核、F8 撤销状态仅本机生效；README/SECURITY/WIRE-V6/AI-USAGE 同步更新。
+- 全量测试 + `-race`/vet/lint 绿；PR/main CI 绿；**v0.38.0 已发**。
+
 联邦（名录/信箱/口令联邦路由）**不在冻结范围内**，继续随 PigeonBox 产品迭代。
 
 ## 三阶段拆分路线
