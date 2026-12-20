@@ -5,7 +5,7 @@
 - **AI agent / 脚本 / supervisor**：优先走机器可读面（`--json` / `capabilities --json` / `doctor --json`），
   不解析人类文案、不把口令放进 argv。
 
-> 契约版本：`p2pc.capabilities/v1`（schema_version=1）· wire 协议 v6 · 同步子协议 sv1
+> 契约版本：`p2pc.capabilities/v1`（schema_version=1）· wire 协议 v6 · 同步子协议 sv2
 > （以 `p2pc capabilities --json` 的实时输出为准）。
 
 ## 1. 三步发现环境
@@ -56,7 +56,7 @@ p2pc doctor --json          # 只读环境自检：{"ok":bool,"checks":[{name,st
 | `sync_scan` | `cycle`,`folder_id`,`root`,`added`,`updated`,`deleted`,`unchanged` | `sync-folder` 本地扫描更新索引结果（同步前，每周期一条） |
 | `sync_error` | `folder_id`,`cycle`,`code`,`msg`,`hint?` | 周期同步单周期可恢复失败（不终止循环，等待下一周期） |
 | `sync_stopped` | `folder_id`,`cycles` | 周期同步/计划收到 SIGINT/SIGTERM 优雅停止（退出码 0） |
-| `done` | `kind` +（`recv`: `files`,`paths[]`; `sync-folder`: `cycle`,`folder_id`,`root`,`peer_node_id`,`peer_short_id`,`files_updated`,`files_skipped`,`blocks_requested`,`blocks_received`,`bytes_received`,`blocks_served`,`bytes_served`） | 会话成功结束（`sync-folder` 每周期一条） |
+| `done` | `kind` +（`recv`: `files`,`paths[]`; `sync-folder`: `cycle`,`folder_id`,`root`,`peer_node_id`,`peer_short_id`,`files_updated`,`files_skipped`,`blocks_requested`,`blocks_received`,`bytes_received`,`blocks_served`,`bytes_served`,`conflicts`） | 会话成功结束（`sync-folder` 每周期一条；`conflicts`=本轮并发冲突副本数） |
 | `error` | `code`,`msg`,`hint?` +（`recv` 部分失败: `files`） | 运行时失败；`code` 为稳定错误码（见 §3） |
 
 ### 2.2 error 事件的稳定错误码（`error.code`）
@@ -182,7 +182,11 @@ p2pc sync-folder --peer <短ID|node_id> --folder-id <32位hex> --root ~/Sync/项
 ```
 
 - 链路：设备表 `link_key` + 排序 `node_id` 经 HKDF 派生 rendezvous code → 公告/解析 → PAKE →
-  候选交换/打洞/中继 → P2 索引交换 + P3 块交换（只拉缺失/损坏块、`.sync-part` 续传）；
+  候选交换/打洞/中继 → P2 **sv2 版本向量合并**（双方交换完整索引快照后对称合并：异 index_id 也可合并、
+  并发修改确定性 winner + 冲突副本条目、删除墓碑传播并删除本地旧文件）+ P3 块交换（只拉缺失/损坏块、`.sync-part` 续传）；
+- 并发修改冲突：loser 侧在应用索引前把原文件物化为 `<name>.sync-conflict-<loser_prefix>-<count>`
+  并通过块交换补齐双端 winner 与冲突副本内容；`done.conflicts` 报告本轮冲突副本数；同版本向量内容不一致
+  显式报错不静默择一；
 - 本地根目录不存在会自动创建；符号链接根目录/符号链接文件被拒；未信任/已撤销设备直接拒绝；
 - 角色由 `node_id` 字典序确定（小者公告发起、大者解析响应），双方须同时运行；对端身份由设备表钉定；
 - `--json` 一次性顺序：`sync_scan` → `peer`（PAKE 后）→ `done`，失败输出 `error`（稳定 `code`/`hint`）；

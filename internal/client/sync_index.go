@@ -633,6 +633,35 @@ func (f *FolderIndex) applyFull(indexID string, seqTo uint64, entries []SyncEntr
 	return nil
 }
 
+// applyMerged 应用合并后的完整索引（版本向量合并协议）：条目 Seq 已由调用方
+// 规范化为 1..N（与 seqTo=N 一致），校验后原子替换；失败回滚。
+func (f *FolderIndex) applyMerged(indexID string, entries []SyncEntry) error {
+	iid, err := normalizeSyncIndexID(indexID)
+	if err != nil {
+		return err
+	}
+	seqTo := uint64(len(entries))
+	newMap := make(map[string]SyncEntry, len(entries))
+	for _, e := range entries {
+		if err := validateSyncEntry(e, seqTo); err != nil {
+			return err
+		}
+		if _, dup := newMap[e.Name]; dup {
+			return fmt.Errorf("合并索引重复条目: %s", e.Name)
+		}
+		newMap[e.Name] = cloneSyncEntry(e)
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	oldIndexID, oldSeq, oldMap := f.indexID, f.seq, f.entries
+	f.indexID, f.seq, f.entries = iid, seqTo, newMap
+	if err := f.saveLocked(); err != nil {
+		f.indexID, f.seq, f.entries = oldIndexID, oldSeq, oldMap
+		return err
+	}
+	return nil
+}
+
 // applyUpdate 应用增量：要求 index_id 相同且 base_seq==本地 seq；条目 seq 必须
 // 落在 (base_seq, seq_to] 且 name 唯一；落盘失败回滚。
 func (f *FolderIndex) applyUpdate(indexID string, baseSeq, seqTo uint64, entries []SyncEntry) error {

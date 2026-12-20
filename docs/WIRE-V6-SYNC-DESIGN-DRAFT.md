@@ -259,7 +259,18 @@
   - `internal/client/watch.go`：`WatchFolder` 基于 fsnotify（既有依赖提升直接，无新模块）递归监听 + 自动补新子目录
     + 300ms 防抖 + 忽略 `.sync-part`；`--watch` 触发提前同步，周期全扫兜底。
   - 测试：`sync_plan_test.go`/`watch_test.go`/`cmd/p2pc/syncplan_test.go`。
-- **未完成**：实际文件层冲突副本
+- **已完成（版本向量接入 P2/P3 + 文件层冲突副本/墓碑物化，2026-12-20，sv=2）**：
+  - `internal/client/sync_protocol.go`：`SyncSubprotocolVersion=2`；每文件夹「发起者完整快照 → 响应者完整快照 →
+    `mergeSyncFolder` 确定性合并 → Config 提案/确认/收尾」严格交替；空索引发哨兵帧；中途错误 drain；
+    合并 index_id/seq 双向核对；`OnMergePlan` 钩子在应用索引前物化。
+  - `internal/client/sync_merge.go`：`mergeSyncFolder`（缺版条目合成确定性版本；调用 lenient P4 合并；规范化
+    seq=1..N；异 index_id 合并 id 派生；计算 LocalCopies/LocalDeletes）；`materializeSyncConflictPlan`
+    （loser 本地文件原子复制为 `<name>.sync-conflict-<prefix>-<count>`；墓碑删除本地旧文件；拒 symlink/目录/越界）。
+  - `RunSyncFileSession` 在索引交换前接入 `OnMergePlan` 物化，随后 P3 块交换补齐 winner/冲突副本内容和删除；
+    `SyncFolderTransferStats.Conflicts` + CLI `done.conflicts`。
+  - 测试 `sync_merge_test.go`：并发冲突副本双端物化、并集合并+墓碑删除本地文件、legacy 合成版本对称性；
+    原 sync/blocks/session/p4 测试适配 sv2 全绿。
+- **未完成**：P5 网页同步面板、安全评审与
   物化（把 loser 内容写成冲突副本文件并与 P3 拉块协同）、文件系统 watcher（需新依赖单独拍板）、直连 QUIC
   多流块级并行与吞吐压测、P4 版本向量接入 P2/P3 索引交换合并流程、P5 网页同步面板、§7 v6 车队随包编排
   （hub#559）、COMPAT-MATRIX v6 格点、安全评审 §6 逐项签核。

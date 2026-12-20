@@ -143,6 +143,8 @@ make smoke                          # 冒烟:注册/公告/解析/信令/直传�
 | **目录同步周期调度（`sync-folder --interval`）** | `--interval >0` 每周期扫描→索引交换→块交换循环；单周期失败输出 `sync_error`（稳定 code/hint）不终止循环；SIGINT/SIGTERM 优雅停止输出 `sync_stopped`（退出码 0）；每周期 `sync_scan`/`done` 带 `cycle` 字段 | ✅ v0.34.0 |
 
 | **持久同步计划/多目录编排 + fsnotify watcher** | `sync/plans.json`（0600 原子写、损坏 fail-closed、folder_id 唯一）+ `p2pc sync-plan add|list|remove|run`；`run` 每计划独立周期循环、同对端多目录串行/不同对端并行、运行前逐条校验设备信任+根+索引；`--watch` 用 `fsnotify`（既有依赖提升为直接依赖）递归监听+300ms 防抖+自动补新子目录+忽略 `.sync-part`，周期全扫兜底；`sync_error` 带 `folder_id` | ✅ v0.35.0 |
+
+| **版本向量合并协议 sv2 + 文件层冲突副本/墓碑物化** | 同步子协议 sv=2：每文件夹交换完整索引快照后双方独立确定性合并（`mergeSyncFolder`：版本向量支配/并发冲突副本/合成 legacy 版本/规范化 index_id+seq/异 index_id 合并）；loser 侧应用索引前把原文件物化为 `<name>.sync-conflict-<prefix>-<count>`，墓碑删除本地旧文件，随后 P3 块交换补齐双端内容；冲突计数 `conflicts` 透出 CLI `done`；同版本不同内容显式失败 | ✅ v0.36.0 |
 | **投递到柜（PigeonBox 桥）** | p2pc-web 接收完成后经 Box 公开 API（`/share/file/` + X-API-Key）转存为快递柜分享换取 6 位取件码；配置文件柜地址+API Key 即用，Box 侧零改动（Wave A1，见 docs/PRODUCT.md） | ✅ v0.8.0 |
 
 **豁免四 R1 体验小包（2026-12-16 拍板）**：p2pc-web 二维码（口令/配对码/浏览器直下链接，前端本地生成）；p2pc-web LAN 轻接入（`--addr` 非回环 + 手机扫码一次性登录）；p2pc CLI `--exclude`/`--exclude-file`、`--stdin`/`--name`、`--rename`/`--overwrite`、`--stdout`（仅单文件）；详见 [docs/PRODUCT.md](./docs/PRODUCT.md)。以上均不改 wire。
