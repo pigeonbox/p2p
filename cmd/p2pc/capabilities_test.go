@@ -46,7 +46,7 @@ func TestCapabilitiesJSON(t *testing.T) {
 			evSet[s] = true
 		}
 	}
-	for _, want := range []string{"code", "peer", "progress", "trust", "text", "daemon_started", "daemon_stopped", "sync_scan", "done", "error"} {
+	for _, want := range []string{"code", "peer", "progress", "trust", "text", "daemon_started", "daemon_stopped", "sync_scan", "sync_error", "sync_stopped", "done", "error"} {
 		if !evSet[want] {
 			t.Fatalf("json_events 缺 %q", want)
 		}
