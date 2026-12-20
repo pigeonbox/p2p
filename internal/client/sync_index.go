@@ -11,6 +11,7 @@ package client
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -315,6 +316,30 @@ func OpenFolderIndex(devicesPath, folderID string) (*FolderIndex, error) {
 		f.entries[e.Name] = cloneSyncEntry(e)
 	}
 	return f, nil
+}
+
+// Digest 返回索引状态确定性摘要（folder_id/index_id/seq + 按 name 排序的
+// entries，含 blocks/version 的 SHA-256）。用于 sv2 Hello 可选的无变化快速
+// 路径：双方摘要相同即跳过索引快照交换（块修复仍由 P3 阶段按本地文件缺失/
+// 损坏块执行）。旧端不发送 digest 时自然回退到完整合并交换。
+func (f *FolderIndex) Digest() string {
+	if f == nil {
+		return ""
+	}
+	iid, seq, entries := f.state()
+	state := struct {
+		V        int         `json:"v"`
+		FolderID string      `json:"folder_id"`
+		IndexID  string      `json:"index_id"`
+		Seq      uint64      `json:"seq"`
+		Entries  []SyncEntry `json:"entries"`
+	}{V: 1, FolderID: f.folderID, IndexID: iid, Seq: seq, Entries: entries}
+	b, err := json.Marshal(state)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
 }
 
 // Path 索引文件路径。
