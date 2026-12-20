@@ -97,6 +97,13 @@
   F7 外部独立安全评审未签核、F8 撤销状态仅本机生效；README/SECURITY/WIRE-V6/AI-USAGE 同步更新。
 - 全量测试 + `-race`/vet/lint 绿；PR/main CI 绿；**v0.38.0 已发**。
 
+**2026-12-20 评审残留加固 F4/F5/F6（用户「继续你来弄吧」授权，PR #154 / v0.39.0）**：
+- 新增 `internal/client/lockfile.go` 本地跨进程文件锁（O_CREATE|O_EXCL + 持有者心跳刷新 mtime + 陈旧锁原子 rename 回收；不引入新依赖）；
+- **F4**：`SyncWithPeer` 以 `SyncPeerLockPath(devPath,peer)`（`sync/locks/<peer>.lock`）互斥同设备同对端同步会话，防 CLI/p2pc-web 跨进程并发共用 rendezvous code 碰撞；不同对端互不影响；
+- **F5**：`AppendAudit` 用 `audit.log.lock` 串行「尾哈希读取→算新哈希→O_APPEND 写入」，防多进程并发分叉哈希链；
+- **F6**：p2pc-web SSE 回放窗口在 256 帧基础上加 `sseReplayMaxBytes=1MiB` 总字节上限（至少保留最新帧）；
+- 测试：`TestLocalFileLockExclusiveReleaseAndStale`、`TestSyncWithPeerHonorsPeerLock`、`TestSSEReplayWindowBoundedByBytes`；SECURITY-REVIEW 更新 F4/F5/F6 状态；全量测试/vet/lint/CI 绿；**v0.39.0 已发**。**仍待流程项**：外部安全评审签核、soak 到期后经列车抬 NAS `P2PC_REF`。
+
 联邦（名录/信箱/口令联邦路由）**不在冻结范围内**，继续随 PigeonBox 产品迭代。
 
 ## 三阶段拆分路线

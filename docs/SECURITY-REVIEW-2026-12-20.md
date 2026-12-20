@@ -62,13 +62,13 @@
 | **F1** | 高（数据完整性） | 冲突副本物化/墓碑删除在「扫描后本地文件被修改」时会丢新内容或物化错配内容（TOCTOU） | `materializeSyncConflictPlan` 依计划携带的扫描时期望 `Size/Blocks` 先 `verifyLocalFileMatches`（大小 + 块哈希）；不一致 fail-closed 拒绝复制/删除并提示重新扫描；新增 `TestMaterializeSyncConflictPlanRefusesChangedLocalFiles` | ✅ 已修（v0.38.0） |
 | **F2** | 中（资源上限） | sv2 合并结果最多可为两端条目之和（并发冲突副本可再膨胀），超过单快照 10 万条上限 | `mergeSyncFolder` 增加合并后 `len(merged) > maxSyncEntries` 拒绝；新增 `TestMergeSyncFolderRejectsTooManyEntries` | ✅ 已修（v0.38.0） |
 | **F3** | 中（可审计性） | §6 要求 `audit.log` 记录 sync 事件，但同步成功/失败此前未写审计 | `SyncWithPeer` 经 `recordSyncAudit` 写 `sync_completed`（folder/文件数/字节/冲突数）与 `sync_failed`（错误摘要≤200 rune，不含口令/密钥）；随审计哈希链可验；e2e 断言 | ✅ 已修（v0.38.0） |
-| **F4** | 中（可用性/串扰） | 同步 rendezvous code 仅由 link_key + 排序 node_id 派生，不含 folder_id：同对端多目录若被**并发**发起会共用同一注册中心信道；进程内调度已按 peer mutex 串行，但 CLI 与 p2pc-web 两进程同时同步同一对端仍可能碰撞 | 现网缓解：`sync-plan run` 同对端串行、p2pc-web 单飞、`sync-folder` 单会话；建议下一同步子协议版本把 folder_id 纳入派生标签或加跨进程锁（需随版本发布，避免静默破坏 sv2 互操作） | ⚠️ 残留（已记录，需后续拍板） |
-| **F5** | 低（审计并发） | `audit.log` 追加仅进程内 mutex + O_APPEND，无跨进程文件锁；多进程（CLI/daemon/p2pc-web）并发写可能分叉哈希链（`VerifyAuditFile` 可检出，不会静默通过） | 现网单写者建议；后续可接 flock 或集中审计写入；不降低检测能力 | ⚠️ 残留 |
-| **F6** | 低（内存上限） | SSE 回放窗口固定 256 帧（不按字节封顶）；单条日志行上限 1MB，极端本地日志可占用较大回放内存 | p2pc-web 为本地受信进程且日志来自自身子进程；后续可给回放窗口加总字节上限 | ⚠️ 残留 |
-| **F7** | 流程 | 外部独立安全评审/签核未完成；NAS 三端 `P2PC_REF` 仍 v0.11.0（wire v4）一线，最新发布 v0.37.0/v0.38.0（wire v6 + sv2）需走列车显式抬版 | 发布/随包编排见 `docs/V6-FLEET-ROLLOUT.md` 与 hub#559/#517；**未经外部签核/owner 拍板不绕列车手改** | ⚠️ 流程待办 |
+| **F4** | 中（可用性/串扰） | 同步 rendezvous code 仅由 link_key + 排序 node_id 派生，不含 folder_id：同对端多目录若被**并发**发起会共用同一注册中心信道；进程内调度已按 peer mutex 串行，但 CLI 与 p2pc-web 两进程同时同步同一对端仍可能碰撞 | **已缓解（v0.39.0）**：新增 `internal/client/lockfile.go` 本地跨进程锁（O_CREATE\|O_EXCL + 持有者心跳刷新 mtime + 陈旧锁原子 rename 回收）；`SyncWithPeer` 以 `SyncPeerLockPath(devPath, peer)` 互斥同一设备同对端会话（不同对端互不影响）；`TestLocalFileLock*`、`TestSyncWithPeerHonorsPeerLock`。后续可再把 folder_id 纳入 rendezvous 派生（需协议版本配合） | ✅ 已缓解（v0.39.0） |
+| **F5** | 低（审计并发） | `audit.log` 追加仅进程内 mutex + O_APPEND，无跨进程文件锁；多进程（CLI/daemon/p2pc-web）并发写可能分叉哈希链（`VerifyAuditFile` 可检出，不会静默通过） | **已修（v0.39.0）**：`AppendAudit` 以 `audit.log.lock` 本地文件锁串行「读尾哈希 → 算新哈希 → O_APPEND 写入」（读写仍无共享锁；校验可检出并发截断） | ✅ 已修（v0.39.0） |
+| **F6** | 低（内存上限） | SSE 回放窗口固定 256 帧（不按字节封顶）；单条日志行上限 1MB，极端本地日志可占用较大回放内存 | **已修（v0.39.0）**：`Manager` 回放窗口同时受 256 帧与 `sseReplayMaxBytes=1MiB` 字节上限约束（至少保留最新一帧）；`TestSSEReplayWindowBoundedByBytes` | ✅ 已修（v0.39.0） |
+| **F7** | 流程 | 外部独立安全评审/签核未完成；NAS 三端 `P2PC_REF` 仍 v0.11.0（wire v4）一线，最新发布 v0.38.0/v0.39.0（wire v6 + sv2）需走列车显式抬版 | 发布/随包编排见 `docs/V6-FLEET-ROLLOUT.md` 与 hub#559/#517；**未经外部签核/owner 拍板不绕列车手改** | ⚠️ 流程待办 |
 | **F8** | 低（可用性） | 撤销状态仅本机设备表生效，不向对端广播撤销声明；被撤销设备被本机拒绝，但对方可能仍信任本机（双方需各自 revoke） | 设计边界（D-P1-4：v0 本机手动+审计）；文档/UI 明确提示双方各自撤销；后续可做签名撤销声明同步 | ⚠️ 设计边界 |
 
-> 本轮已修复 F1/F2/F3（代码 + 测试）；F4–F8 为已登记残留/流程边界，不阻塞内部评审结论，但外部签核与车队抬版仍须 owner 拍板。
+> 首轮（v0.38.0）已修复 F1/F2/F3；后续 v0.39.0 已修复/缓解 F4/F5/F6（本地跨进程同步对端锁、审计追加跨进程锁、SSE 回放字节上限）。F7（外部签核/随包发车）与 F8（撤销状态仅本机生效的设计边界）仍为流程/边界待办，不阻塞内部评审结论。
 
 ## 5. 验证记录
 
@@ -85,3 +85,10 @@
 - Layer B P1–P5 + wire v6 + sync sv2 的 §6 检查项在内部评审范围内 **全部有对应防线与测试证据**；
   本轮发现 3 项可修问题已修复并测试（F1/F2/F3），其余残留项已明确边界与后续动作。
 - **外部安全评审签核仍为待办**；在 owner 完成外部签核/拍板前，任何对外随包切换不得把本文件当作外部审计通过证明。
+
+## 7. v0.39.0 残留加固验证补充
+
+- F4/F5/F6 修复后新增单测：`TestLocalFileLockExclusiveReleaseAndStale`、`TestSyncWithPeerHonorsPeerLock`、
+  `TestSSEReplayWindowBoundedByBytes`；`AppendAudit` 既有 2000 条链测试仍通过。
+- 全量 `go test ./...`、`go vet`、`gofmt`、`go mod tidy -diff`、`golangci-lint` 与 main CI 全绿。
+- 外部独立签核（F7）与撤销仅本机生效（F8）仍为流程/边界待办，未改变。

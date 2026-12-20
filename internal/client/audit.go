@@ -141,8 +141,17 @@ func AppendAudit(auditPath string, ev AuditEvent) error {
 			ev.NodeID = id
 		}
 	}
+	if err := os.MkdirAll(filepath.Dir(auditPath), 0o700); err != nil {
+		return fmt.Errorf("创建审计目录: %w", err)
+	}
 	auditAppendMu.Lock()
 	defer auditAppendMu.Unlock()
+	// F5：跨进程追加互斥（本地文件锁），防止多进程并发写导致哈希链分叉。
+	lock, lerr := acquireLocalFileLock(auditPath+".lock", 5*time.Second, 30*time.Second)
+	if lerr != nil {
+		return fmt.Errorf("审计日志写锁: %w", lerr)
+	}
+	defer lock.release()
 	prev, err := lastAuditHash(auditPath)
 	if err != nil {
 		return err
@@ -152,9 +161,6 @@ func AppendAudit(auditPath string, ev AuditEvent) error {
 	ev.Hash = auditChain.HashRow(ev)
 	b, err := json.Marshal(ev)
 	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(auditPath), 0o700); err != nil {
 		return err
 	}
 	f, err := os.OpenFile(auditPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)

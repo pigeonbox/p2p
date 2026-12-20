@@ -103,16 +103,18 @@ type Manager struct {
 	// SSE 游标与回放窗口（oekit/pkg/sse）：事件 ID 从 1 单调递增；断线重连
 	// 带 Last-Event-ID 时补发窗口内漏帧；首连/陈旧游标返回当前状态快照。
 	// 实时面 Hub 对慢消费者断流（客户端带游标重连补窗），与业务订阅总线分离。
-	sseOnce sync.Once
-	sseHub  *sse.Hub
-	eventMu sync.Mutex
-	nextID  uint64
-	lastID  uint64
-	replayQ []sse.Event
+	sseOnce    sync.Once
+	sseHub     *sse.Hub
+	eventMu    sync.Mutex
+	nextID     uint64
+	lastID     uint64
+	replayQ    []sse.Event
+	replaySize int
 }
 
 const (
 	sseReplayCapacity  = 256
+	sseReplayMaxBytes  = 1 << 20 // F6：回放窗口总字节上限（防大日志帧占内存）
 	sseHeartbeatPeriod = 15 * time.Second
 )
 
@@ -164,8 +166,10 @@ func (m *Manager) broadcast(ev Event) {
 	m.lastID = id
 	se := sse.Event{ID: id, Data: string(data)}
 	m.replayQ = append(m.replayQ, se)
-	if len(m.replayQ) > sseReplayCapacity {
-		m.replayQ = append([]sse.Event(nil), m.replayQ[len(m.replayQ)-sseReplayCapacity:]...)
+	m.replaySize += len(se.Data)
+	for len(m.replayQ) > 1 && (len(m.replayQ) > sseReplayCapacity || m.replaySize > sseReplayMaxBytes) {
+		m.replaySize -= len(m.replayQ[0].Data)
+		m.replayQ = m.replayQ[1:]
 	}
 	m.eventMu.Unlock()
 	m.ensureSSEHub().Emit(se)
