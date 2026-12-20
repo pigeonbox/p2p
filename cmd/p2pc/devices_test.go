@@ -82,6 +82,18 @@ func TestDevicesAuditCmd(t *testing.T) {
 	if !strings.Contains(human, "device_revoked") || !strings.Contains(human, "device_removed") {
 		t.Fatalf("audit 人读输出异常: %s", human)
 	}
+	vout := captureStdout(t, func() {
+		devicesCmd([]string{"audit", "--devices", devPath, "--limit", "2", "--verify", "--json"})
+	})
+	var vdoc struct {
+		Verify *client.AuditVerifyResult `json:"verify"`
+	}
+	if err := json.Unmarshal([]byte(vout), &vdoc); err != nil {
+		t.Fatalf("audit --verify --json 非 JSON: %v\n%s", err, vout)
+	}
+	if vdoc.Verify == nil || !vdoc.Verify.OK || vdoc.Verify.Checked != 3 {
+		t.Fatalf("audit --verify 结果异常: %+v", vdoc.Verify)
+	}
 	if jsonOut {
 		t.Fatal("devicesCmd 返回后应恢复 jsonOut=false")
 	}

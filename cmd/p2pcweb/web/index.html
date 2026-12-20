@@ -400,6 +400,7 @@
         <div id="devices-list" class="dev-list"></div>
         <details class="settings" id="audit-box">
           <summary>最近审计事件</summary>
+          <div id="audit-verify" class="dev-empty" style="padding:6px 0 0;text-align:left"></div>
           <div id="audit-list" class="audit-list"></div>
         </details>
       </div>
@@ -674,10 +675,30 @@
     })().catch(e => { $('p2p-err').textContent = '初始化失败: ' + e.message; });
 
     // SSE 经 fetch 流式消费(EventSource 无法自定义请求头);断线 3s 重连。
+    // 服务端按 oekit/pkg/sse 协议发 id:/data: 帧；记录最后事件 ID 并在重连时
+    // 经 Last-Event-ID 请求补发窗口内漏帧（语义对齐事件流游标恢复）。
+    let lastEventID = 0;
+    function consumeSSEFrame(chunk) {
+      const data = [];
+      for (const raw of chunk.split('\n')) {
+        const line = raw.endsWith('\r') ? raw.slice(0, -1) : raw;
+        if (line.startsWith('id:')) {
+          const n = Number(line.slice(3).trim());
+          if (Number.isSafeInteger(n) && n > 0) lastEventID = n;
+        } else if (line.startsWith('data:')) {
+          data.push(line.slice(5).replace(/^ /, ''));
+        }
+      }
+      if (!data.length) return;
+      try { onEvent(JSON.parse(data.join('\n'))); } catch (_) {}
+    }
     async function sse() {
       for (;;) {
         try {
-          const r = await fetch(api('events'), { headers: auth() });
+          const headers = auth();
+          if (lastEventID > 0) headers['Last-Event-ID'] = String(lastEventID);
+          const r = await fetch(api('events'), { headers });
+          if (!r.ok || !r.body) throw new Error('sse ' + r.status);
           const reader = r.body.getReader();
           const dec = new TextDecoder();
           let buf = '';
@@ -689,8 +710,7 @@
             while ((idx = buf.indexOf('\n\n')) >= 0) {
               const chunk = buf.slice(0, idx);
               buf = buf.slice(idx + 2);
-              const line = chunk.split('\n').find(l => l.startsWith('data: '));
-              if (line) { try { onEvent(JSON.parse(line.slice(6))); } catch (_) {} }
+              consumeSSEFrame(chunk);
             }
           }
         } catch (_) {}
@@ -1405,6 +1425,16 @@
         }
       }
 
+      const av = data.audit_verify;
+      const avEl = $('audit-verify');
+      if (av) {
+        avEl.textContent = av.ok
+          ? ('✓ 审计链完整（已核 ' + (av.checked || 0) + ' 条' + (av.legacy ? '，旧前缀 ' + av.legacy + ' 条' : '') + '）')
+          : ('✗ 审计链破损：' + (av.reason || '未知原因') + (av.first_broken_id ? '（断点 ' + av.first_broken_id + '）' : ''));
+        avEl.style.color = av.ok ? 'var(--ok)' : 'var(--err)';
+      } else {
+        avEl.textContent = '';
+      }
       const auditBox = $('audit-list');
       auditBox.textContent = '';
       const audit = data.audit || [];

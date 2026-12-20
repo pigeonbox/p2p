@@ -107,11 +107,15 @@ func (s *Server) handleDevicesList(w http.ResponseWriter, _ *http.Request) {
 		}
 	}
 
+	auditPath := client.DefaultAuditLogPath(path)
 	resp := map[string]any{
 		"devices":  devices,
 		"path":     path,
 		"presence": pres,
-		"audit":    client.ReadAuditTail(client.DefaultAuditLogPath(path), 20),
+		"audit":    client.ReadAuditTail(auditPath, 20),
+	}
+	if vr, verr := client.VerifyAuditFile(auditPath); verr == nil {
+		resp["audit_verify"] = vr
 	}
 	if id, ok := client.ReadLocalNodeID(s.nodeKeyPath); ok {
 		resp["node_id"] = id

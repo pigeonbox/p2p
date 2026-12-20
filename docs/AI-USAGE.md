@@ -133,11 +133,16 @@ p2pc devices list --json                       # {"devices":[{...}],"path":...,"
 p2pc devices show <短ID|前缀|node_id> --json
 p2pc devices revoke <设备> --reason 丢失 --json   # 落墓碑并清空 link_key；新会话立即被拒
 p2pc devices remove <设备> --json                # 撤销墓碑重新配对的前置
-p2pc devices audit --limit 20 --json           # {"path":...,"events":[{time,event,node_id,detail}]}
+p2pc devices audit --limit 20 --json           # {"path":...,"events":[{time,event,node_id,detail,prev_hash,hash}]}
+p2pc devices audit --verify --json             # 追加 "verify":{ok,checked,legacy?,first_broken_id?,reason?}；破损退出码 1
 ```
 
 - 信任来源只能是成功会话后的 `--trust`（PAKE 会话密钥 HKDF 派生长期链路密钥）；不存在静默自动信任；
 - 设备表/审计缺省与 `node.key` 同目录（`PB_P2P_DEVICES_FILE` 可改）；损坏 fail-closed；
+- 审计日志 `audit.log` 为 append-only **哈希链**（`oekit/pkg/auditchain`：canonical 字段序
+  `time|event|node_id|detail|prev_hash`、sha256 链、创世锚；时间归一 UTC+微秒）；
+  `--verify` 从首个哈希行起校验前后链接与逐行哈希，链开始后的未入链/损坏/删行/篡改即破损；
+  旧无哈希前缀行计入 `legacy`；p2pc-web `/api/devices` 同步返回 `audit_verify` 并在「我的设备」页展示；
 - 撤销后需显式 `devices remove` 才能重新配对/信任。
 
 ### 3.5 常驻守护（p2pc sync --json）

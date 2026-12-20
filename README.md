@@ -71,6 +71,7 @@ p2pc recv XXXX-XXXX-XXXX --registry http://home.enjoye.top:56788 --yes  # 缺省
 
 # 设备表审计（与 p2pc-web「我的设备」页同源 audit.log）
 p2pc devices audit --limit 20          # --json 机读 {"path","events":[...]}
+p2pc devices audit --verify --json     # 校验 audit.log 哈希链完整性（破损退出 1）
 
 # 能力发现 / 版本 / 机器可读契约（AI agent 与脚本首选入口）
 p2pc capabilities --json               # 命令/协议版本/事件/错误码/退出码/env 清单
@@ -132,6 +133,8 @@ make smoke                          # 冒烟:注册/公告/解析/信令/直传�
 | **可信目录同步 CLI（`p2pc sync-folder`）** | 一次性 CLI 入口：本地 `ScanFolder`/`UpdateFromScan` → `SyncWithPeer`（P2 索引 + P3 块交换）；`--json` 输出 `sync_scan`→`peer`→`done`；`--peer` 支持短 ID/前缀解析；未信任/已撤销直接拒绝；`peer_not_trusted` 稳定错误码 | ✅ v0.32.0 |
 
 | **旧版本兼容代码清理（破坏性）** | 删除剩余旧版本兼容路径：注册中心只接受扩展负载签名（目录/名录字段恒参与签名，旧八字段签名拒绝）；打洞后自述/回执/族协商为 v6 必选（删旧 verdict 帧与能力位降级分支，`VerdictCap/FamCap` 恒发 true）；中继发现只认 `/health` 的 `relay_pool`（删旧服务器单端口回退）；p2pc-web 删除 exit 事件旧 `path` 字段（前端改用 `paths`）；文档清理旧兼容表述 | ✅ v0.32.0（破坏性） |
+
+| **上游生态深采用（oekit/pkg v0.85）** | p2pc-web SSE 接 `oekit/pkg/sse`（事件 ID / Last-Event-ID 游标回放 / 慢消费者断流自愈 / 前端断线补漏）；`audit.log` 接 `oekit/pkg/auditchain` 哈希链（`devices audit --verify`、p2pc-web `audit_verify` + 页面状态）；子进程环境改 `oekit/pkg/procx.ChildEnv` 白名单最小化；保留 `oagentkit/runtime/progress` 总线 | ✅ v0.33.0 |
 | **投递到柜（PigeonBox 桥）** | p2pc-web 接收完成后经 Box 公开 API（`/share/file/` + X-API-Key）转存为快递柜分享换取 6 位取件码；配置文件柜地址+API Key 即用，Box 侧零改动（Wave A1，见 docs/PRODUCT.md） | ✅ v0.8.0 |
 
 **豁免四 R1 体验小包（2026-12-16 拍板）**：p2pc-web 二维码（口令/配对码/浏览器直下链接，前端本地生成）；p2pc-web LAN 轻接入（`--addr` 非回环 + 手机扫码一次性登录）；p2pc CLI `--exclude`/`--exclude-file`、`--stdin`/`--name`、`--rename`/`--overwrite`、`--stdout`（仅单文件）；详见 [docs/PRODUCT.md](./docs/PRODUCT.md)。以上均不改 wire。

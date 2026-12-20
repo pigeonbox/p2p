@@ -76,7 +76,7 @@ func currentCapabilities() capabilitiesInfo {
 		Commands: []capabilityCommand{
 			{Name: "send", Summary: "发送文件/目录/stdin/文本消息；--json 输出 NDJSON 事件", MachineReadable: "ndjson", Usage: "p2pc send <文件|目录>... [--trust] [--pair] [--stdin] [--text 文本] [--json]"},
 			{Name: "recv", Summary: "接收文件/文本消息；缺省交互接受门，--yes/--json/--stdout 非交互", MachineReadable: "ndjson", Usage: "p2pc recv <口令|配对码|-> [--out DIR] [--yes] [--json] [--stdout] [--trust]"},
-			{Name: "devices", Summary: "持久设备表：list/show/revoke/remove/audit", MachineReadable: "json", Usage: "p2pc devices list|show|revoke|remove|audit [...] [--json]"},
+			{Name: "devices", Summary: "持久设备表：list/show/revoke/remove/audit", MachineReadable: "json", Usage: "p2pc devices list|show|revoke|remove|audit [--verify] [...] [--json]"},
 			{Name: "sync", Summary: "常驻守护：租约续租 + 心跳重读设备表 + 断网指数退避重连（--json 输出 daemon_* 生命周期事件）", MachineReadable: "ndjson", Usage: "p2pc sync [--registry URL] [--heartbeat 30s] [--lease-ttl 1h] [--json]"},
 			{Name: "sync-folder", Summary: "与已信任对端一次性同步共享目录（扫描索引 + 索引交换 + 块交换；--json 输出 sync_scan/peer/done 事件）", MachineReadable: "ndjson", Usage: "p2pc sync-folder --peer <id|短ID> --folder-id <32hex> --root <目录> [--json]"},
 			{Name: "doctor", Summary: "只读环境自检（key/registry/reflector/relay/crossnet）", MachineReadable: "json", Usage: "p2pc doctor [--registry URL] [--json]"},

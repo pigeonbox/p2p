@@ -8,6 +8,7 @@ package main
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -19,6 +20,8 @@ import (
 // 负对照：把 args 里的 `--code=` 改回来 ⇒ 红。
 func TestChildArgvHasNoSecret(t *testing.T) {
 	const secret = "ABCD-1234-WXYZ"
+	t.Setenv("P2PCWEB_TEST_SENSITIVE_TOKEN", "must-not-leak")
+	t.Setenv("PB_P2P_DEVICES_FILE", filepath.Join(t.TempDir(), "devices.json"))
 	m := NewManager()
 	// 注册中心指向不可达端口：子进程会快速失败退出（本用例只关心 argv/env）
 	err := m.Start("recv", "http://127.0.0.1:1", secret, "", t.TempDir(), "", true, false, nil)
@@ -59,6 +62,21 @@ func TestChildArgvHasNoSecret(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("子进程 env 未带 PB_P2P_CODE（口令无处可取）: %v", cmd.Env)
+	}
+	// procx.ChildEnv 白名单：非白名单父环境变量不得泄漏；显式放行的 PB_P2P_* 保留
+	for _, e := range cmd.Env {
+		if strings.HasPrefix(e, "P2PCWEB_TEST_SENSITIVE_TOKEN=") {
+			t.Fatalf("父进程敏感环境变量泄漏进子进程: %q", e)
+		}
+	}
+	devFound := false
+	for _, e := range cmd.Env {
+		if strings.HasPrefix(e, "PB_P2P_DEVICES_FILE=") {
+			devFound = true
+		}
+	}
+	if !devFound {
+		t.Fatalf("显式放行的 PB_P2P_DEVICES_FILE 应透传: %v", cmd.Env)
 	}
 }
 
