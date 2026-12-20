@@ -70,7 +70,7 @@ type Relay struct {
 	// 语义不可靠，刻意不提供 env 面。
 	Pool []string
 	// MbpsPerChannel 单信道带宽上限（Mbps,0=不限）。
-	// env: PB_P2P_RELAY_MBPS_PER_CHANNEL（历史文档名 PB_P2P_RELAY_MBPS 仍兼容）
+	// env: PB_P2P_RELAY_MBPS_PER_CHANNEL
 	MbpsPerChannel int64
 	// MaxWaiting 等待配对连接数上限(0=内置默认 1024)。
 	// env: PB_P2P_RELAY_MAX_WAITING
@@ -290,10 +290,8 @@ func Load(path string) (*Config, error) {
 	v.AutomaticEnv()
 	// server.port → PB_P2P_SERVER_PORT
 	v.SetEnvKeyReplacer(strings.NewReplacer(".", "_"))
-	// relay.mbps_per_channel 的规范 env 是 PB_P2P_RELAY_MBPS_PER_CHANNEL；
-	// 历史文档/部署里写过的 PB_P2P_RELAY_MBPS 作为兼容别名一并接受
-	// （viper 多 env 名按序取首个已设置者）。
-	if err := v.BindEnv("relay.mbps_per_channel", "PB_P2P_RELAY_MBPS_PER_CHANNEL", "PB_P2P_RELAY_MBPS"); err != nil {
+	// relay.mbps_per_channel 的 env 是 PB_P2P_RELAY_MBPS_PER_CHANNEL。
+	if err := v.BindEnv("relay.mbps_per_channel", "PB_P2P_RELAY_MBPS_PER_CHANNEL"); err != nil {
 		return nil, fmt.Errorf("绑定 relay 带宽 env: %w", err)
 	}
 	setDefaults(v)

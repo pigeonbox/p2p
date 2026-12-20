@@ -515,34 +515,3 @@ func TestRegistryAPITelemetry(t *testing.T) {
 		t.Fatalf("net = %q, want %q", got.Net, netNAT)
 	}
 }
-
-// TestLegacyTelemetryStillAccepted 旧客户端(v1 签名负载、不带 net/dur_ms)
-// 的上报仍被服务端契约接受——混合版本车队里旧 p2pc 的遥测不能丢。
-//
-// 负对照:删掉 registry 侧的 v1 回落分支 ⇒ 本用例变红。
-func TestLegacyTelemetryStillAccepted(t *testing.T) {
-	id, err := newNodeIdentity(t.TempDir() + "/node.key")
-	if err != nil {
-		t.Fatal(err)
-	}
-	ts := time.Now().Unix()
-	in := registry.TelemetryInput{
-		NodeID: id.id,
-		Kind:   registry.TelemetryEstablished,
-		Path:   "punch",
-		TS:     ts,
-		Sig:    id.sign(registry.BuildLegacyTelemetryPayload(id.id, registry.TelemetryEstablished, "punch", "", ts)),
-	}
-	if err := in.Validate(); err != nil {
-		t.Fatalf("旧报文契约拒绝: %v", err)
-	}
-	if err := in.TelemetrySign(time.Now()); err != nil {
-		t.Fatalf("旧报文验签拒绝: %v", err)
-	}
-	// 带维度的事件不得用旧负载签名(否则同一事件两套可接受签名)。
-	in2 := in
-	in2.Net = netPublic
-	if err := in2.TelemetrySign(time.Now()); err == nil {
-		t.Fatal("带 net 的事件不应接受 v1 签名")
-	}
-}

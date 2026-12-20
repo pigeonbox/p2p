@@ -25,7 +25,7 @@ p2pc doctor --json          # 只读环境自检：{"ok":bool,"checks":[{name,st
 
 | 流 | 内容 |
 |---|---|
-| **stdout** | 机器数据**唯一出口**：`send`/`recv`/`mailbox` 为 NDJSON（每行一个 JSON 对象）；`doctor`/`devices`/`directory`/`capabilities`/`version` 为单个 JSON 对象（`--json` 时） |
+| **stdout** | 机器数据**唯一出口**：`send`/`recv`/`mailbox` 为 NDJSON（每行一个 JSON 对象）；`doctor`/`devices`/`capabilities`/`version` 为单个 JSON 对象（`--json` 时）；`directory` 恒输出单个 JSON 对象 |
 | **stderr** | 日志/进度/人读提示/错误提示（`--log-level` 控制）；**不要**作为数据流解析 |
 | **退出码** | `0` 成功（doctor 无 fail 同码）· `1` 运行时失败/doctor 阻断 · `2` 参数/用法错误 |
 

@@ -15,9 +15,6 @@ import (
 // 基数爆炸 + 地址泄露)。签名负载格式(sign.go 注释同步):
 //
 //	遥测 v2: node_id | kind | path | reason | net | dur_ms | ts
-//	遥测 v1: node_id | kind | path | reason | ts   (旧客户端,服务端兼容校验)
-//
-// v1 只在**服务端验签回落**时使用(旧客户端上报),新客户端一律签 v2。
 
 // 遥测事件类型。
 const (
@@ -87,13 +84,6 @@ func BuildTelemetryPayload(nodeID, kind, path, reason, net string, durMS int64, 
 	return BuildPayload(nodeID, kind, path, reason, net, fmt.Sprint(durMS), fmt.Sprint(ts))
 }
 
-// BuildLegacyTelemetryPayload 构造旧版遥测签名字节(v1)。
-//
-// 仅供**服务端兼容校验**旧客户端上报使用(新客户端一律签 v2)。
-func BuildLegacyTelemetryPayload(nodeID, kind, path, reason string, ts int64) []byte {
-	return BuildPayload(nodeID, kind, path, reason, fmt.Sprint(ts))
-}
-
 // Validate 校验 kind/path/reason 落在白名单内(脱敏与 label 基数的守门)。
 func (in TelemetryInput) Validate() error {
 	reasons, ok := telemetryKinds[in.Kind]
@@ -117,22 +107,13 @@ func (in TelemetryInput) Validate() error {
 }
 
 // TelemetrySign 校验遥测签名与时间窗(±MaxClockSkew)。
-//
-// v2 验签失败时**仅当** net 与 dur_ms 皆缺省才回落 v1 校验——旧客户端
-// (2026-11-15 那批)上报不带这两个维度,服务端须继续收;带维度的事件不许
-// 用旧负载签名(否则同一事件存在两套可接受签名,重放面翻倍)。
 func (in TelemetryInput) TelemetrySign(now time.Time) error {
 	pub, err := ParseNodeID(in.NodeID)
 	if err != nil {
 		return fmt.Errorf("%w: node_id 非法", ErrInvalidRequest)
 	}
 	if err := VerifySignature(pub, BuildTelemetryPayload(in.NodeID, in.Kind, in.Path, in.Reason, in.Net, in.DurMS, in.TS), in.Sig); err != nil {
-		if in.Net != "" || in.DurMS != 0 {
-			return err
-		}
-		if err2 := VerifySignature(pub, BuildLegacyTelemetryPayload(in.NodeID, in.Kind, in.Path, in.Reason, in.TS), in.Sig); err2 != nil {
-			return err
-		}
+		return err
 	}
 	return CheckTimestamp(in.TS, now)
 }

@@ -106,9 +106,9 @@ func usage() {
   p2pc sync [--registry URL] [--key PATH] [--name 显示名] [--json]
                   [--heartbeat 30s] [--lease-ttl 1h]    设备表常驻守护（P1）：
                   租约续租 + 心跳重读设备表 + 断网指数退避重连（--json NDJSON 生命周期）
-  p2pc directory [--registry URL] [--json]         列在线名录(恒 JSON)
+  p2pc directory [--registry URL]                  列在线名录(JSON)
   p2pc mailbox [--registry URL] [--key PATH] [--watch] [--interval 5s]
-                  [--discoverable] [--name 显示名] [--json]  弹出/轮询密封邀请(恒 NDJSON)
+                  [--discoverable] [--name 显示名]  弹出/轮询密封邀请(NDJSON)
   p2pc doctor [--registry URL] [--key PATH] [--relay HOST:PORT] [--json]
                   [--timeout 3s]              直传环境自检(密钥/注册中心/
                   反射器/中继;退出码 1=有阻断项)
@@ -689,7 +689,6 @@ func receive(args []string) {
 func directoryCmd(args []string) {
 	fs := newFlagSet("p2pc directory")
 	opt := commonFlags(fs)
-	fs.BoolVar(new(bool), "json", false, "兼容旗标：directory 恒输出 JSON")
 	if err := fs.Parse(args); err != nil {
 		os.Exit(2)
 	}
@@ -711,7 +710,6 @@ func mailboxCmd(args []string) {
 	interval := fs.Duration("interval", 5*time.Second, "轮询间隔(--watch)")
 	discoverable := fs.Bool("discoverable", false, "注册进在线名录(接收邀请的前提)")
 	name := fs.String("name", "", "名录显示名(缺省 p2pc)")
-	fs.BoolVar(new(bool), "json", false, "兼容旗标：mailbox 恒输出 NDJSON")
 	if err := parseArgs(fs.FlagSet, args); err != nil {
 		os.Exit(2)
 	}

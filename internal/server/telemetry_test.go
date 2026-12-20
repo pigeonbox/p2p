@@ -45,7 +45,7 @@ func telemetryBody(t *testing.T, k nodeKey, kind, path, reason string) map[strin
 	ts := time.Now().Unix()
 	return map[string]any{
 		"node_id": k.id, "kind": kind, "path": path, "reason": reason,
-		"ts": ts, "sig": k.sign(t, k.id, kind, path, reason, fmt.Sprint(ts)),
+		"ts": ts, "sig": k.sign(t, k.id, kind, path, reason, "", "0", fmt.Sprint(ts)),
 	}
 }
 
@@ -152,7 +152,7 @@ func TestTelemetrySignature(t *testing.T) {
 	old := time.Now().Add(-time.Hour).Unix()
 	b2 := map[string]any{
 		"node_id": k.id, "kind": registry.TelemetryEstablished, "path": "punch",
-		"ts": old, "sig": k.sign(t, k.id, registry.TelemetryEstablished, "punch", "", fmt.Sprint(old)),
+		"ts": old, "sig": k.sign(t, k.id, registry.TelemetryEstablished, "punch", "", "", "0", fmt.Sprint(old)),
 	}
 	resp, body = c.do(http.MethodPost, "/v1/telemetry/session", b2, nil)
 	if resp.StatusCode != 400 {
