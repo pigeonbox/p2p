@@ -69,6 +69,8 @@
 - **子进程环境最小化**：p2pc-web 启动传输子进程改用 `oekit/pkg/procx.ChildEnv` 白名单（+ 显式放行 XDG_CACHE_HOME/PB_P2P_*，口令字面注入 PB_P2P_CODE），防止宿主敏感环境变量泄漏进子进程；
 - 既有 `oagentkit/runtime/progress` 事件总线保留（业务订阅/慢消费者 Dropped 观测），SSE 传输面独立经 oekit/sse Hub 驱动。
 
+**2026-12-20 目录同步周期调度（用户「你来继续弄吧」授权，PR #149 / v0.34.0）**：`p2pc sync-folder` 新增 `--interval`（0=一次性；>0 周期循环直至 SIGINT/SIGTERM）：每周期「ScanFolder+UpdateFromScan（`sync_scan` 带 `cycle`）→ SyncWithPeer 索引+块交换（`done` 带 `cycle`）」；单周期失败（扫描/索引/对端未在线/撤销等）输出可恢复 `sync_error`（稳定 `code`/`hint`，复用 classifyError）并等待下一周期不终止；信号优雅停止输出 `sync_stopped`（`folder_id`/`cycles`，退出码 0）；新增 `runSyncFolderLoop` 调度循环单测；capabilities/usage/AI-USAGE/README/设计稿更新。**仍待**：持久同步计划与多目录编排、文件层冲突副本物化、版本向量接入 P2/P3、watcher、P5 面板、安全评审与随包。
+
 联邦（名录/信箱/口令联邦路由）**不在冻结范围内**，继续随 PigeonBox 产品迭代。
 
 ## 三阶段拆分路线

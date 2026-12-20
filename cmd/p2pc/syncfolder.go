@@ -1,15 +1,21 @@
 package main
 
-// syncfolder.go — 一次性可信文件夹同步命令（p2pc sync-folder）。
+// syncfolder.go — 可信文件夹同步命令（p2pc sync-folder）。
 //
 // 复用 P1 设备表/链路密钥（Client.SyncWithPeer）与 P4 扫描索引：先扫描本地
 // 根目录更新 FolderIndex，再与已信任对端跑索引交换 + 块交换。双方需同时
-// 执行本命令（node_id 小者公告发起、大者解析响应）。
+// 执行本命令（node_id 小者公告发起、大者解析响应）。--interval > 0 时
+// 持续循环（周期调度入口），直到 SIGINT/SIGTERM；单周期失败记为可恢复
+// sync_error 并等待下一周期。
 
 import (
+	"context"
 	"fmt"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"syscall"
+	"time"
 
 	"github.com/pigeonbox/p2p/internal/client"
 )
@@ -17,17 +23,56 @@ import (
 func syncFolderUsage() {
 	fmt.Print(`用法:
   p2pc sync-folder --peer <node_id|短ID|前缀> --folder-id <32位hex> --root <目录>
-                   [--registry URL] [--key PATH] [--devices PATH] [--relay HOST:PORT]
-                   [--no-punch] [--json] [--log-level 级别]
+                   [--interval 30s] [--registry URL] [--key PATH] [--devices PATH]
+                   [--relay HOST:PORT] [--no-punch] [--json] [--log-level 级别]
 
-与已信任对端（双方先完成配对并 --trust）一次性同步共享目录：
+与已信任对端（双方先完成配对并 --trust）同步共享目录：
   1) 扫描本地根目录并更新同步索引（sync/<folder_id>.json）；
   2) 用设备表中的长期链路密钥派生 rendezvous code 完成公告/解析/PAKE；
   3) 跑索引交换 + 块交换（只拉缺失/损坏块，支持 .sync-part 续传）。
 双方需同时运行本命令；文件夹 ID 为 32 位 hex，双方必须一致。
+--interval 缺省 0 = 一次性；>0 时每周期（扫描→同步）循环执行，直到
+SIGINT/SIGTERM 优雅停止（单周期失败输出 sync_error 并等待下一周期）。
 
---json 输出 NDJSON：sync_scan → peer → done（或 error），done.kind="sync-folder"。
+--json 输出 NDJSON：sync_scan → peer → done（一次性；或每周期重复；
+可恢复错误为 sync_error；循环停止为 sync_stopped），done.kind="sync-folder"。
 `)
+}
+
+// runSyncFolderLoop 以固定间隔循环执行同步周期，直到 ctx 取消；单周期
+// 错误经 onError 报告后继续等待下一周期（不终止循环）。返回执行周期数。
+func runSyncFolderLoop(ctx context.Context, interval time.Duration, cycle func(int) error, onError func(int, error), onStop func(int)) int {
+	n := 0
+	for {
+		n++
+		if err := cycle(n); err != nil && onError != nil {
+			onError(n, err)
+		}
+		select {
+		case <-ctx.Done():
+			if onStop != nil {
+				onStop(n)
+			}
+			return n
+		case <-time.After(interval):
+		}
+	}
+}
+
+func emitSyncCycleError(cycle int, err error) {
+	cls := classifyError(err)
+	if jsonOut {
+		fields := map[string]any{"cycle": cycle, "code": cls.Code, "msg": err.Error()}
+		if cls.Hint != "" {
+			fields["hint"] = cls.Hint
+		}
+		emitEvent("sync_error", fields)
+		return
+	}
+	fmt.Fprintf(os.Stderr, "✗ [周期 %d] 同步失败: %v\n", cycle, err)
+	if cls.Hint != "" {
+		fmt.Fprintf(os.Stderr, "  提示: %s\n", cls.Hint)
+	}
 }
 
 func syncFolderCmd(args []string) {
@@ -36,7 +81,8 @@ func syncFolderCmd(args []string) {
 	peerArg := fs.String("peer", "", "已信任对端 node_id / 短ID / 前缀（p2pc devices list 可查）")
 	folderID := fs.String("folder-id", "", "共享文件夹 ID（32 位 hex，双方一致）")
 	root := fs.String("root", "", "本地共享根目录（不存在会创建；双方各自指定）")
-	jsonFlag := fs.Bool("json", false, "NDJSON 事件流（sync_scan/peer/done/error）")
+	interval := fs.Duration("interval", 0, "周期同步间隔（0=一次性；>0 持续循环直到 SIGINT/SIGTERM）")
+	jsonFlag := fs.Bool("json", false, "NDJSON 事件流（sync_scan/peer/done/sync_error/sync_stopped/error）")
 	if err := parseArgs(fs.FlagSet, args); err != nil {
 		os.Exit(2)
 	}
@@ -45,6 +91,10 @@ func syncFolderCmd(args []string) {
 	if *peerArg == "" || *folderID == "" || *root == "" {
 		fmt.Fprintln(os.Stderr, "✗ sync-folder 需要 --peer、--folder-id、--root")
 		syncFolderUsage()
+		os.Exit(2)
+	}
+	if *interval < 0 {
+		fmt.Fprintln(os.Stderr, "✗ --interval 不能为负")
 		os.Exit(2)
 	}
 	setupLogger(logLevel, false, "")
@@ -98,47 +148,75 @@ func syncFolderCmd(args []string) {
 		failJSON(err)
 	}
 	fid := idx.FolderID()
-
-	scanned, err := client.ScanFolder(absRoot, client.SyncScanOptions{DevicePrefix: prefix})
-	if err != nil {
-		failJSON(fmt.Errorf("扫描失败: %w", err))
-	}
-	scanRes, err := idx.UpdateFromScan(prefix, scanned)
-	if err != nil {
-		failJSON(fmt.Errorf("更新同步索引: %w", err))
-	}
-	if jsonOut {
-		emitEvent("sync_scan", map[string]any{
-			"folder_id": fid, "root": absRoot,
-			"added": scanRes.Added, "updated": scanRes.Updated,
-			"deleted": scanRes.Deleted, "unchanged": scanRes.Unchanged,
-		})
-	} else {
-		fmt.Printf("扫描完成: 新增 %d · 更新 %d · 删除 %d · 未变 %d\n",
-			scanRes.Added, scanRes.Updated, scanRes.Deleted, scanRes.Unchanged)
-	}
-
-	res, err := c.SyncWithPeer(rec.NodeID, fid, idx, absRoot)
-	if err != nil {
-		failJSON(fmt.Errorf("同步失败: %w", err))
-	}
-	var stats client.SyncFolderTransferStats
-	if res != nil && len(res.Folders) > 0 {
-		stats = res.Folders[0]
-	}
 	peerShort := client.ShortNodeID(rec.NodeID)
-	if jsonOut {
-		emitEvent("done", map[string]any{
-			"kind": "sync-folder", "folder_id": fid, "root": absRoot,
-			"peer_node_id": rec.NodeID, "peer_short_id": peerShort,
-			"files_updated": stats.FilesUpdated, "files_skipped": stats.FilesSkipped,
-			"blocks_requested": stats.BlocksRequested, "blocks_received": stats.BlocksReceived,
-			"bytes_received": stats.BytesReceived,
-			"blocks_served":  stats.BlocksServed, "bytes_served": stats.BytesServed,
-		})
+
+	runCycle := func(cycle int) error {
+		label := ""
+		if *interval > 0 {
+			label = fmt.Sprintf("[周期 %d] ", cycle)
+		}
+		scanned, serr := client.ScanFolder(absRoot, client.SyncScanOptions{DevicePrefix: prefix})
+		if serr != nil {
+			return fmt.Errorf("扫描失败: %w", serr)
+		}
+		scanRes, uerr := idx.UpdateFromScan(prefix, scanned)
+		if uerr != nil {
+			return fmt.Errorf("更新同步索引: %w", uerr)
+		}
+		if jsonOut {
+			emitEvent("sync_scan", map[string]any{
+				"cycle": cycle, "folder_id": fid, "root": absRoot,
+				"added": scanRes.Added, "updated": scanRes.Updated,
+				"deleted": scanRes.Deleted, "unchanged": scanRes.Unchanged,
+			})
+		} else {
+			fmt.Printf("%s扫描完成: 新增 %d · 更新 %d · 删除 %d · 未变 %d\n", label,
+				scanRes.Added, scanRes.Updated, scanRes.Deleted, scanRes.Unchanged)
+		}
+
+		res, syllerr := c.SyncWithPeer(rec.NodeID, fid, idx, absRoot)
+		if syllerr != nil {
+			return fmt.Errorf("同步失败: %w", syllerr)
+		}
+		var stats client.SyncFolderTransferStats
+		if res != nil && len(res.Folders) > 0 {
+			stats = res.Folders[0]
+		}
+		if jsonOut {
+			emitEvent("done", map[string]any{
+				"kind": "sync-folder", "cycle": cycle, "folder_id": fid, "root": absRoot,
+				"peer_node_id": rec.NodeID, "peer_short_id": peerShort,
+				"files_updated": stats.FilesUpdated, "files_skipped": stats.FilesSkipped,
+				"blocks_requested": stats.BlocksRequested, "blocks_received": stats.BlocksReceived,
+				"bytes_received": stats.BytesReceived,
+				"blocks_served":  stats.BlocksServed, "bytes_served": stats.BytesServed,
+			})
+			return nil
+		}
+		fmt.Printf("%s✓ 同步完成: 对端 %s（%s…）· 文件夹 %s\n",
+			label, peerShort, rec.NodeID[:12], fid)
+		fmt.Printf("  拉取: %d 文件 / %d 字节 · 提供: %d 字节\n",
+			stats.FilesUpdated, stats.BytesReceived, stats.BytesServed)
+		return nil
+	}
+
+	if *interval == 0 {
+		if err := runCycle(1); err != nil {
+			failJSON(err)
+		}
 		return
 	}
-	fmt.Printf("✓ 同步完成: 对端 %s（%s…）· 文件夹 %s\n", peerShort, rec.NodeID[:12], fid)
-	fmt.Printf("  拉取: %d 文件 / %d 字节 · 提供: %d 字节\n",
-		stats.FilesUpdated, stats.BytesReceived, stats.BytesServed)
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	runSyncFolderLoop(ctx, *interval, runCycle,
+		func(cycle int, err error) { emitSyncCycleError(cycle, err) },
+		func(cycles int) {
+			if jsonOut {
+				emitEvent("sync_stopped", map[string]any{"folder_id": fid, "cycles": cycles})
+				return
+			}
+			fmt.Printf("同步循环已停止（完成 %d 个周期）\n", cycles)
+		},
+	)
 }

@@ -53,8 +53,10 @@ p2pc doctor --json          # 只读环境自检：{"ok":bool,"checks":[{name,st
 | `daemon_started` / `daemon_reconnected` | `node_id`,`short_id`,`heartbeat`,`lease_ttl` | 守护首次上线 / 断网退避后恢复上线 |
 | `daemon_reconnecting` | `node_id`,`short_id`,`backoff`,`err` | 守护注册/续租失败，退避后重试 |
 | `daemon_stopped` | `node_id`,`short_id` | 守护退出（ctx/信号取消并注销租约后） |
-| `sync_scan` | `folder_id`,`root`,`added`,`updated`,`deleted`,`unchanged` | `sync-folder` 本地扫描更新索引结果（同步前） |
-| `done` | `kind` +（`recv`: `files`,`paths[]`; `sync-folder`: `folder_id`,`root`,`peer_node_id`,`peer_short_id`,`files_updated`,`files_skipped`,`blocks_requested`,`blocks_received`,`bytes_received`,`blocks_served`,`bytes_served`） | 会话成功结束 |
+| `sync_scan` | `cycle`,`folder_id`,`root`,`added`,`updated`,`deleted`,`unchanged` | `sync-folder` 本地扫描更新索引结果（同步前，每周期一条） |
+| `sync_error` | `cycle`,`code`,`msg`,`hint?` | `sync-folder --interval` 单周期可恢复失败（不终止循环，等待下一周期） |
+| `sync_stopped` | `folder_id`,`cycles` | `sync-folder --interval` 收到 SIGINT/SIGTERM 优雅停止（退出码 0） |
+| `done` | `kind` +（`recv`: `files`,`paths[]`; `sync-folder`: `cycle`,`folder_id`,`root`,`peer_node_id`,`peer_short_id`,`files_updated`,`files_skipped`,`blocks_requested`,`blocks_received`,`bytes_received`,`blocks_served`,`bytes_served`） | 会话成功结束（`sync-folder` 每周期一条） |
 | `error` | `code`,`msg`,`hint?` +（`recv` 部分失败: `files`） | 运行时失败；`code` 为稳定错误码（见 §3） |
 
 ### 2.2 error 事件的稳定错误码（`error.code`）
@@ -162,22 +164,30 @@ p2pc sync --registry http://127.0.0.1:12346 --heartbeat 30s --json
 ### 3.6 可信设备目录同步（p2pc sync-folder）
 
 ```bash
-# 双方**同时**执行（各自指定本地根目录；文件夹 ID 双方一致）
+# 一次性：双方**同时**执行（各自指定本地根目录；文件夹 ID 双方一致）
 # 设备表中对端须为 trusted 且带 link_key（先经 --trust 建立）
 p2pc sync-folder --peer <短ID|node_id> --folder-id <32位hex> --root ~/Sync/项目 \
   --registry http://127.0.0.1:12346 --json
-# {"event":"sync_scan","folder_id":"...","root":"...","added":1,"updated":0,"deleted":0,"unchanged":2}
+# {"event":"sync_scan","cycle":1,"folder_id":"...","root":"...","added":1,"updated":0,"deleted":0,"unchanged":2}
 # {"event":"peer","node_id":"...","short_id":"..."}
-# {"event":"done","kind":"sync-folder","folder_id":"...","root":"...","peer_node_id":"...","peer_short_id":"...",
-#  "files_updated":2,"files_skipped":1,"blocks_requested":2,"blocks_received":2,"bytes_received":12345,
-#  "blocks_served":0,"bytes_served":0}
+# {"event":"done","kind":"sync-folder","cycle":1,"folder_id":"...","root":"...","peer_node_id":"...",
+#  "peer_short_id":"...","files_updated":2,"files_skipped":1,"blocks_requested":2,"blocks_received":2,
+#  "bytes_received":12345,"blocks_served":0,"bytes_served":0}
+
+# 周期模式：每 30s 重复「扫描→同步」，直到 SIGINT/SIGTERM（退出码 0）
+p2pc sync-folder --peer <短ID|node_id> --folder-id <32位hex> --root ~/Sync/项目 \
+  --interval 30s --registry http://127.0.0.1:12346 --json
+# 每周期：sync_scan → peer → done；单周期失败：{"event":"sync_error","cycle":N,"code":"...","msg":"...","hint":"..."} 后继续
+# 优雅停止：{"event":"sync_stopped","folder_id":"...","cycles":N}
 ```
 
 - 链路：设备表 `link_key` + 排序 `node_id` 经 HKDF 派生 rendezvous code → 公告/解析 → PAKE →
   候选交换/打洞/中继 → P2 索引交换 + P3 块交换（只拉缺失/损坏块、`.sync-part` 续传）；
 - 本地根目录不存在会自动创建；符号链接根目录/符号链接文件被拒；未信任/已撤销设备直接拒绝；
 - 角色由 `node_id` 字典序确定（小者公告发起、大者解析响应），双方须同时运行；对端身份由设备表钉定；
-- `--json` 顺序：`sync_scan` → `peer`（PAKE 后）→ `done`，失败输出 `error`（稳定 `code`/`hint`）。
+- `--json` 一次性顺序：`sync_scan` → `peer`（PAKE 后）→ `done`，失败输出 `error`（稳定 `code`/`hint`）；
+  `--interval >0` 时单周期失败改为 `sync_error` 并继续下一周期，信号停止输出 `sync_stopped`；
+- 周期模式不终止单周期失败（网络抖动/对端暂离会下周期重试）；长期配置/多目录编排当前以服务启动参数或 supervisor 承载。
 
 ### 3.7 环境自检与代理
 
@@ -207,7 +217,7 @@ PB_P2P_PROXY=socks5://127.0.0.1:1080 p2pc send 报告.pdf --json
 
 ## 5. 未来/边界
 
-- 同步引擎已提供 CLI 一次性入口 `p2pc sync-folder`（扫描 + 可信会话 + 索引/块交换）；**仍待**：daemon 周期调度、
-  文件层冲突副本物化、版本向量接入索引交换、watcher、p2pc-web 同步面板；`p2pc capabilities --json` 的 `commands[]`
-  会随新命令同步更新。
+- 同步引擎已提供 CLI 入口 `p2pc sync-folder`（一次性与 `--interval` 周期循环：扫描 + 可信会话 + 索引/块交换）；
+  **仍待**：持久同步计划/多目录编排、文件层冲突副本物化、版本向量接入索引交换、watcher、p2pc-web 同步面板；
+  `p2pc capabilities --json` 的 `commands[]` 会随新命令同步更新。
 - `p2pc capabilities --json` 的 `schema` / `schema_version` 发生破坏性变更时会升版本；新增命令/字段为兼容增量。

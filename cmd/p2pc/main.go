@@ -108,10 +108,12 @@ func usage() {
   p2pc sync [--registry URL] [--key PATH] [--name 显示名] [--json]
                   [--heartbeat 30s] [--lease-ttl 1h]    设备表常驻守护（P1）：
                   租约续租 + 心跳重读设备表 + 断网指数退避重连（--json NDJSON 生命周期）
-  p2pc sync-folder --peer <id|短ID> --folder-id <32hex> --root <目录> [--json]
-                  [--registry URL] [--key PATH] [--devices PATH]
-                  与已信任对端一次性同步共享目录（扫描→索引交换→块交换；
-                  双方同时运行；--json 输出 sync_scan/peer/done/error）
+  p2pc sync-folder --peer <id|短ID> --folder-id <32hex> --root <目录>
+                  [--interval 30s] [--json] [--registry URL]
+                  [--key PATH] [--devices PATH]
+                  与已信任对端同步共享目录（扫描→索引交换→块交换；双方同时
+                  运行；--interval >0 周期循环直到 SIGINT/SIGTERM；--json 输出
+                  sync_scan/peer/done/sync_error/sync_stopped/error）
   p2pc directory [--registry URL]                  列在线名录(JSON)
   p2pc mailbox [--registry URL] [--key PATH] [--watch] [--interval 5s]
                   [--discoverable] [--name 显示名]  弹出/轮询密封邀请(NDJSON)

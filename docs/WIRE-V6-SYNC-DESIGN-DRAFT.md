@@ -246,7 +246,11 @@
     符号链接根/文件拒绝；新增错误码 `peer_not_trusted`。
   - 测试 `cmd/p2pc`：capabilities 收录 `sync-folder`/`sync_scan`/`peer_not_trusted`；错误分类用例；
     库级端到端沿用 `sync_session_test.go`。
-- **未完成**：daemon 周期同步调度/持久配置、实际文件层冲突副本
+- **已完成（`sync-folder --interval` 周期调度，2026-12-20）**：
+  - `cmd/p2pc/syncfolder.go`：`--interval >0` 周期循环（每周期扫描→索引交换→块交换），单周期失败输出
+    `sync_error`（code/hint）并继续等待下一周期；SIGINT/SIGTERM 优雅停止输出 `sync_stopped`（退出码 0）；
+    `sync_scan`/`done` 增 `cycle` 字段；`runSyncFolderLoop` 调度循环单测。
+- **未完成**：daemon 持久同步计划/多目录编排、实际文件层冲突副本
   物化（把 loser 内容写成冲突副本文件并与 P3 拉块协同）、文件系统 watcher（需新依赖单独拍板）、直连 QUIC
   多流块级并行与吞吐压测、P4 版本向量接入 P2/P3 索引交换合并流程、P5 网页同步面板、§7 v6 车队随包编排
   （hub#559）、COMPAT-MATRIX v6 格点、安全评审 §6 逐项签核。
