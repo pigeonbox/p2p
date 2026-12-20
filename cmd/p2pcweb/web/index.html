@@ -91,6 +91,10 @@
     }
     input:focus { border-color: var(--pri); }
     input::placeholder { color: var(--faint); }
+    select {
+      padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px;
+      font-size: 14px; outline: none; background: var(--card); color: var(--text);
+    }
     .code-in { font-family: ui-monospace, Menlo, Consolas, monospace; letter-spacing: 2px; text-transform: uppercase; }
 
     .btn {
@@ -264,6 +268,7 @@
       <button class="tab" data-tab="share" role="tab">浏览器直下</button>
       <button class="tab" data-tab="cab" role="tab">文件柜</button>
       <button class="tab" data-tab="devices" role="tab">我的设备</button>
+      <button class="tab" data-tab="sync" role="tab">目录同步</button>
     </nav>
 
     <section class="card">
@@ -402,6 +407,41 @@
           <summary>最近审计事件</summary>
           <div id="audit-verify" class="dev-empty" style="padding:6px 0 0;text-align:left"></div>
           <div id="audit-list" class="audit-list"></div>
+        </details>
+      </div>
+
+      <!-- ══════ 目录同步（P5：计划管理 + 立即同步 + SSE 事件） ══════ -->
+      <div id="tab-sync" class="pane hide">
+        <div class="hrow">
+          <div class="grow">
+            <div style="font-size:14px;font-weight:600">目录同步</div>
+            <div class="mini" id="sync-hint">同步计划（sync/plans.json）· 版本向量合并 sv<span id="sync-sv">2</span> · 冲突副本自动物化</div>
+          </div>
+          <button class="btn sm" id="sync-run-all">全部同步</button>
+          <button class="btn sm ghost" id="sync-refresh">刷新</button>
+        </div>
+        <p class="mini" style="margin:8px 0 0;">长期周期同步由 <span class="mono">p2pc sync-plan run</span> 承载；这里可管理计划并立即触发一轮同步（结果经 SSE 实时推送）。本地根目录须为已存在的普通目录。</p>
+        <details class="settings" open>
+          <summary>新增同步计划</summary>
+          <div class="hrow" style="margin-top:8px">
+            <select id="sync-peer" class="grow"></select>
+            <input id="sync-folder" class="grow" placeholder="文件夹 ID（32 位 hex，双方一致）" spellcheck="false" />
+          </div>
+          <div class="hrow" style="margin-top:8px">
+            <input id="sync-root" class="grow" placeholder="本地已存在目录的绝对路径（双方各自指定）" spellcheck="false" />
+            <input id="sync-interval" style="width:90px" value="30s" placeholder="30s" spellcheck="false" />
+          </div>
+          <label class="chk" style="margin-top:8px"><input type="checkbox" id="sync-watch" /><span>监听本地文件变更尽快触发同步（fsnotify；周期全扫兜底）</span></label>
+          <div class="hrow" style="margin-top:8px">
+            <button class="btn" id="sync-add">添加计划</button>
+          </div>
+          <div class="err" id="sync-err"></div>
+        </details>
+        <div class="sec-title" style="margin-top:12px">同步计划</div>
+        <div id="sync-plans" class="dev-list"></div>
+        <details class="settings" open style="margin-top:10px">
+          <summary>同步事件 / 日志</summary>
+          <pre class="log" id="sync-log" style="max-height:180px"></pre>
         </details>
       </div>
     </section>
@@ -639,11 +679,12 @@
     function switchTab(name) {
       curTab = name;
       document.querySelectorAll('.tab').forEach(b => b.classList.toggle('on', b.dataset.tab === name));
-      for (const n of ['p2p', 'share', 'cab', 'devices']) {
+      for (const n of ['p2p', 'share', 'cab', 'devices', 'sync']) {
         $('tab-' + n).classList.toggle('hide', n !== name);
       }
       if (name === 'share') refreshShares();
       if (name === 'devices') refreshDevices();
+      if (name === 'sync') refreshSync();
     }
     document.querySelectorAll('#mode-seg button').forEach(b => {
       b.onclick = () => switchMode(b.dataset.mode);
@@ -731,6 +772,18 @@
         if (curTab === 'devices') refreshDevices();
       }
       else if (p.type === 'exit') finish(p);
+      else if (p.type === 'sync_scan') {
+        syncLogLine('扫描 ' + (p.folder_id || '').slice(0, 8) + ': 新增 ' + (p.added || 0) + ' · 更新 ' + (p.updated || 0) + ' · 删除 ' + (p.deleted || 0) + ' · 未变 ' + (p.unchanged || 0));
+      }
+      else if (p.type === 'sync_done') {
+        syncLogLine('同步完成 ' + (p.folder_id || '').slice(0, 8) + ': 拉取 ' + (p.files_updated || 0) + ' 文件 / ' + fmtBytes(p.bytes_received || 0) +
+          ' · 提供 ' + fmtBytes(p.bytes_served || 0) + (p.conflicts ? ' · 冲突 ' + p.conflicts : ''));
+        if (curTab === 'sync') refreshSync();
+      }
+      else if (p.type === 'sync_error') {
+        syncLogLine('同步失败 ' + (p.folder_id || '').slice(0, 8) + ': ' + (p.err || '未知错误'));
+        if (curTab === 'sync') refreshSync();
+      }
       else if (p.type === 'state') { if (!p.busy && active()) resetAll(); }
     }
 
@@ -1488,6 +1541,126 @@
     setInterval(() => {
       if (curTab === 'devices' && !document.hidden && st.presence_enabled) refreshDevices();
     }, 5000);
+
+    // ── 目录同步（P5：计划管理 + 立即同步 + SSE 事件）──
+    function syncLogLine(text) {
+      const el = $('sync-log');
+      if (!el) return;
+      const line = '[' + new Date().toLocaleTimeString() + '] ' + text;
+      el.textContent += (el.textContent ? '\n' : '') + line;
+      el.scrollTop = el.scrollHeight;
+    }
+    function renderSync(data) {
+      const sv = $('sync-sv');
+      if (sv) sv.textContent = data.sync_subprotocol_version || '?';
+      const sel = $('sync-peer');
+      const prev = sel.value;
+      sel.textContent = '';
+      const peers = data.peers || [];
+      if (!peers.length) {
+        const o = document.createElement('option');
+        o.value = '';
+        o.textContent = '（暂无已信任设备——先在「设备直传」双方 --trust 配对）';
+        sel.appendChild(o);
+      } else {
+        for (const p of peers) {
+          const o = document.createElement('option');
+          o.value = p.node_id;
+          o.textContent = (p.name || p.short_id) + ' · ' + p.short_id;
+          sel.appendChild(o);
+        }
+        if (prev) sel.value = prev;
+      }
+      const box = $('sync-plans');
+      box.textContent = '';
+      const plans = data.plans || [];
+      if (!plans.length) {
+        const empty = document.createElement('div');
+        empty.className = 'dev-empty';
+        empty.textContent = '暂无同步计划 —— 在上方选择已信任设备并填写文件夹 ID 与本地目录';
+        box.appendChild(empty);
+        return;
+      }
+      for (const p of plans) {
+        const row = document.createElement('div');
+        row.className = 'dev-item';
+        const top = document.createElement('div');
+        top.className = 'dev-top';
+        const name = document.createElement('span');
+        name.className = 'dev-name';
+        name.textContent = (p.peer_name || p.peer_short_id || '未信任设备') + ' → ' + (p.folder_id || '').slice(0, 8) + '…';
+        top.appendChild(name);
+        const sid = document.createElement('span');
+        sid.className = 'dev-id';
+        sid.textContent = p.peer_short_id || '';
+        top.appendChild(sid);
+        if (p.peer_state === 'trusted') top.appendChild(makeBadge('已信任', 'ok'));
+        else if (p.peer_state === 'revoked') top.appendChild(makeBadge('已撤销', 'bad'));
+        else top.appendChild(makeBadge('未信任', 'bad'));
+        if (p.watch) top.appendChild(makeBadge('watch'));
+        const actions = document.createElement('span');
+        actions.className = 'dev-actions';
+        actions.appendChild(devButton('立即同步', '', () => runSync(p.folder_id)));
+        actions.appendChild(devButton('移除', 'ghost', async () => {
+          if (!confirm('移除同步计划 ' + (p.folder_id || '').slice(0, 8) + '…？')) return;
+          try {
+            await postJSON('sync/plan/remove', { folder_id: p.folder_id });
+            toast('已移除同步计划');
+            refreshSync();
+          } catch (e) { $('sync-err').textContent = e.message || '移除失败'; }
+        }));
+        top.appendChild(actions);
+        row.appendChild(top);
+        const meta = ['folder ' + p.folder_id, p.root, '每 ' + p.interval];
+        if (p.index) {
+          if (p.index.error) meta.push('索引错误: ' + p.index.error);
+          else meta.push('条目 ' + (p.index.entries || 0) + ' · 墓碑 ' + (p.index.tombstones || 0) + ' · 冲突 ' + (p.index.conflicts || 0) + ' · seq ' + (p.index.seq || 0));
+        }
+        row.appendChild(devMetaLine(meta.join(' · ')));
+        box.appendChild(row);
+      }
+    }
+    async function refreshSync() {
+      $('sync-err').textContent = '';
+      try {
+        const r = await fetch(api('sync'), { headers: auth() });
+        const data = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(data.error || ('HTTP ' + r.status));
+        renderSync(data);
+      } catch (e) {
+        $('sync-err').textContent = '目录同步读取失败: ' + (e.message || e);
+        $('sync-plans').textContent = '';
+      }
+    }
+    async function runSync(folderID) {
+      $('sync-err').textContent = '';
+      try {
+        const reg = $('registry').value.trim();
+        const data = await postJSON('sync/run', { folder_id: folderID || '', registry: reg });
+        syncLogLine('开始同步: ' + ((data.folders || []).map(f => f.slice(0, 8)).join(', ') || '全部'));
+        toast('已开始同步');
+      } catch (e) { $('sync-err').textContent = e.message || '启动同步失败'; }
+    }
+    if ($('sync-refresh')) {
+      $('sync-refresh').onclick = refreshSync;
+      $('sync-run-all').onclick = () => runSync('');
+      $('sync-add').onclick = async () => {
+        $('sync-err').textContent = '';
+        try {
+          await postJSON('sync/plan/add', {
+            peer_node_id: $('sync-peer').value,
+            folder_id: $('sync-folder').value.trim(),
+            root: $('sync-root').value.trim(),
+            interval: $('sync-interval').value.trim(),
+            watch: $('sync-watch').checked,
+          });
+          $('sync-folder').value = '';
+          $('sync-root').value = '';
+          toast('已添加同步计划');
+          refreshSync();
+        } catch (e) { $('sync-err').textContent = e.message || '添加失败'; }
+      };
+    }
 
     // ── 设置自动保存（文件柜地址 + 注册中心一起持久化）──
     let saveTimer = null;

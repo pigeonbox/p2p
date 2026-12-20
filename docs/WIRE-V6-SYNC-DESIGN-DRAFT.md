@@ -270,7 +270,13 @@
     `SyncFolderTransferStats.Conflicts` + CLI `done.conflicts`。
   - 测试 `sync_merge_test.go`：并发冲突副本双端物化、并集合并+墓碑删除本地文件、legacy 合成版本对称性；
     原 sync/blocks/session/p4 测试适配 sv2 全绿。
-- **未完成**：P5 网页同步面板、安全评审与
+- **已完成（P5 网页同步面板，2026-12-20）**：
+  - `cmd/p2pcweb/sync.go`：`GET /api/sync`（计划+索引摘要+受信设备+运行态+sv2）、`POST /api/sync/plan/add|remove`、
+    `POST /api/sync/run`（后台单飞立即同步，单计划/全部，逐条预检，复用 `client.SyncFolderCycle`）；
+    Event 增同步字段并经既有 SSE 推送 `sync_scan`/`sync_done`/`sync_error`；
+  - `web/index.html` 新增「目录同步」tab：计划表单/列表/立即同步/全部同步/实时日志；
+  - 测试 `cmd/p2pcweb/sync_panel_test.go`（API CRUD+负对照、真实端到端落盘+SSE 事件、运行态/索引摘要）。
+- **未完成**：安全评审与
   物化（把 loser 内容写成冲突副本文件并与 P3 拉块协同）、文件系统 watcher（需新依赖单独拍板）、直连 QUIC
   多流块级并行与吞吐压测、P4 版本向量接入 P2/P3 索引交换合并流程、P5 网页同步面板、§7 v6 车队随包编排
   （hub#559）、COMPAT-MATRIX v6 格点、安全评审 §6 逐项签核。

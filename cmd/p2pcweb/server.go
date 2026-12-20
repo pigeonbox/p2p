@@ -53,6 +53,10 @@ type Server struct {
 	devicesPath string
 	nodeKeyPath string
 	presence    *presenceService
+
+	// P5 目录同步面板：后台单飞同步任务状态（sync.go）。
+	syncMu      sync.Mutex
+	syncRunning bool
 }
 
 const (
@@ -452,6 +456,10 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("/api/events", s.guard(s.handleEvents))
 	mux.HandleFunc("POST /api/share", s.guard(s.handleShare))
 	mux.HandleFunc("GET /api/devices", s.guard(s.handleDevicesList))
+	mux.HandleFunc("GET /api/sync", s.guard(s.handleSyncList))
+	mux.HandleFunc("POST /api/sync/plan/add", s.guard(s.handleSyncPlanAdd))
+	mux.HandleFunc("POST /api/sync/plan/remove", s.guard(s.handleSyncPlanRemove))
+	mux.HandleFunc("POST /api/sync/run", s.guard(s.handleSyncRun))
 	mux.HandleFunc("POST /api/devices/revoke", s.guard(s.handleDevicesRevoke))
 	mux.HandleFunc("POST /api/devices/remove", s.guard(s.handleDevicesRemove))
 	mux.HandleFunc("POST /api/presence", s.guard(s.handlePresence))

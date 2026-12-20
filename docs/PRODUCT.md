@@ -83,6 +83,8 @@
 - `RunSyncFileSession` 经 `OnMergePlan` 在应用索引前物化（原子 copy `.sync-part`→rename、拒 symlink/越界、删除普通文件拒目录/软链），随后 P3 块交换补齐 winner 与冲突副本内容；冲突数透传 `SyncFolderTransferStats.Conflicts` 与 CLI `done.conflicts`；
 - 测试：并发修改冲突物化双端收敛、不同文件并集+墓碑删除本地文件、legacy 无版本合成版本/对称性；既有一致性/1 万条分片/超限/非法条目负对照适配 sv2；全量 `go test ./...` 绿；vet/gofmt/tidy/lint 0；PR CI 与 main CI 绿；**v0.36.0 已发**。**仍待**：P5 网页同步面板、安全评审与 v6 随包（冲突物化/版本向量已完成）。
 
+**2026-12-20 P5 网页同步面板（用户「继续你来搞吧」授权，PR #152 / v0.37.0）**：p2pc-web 新增「目录同步」页与后端 API：`GET /api/sync`（同步计划/对端信任态/设备列表/索引摘要：条目·墓碑·冲突副本·seq·mtime/运行态/sv2）、`POST /api/sync/plan/add|remove`（计划管理，根目录须已存在普通目录、拒 symlink）、`POST /api/sync/run`（后台单飞立即同步单计划或全部，逐条预检设备信任/根目录/注册中心，复用 `client.SyncFolderCycle` sv2 合并+冲突副本物化）；同步事件经既有 SSE 事件流推送 `sync_scan`/`sync_done`/`sync_error`（Event 增 folder_id/peer_short_id/新增·更新·删除·未变/文件数/冲突数/收发字节）；前端「目录同步」页展示/增删计划、索引摘要、立即同步按钮与实时同步日志；`SyncFolderCycle` 抽为客户端共用周期函数（CLI/网页同语义）。测试：面板 API CRUD/负对照 + p2pc-web→真实 PAKE/中继→B 落盘端到端 + SSE 事件断言 + JS 语法检查；全量测试/vet/lint 绿；PR/main CI 绿；v0.37.0 发布。**仍待**：安全评审与 v6 随包编排。
+
 联邦（名录/信箱/口令联邦路由）**不在冻结范围内**，继续随 PigeonBox 产品迭代。
 
 ## 三阶段拆分路线

@@ -56,6 +56,54 @@ func (c *Client) NodeID() string {
 	return c.id.id
 }
 
+// SyncFolderCycleResult 一轮目录同步周期（扫描落索引 + 索引/块交换）结果。
+type SyncFolderCycleResult struct {
+	Scan   SyncScanUpdateResult
+	Result *SyncFileSessionResult
+	Stats  SyncFolderTransferStats
+}
+
+// SyncFolderCycle 扫描本地根目录更新索引（onScan 可选回调），再与已信任对端
+// 跑一轮同步（SyncWithPeer）。供 CLI sync-folder / sync-plan 与 p2pc-web
+// 同步面板共用同一周期语义。
+func (c *Client) SyncFolderCycle(peerID, folderID string, idx *FolderIndex, root string, onScan func(SyncScanUpdateResult)) (*SyncFolderCycleResult, error) {
+	if c == nil || c.id == nil {
+		return nil, fmt.Errorf("客户端未初始化")
+	}
+	if idx == nil {
+		return nil, fmt.Errorf("同步索引为空")
+	}
+	if normalizeFID, nerr := normalizeSyncFolderID(folderID); nerr != nil {
+		return nil, nerr
+	} else if normalizeFID != idx.FolderID() {
+		return nil, fmt.Errorf("folder %s 与索引 folder_id %s 不符", normalizeFID, idx.FolderID())
+	}
+	prefix, err := DevicePrefixFromNodeID(c.NodeID())
+	if err != nil {
+		return nil, err
+	}
+	scanned, err := ScanFolder(root, SyncScanOptions{DevicePrefix: prefix})
+	if err != nil {
+		return nil, fmt.Errorf("扫描失败: %w", err)
+	}
+	scanRes, err := idx.UpdateFromScan(prefix, scanned)
+	if err != nil {
+		return nil, fmt.Errorf("更新同步索引: %w", err)
+	}
+	if onScan != nil {
+		onScan(scanRes)
+	}
+	res, err := c.SyncWithPeer(peerID, idx.FolderID(), idx, root)
+	if err != nil {
+		return nil, err
+	}
+	var stats SyncFolderTransferStats
+	if res != nil && len(res.Folders) > 0 {
+		stats = res.Folders[0]
+	}
+	return &SyncFolderCycleResult{Scan: scanRes, Result: res, Stats: stats}, nil
+}
+
 // SyncWithPeer 与已信任设备跑一轮共享文件夹同步（索引交换 + 块交换）。
 //
 // 前置：双方设备表中对端为 trusted 且带 32B link_key（先经 --trust 建立），
