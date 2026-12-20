@@ -179,7 +179,7 @@ make smoke                          # 冒烟:注册/公告/解析/信令/直传�
 | `PB_P2P_REFLECTOR_ENABLED` | `true` | UDP 地址反射器（打洞前提） |
 | `PB_P2P_RELAY_ENABLED` | `true` | 加密中继开关(打洞失败兜底;令牌配对非开放代理) |
 | `PB_P2P_RELAY_PORT` | `12347` | 中继 TCP 端口 |
-| `PB_P2P_RELAY_MBPS_PER_CHANNEL` | `10` | 单信道带宽上限（Mbps，0=不限）；兼容别名 `PB_P2P_RELAY_MBPS` |
+| `PB_P2P_RELAY_MBPS_PER_CHANNEL` | `10` | 单信道带宽上限（Mbps，0=不限） |
 | `PB_P2P_RELAY_MAX_WAITING` | `1024` | 中继等待配对连接数上限 |
 | `PB_P2P_RELAY_MAX_CONNS_PER_IP` | `16` | 中继单 IP 并发连接上限（防随机 token 占满等待槽） |
 | `PB_P2P_RELAY_WAITING_TIMEOUT` | `60s` | 中继等待配对超时 |
