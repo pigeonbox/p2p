@@ -7,6 +7,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -20,6 +21,8 @@ import (
 
 	"github.com/oagentkit/runtime/progress"
 	"github.com/oekit/concurrency/async"
+	"github.com/oekit/pkg/procx"
+	"github.com/oekit/pkg/sse"
 
 	"github.com/pigeonbox/p2p/internal/client"
 	"github.com/pigeonbox/p2p/internal/logx"
@@ -83,12 +86,29 @@ type Manager struct {
 	unsubs map[<-chan Event]func()
 
 	subMu sync.Mutex // 只保护 unsubs 的增删；Bus 自身并发安全
+
+	// SSE 游标与回放窗口（oekit/pkg/sse）：事件 ID 从 1 单调递增；断线重连
+	// 带 Last-Event-ID 时补发窗口内漏帧；首连/陈旧游标返回当前状态快照。
+	// 实时面 Hub 对慢消费者断流（客户端带游标重连补窗），与业务订阅总线分离。
+	sseOnce sync.Once
+	sseHub  *sse.Hub
+	eventMu sync.Mutex
+	nextID  uint64
+	lastID  uint64
+	replayQ []sse.Event
 }
+
+const (
+	sseReplayCapacity  = 256
+	sseHeartbeatPeriod = 15 * time.Second
+)
 
 func NewManager() *Manager {
 	return &Manager{
-		bus:    progress.NewBus[Event](),
-		unsubs: make(map[<-chan Event]func()),
+		bus:     progress.NewBus[Event](),
+		unsubs:  make(map[<-chan Event]func()),
+		sseHub:  sse.NewHub(sse.WithSubscriberBuffer(64)),
+		replayQ: make([]sse.Event, 0, sseReplayCapacity),
 	}
 }
 
@@ -118,7 +138,85 @@ func (m *Manager) Unsubscribe(ch <-chan Event) {
 }
 
 func (m *Manager) broadcast(ev Event) {
-	m.bus.Publish(ev)
+	if m.bus != nil {
+		m.bus.Publish(ev)
+	}
+	data, err := json.Marshal(ev)
+	if err != nil {
+		return
+	}
+	m.eventMu.Lock()
+	m.nextID++
+	id := m.nextID
+	m.lastID = id
+	se := sse.Event{ID: id, Data: string(data)}
+	m.replayQ = append(m.replayQ, se)
+	if len(m.replayQ) > sseReplayCapacity {
+		m.replayQ = append([]sse.Event(nil), m.replayQ[len(m.replayQ)-sseReplayCapacity:]...)
+	}
+	m.eventMu.Unlock()
+	m.ensureSSEHub().Emit(se)
+}
+
+func (m *Manager) ensureSSEHub() *sse.Hub {
+	m.sseOnce.Do(func() {
+		if m.sseHub == nil {
+			m.sseHub = sse.NewHub(sse.WithSubscriberBuffer(64))
+		}
+	})
+	return m.sseHub
+}
+
+// snapshotSSEEvent 生成当前状态快照（首连/游标重置用），消耗一个事件 ID
+// 以保持与实时帧同一单调游标空间。
+func (m *Manager) snapshotSSEEvent() sse.Event {
+	ev := Event{Type: "state", Code: m.Code(), Busy: m.Busy(), Role: m.Role()}
+	data, merr := json.Marshal(ev)
+	if merr != nil {
+		data = []byte(`{"type":"state"}`)
+	}
+	m.eventMu.Lock()
+	m.nextID++
+	id := m.nextID
+	m.lastID = id
+	m.eventMu.Unlock()
+	return sse.Event{ID: id, Data: string(data)}
+}
+
+// replaySSEEvents 游标回放：after==0（首连）返回当前状态快照；否则返回
+// 回放窗口内 ID > after 的漏帧（按 ID 升序）。
+func (m *Manager) replaySSEEvents(_ context.Context, after uint64) []sse.Event {
+	if after == 0 {
+		return []sse.Event{m.snapshotSSEEvent()}
+	}
+	m.eventMu.Lock()
+	defer m.eventMu.Unlock()
+	if after >= m.lastID {
+		return nil
+	}
+	out := make([]sse.Event, 0, len(m.replayQ))
+	for _, ev := range m.replayQ {
+		if ev.ID > after {
+			out = append(out, ev)
+		}
+	}
+	return out
+}
+
+// LastEventID 当前已分配的最大 SSE 事件 ID（用于服务重启后识别陈旧游标）。
+func (m *Manager) LastEventID() uint64 {
+	m.eventMu.Lock()
+	defer m.eventMu.Unlock()
+	return m.lastID
+}
+
+// SSEResponder 基于 oekit/pkg/sse 的应答器：Hub 实时面 + 游标回放窗口 +
+// 15s 心跳注释帧；慢消费者被断流后由客户端带 Last-Event-ID 重连补漏。
+func (m *Manager) SSEResponder() *sse.Responder {
+	return sse.NewResponderCtx(m.ensureSSEHub(), m.replaySSEEvents,
+		sse.WithHeartbeat(sseHeartbeatPeriod),
+		sse.WithHeartbeatComment(": ping"),
+	)
 }
 
 // Start 拉起传输子进程。kind=send|recv；cleanup 在进程退出后执行（临时文件清理）。
@@ -158,7 +256,21 @@ func (m *Manager) Start(kind, registry, code, path, outDir, relay string, noPunc
 		args = append(args, "--trust")
 	}
 	cmd := exec.Command(self, args...)
-	cmd.Env = append(os.Environ(), "PB_P2P_CODE="+code)
+	// 子进程环境按 oekit/pkg/procx 白名单最小化（不继承父进程全量 env：
+	// 宿主是常驻服务，可能携带云凭据/内部 token 等与本传输无关的敏感变量）。
+	// 保留 p2pc/传输运行所需变量（HOME/TMP/代理/CA/语言等由 ChildEnv 基础
+	// 白名单提供；XDG_CACHE_HOME 影响默认 node.key 位置，PB_P2P_* 按名放行）；
+	// 口令经字面注入 PB_P2P_CODE，不落 argv。
+	cmd.Env = procx.ChildEnv([]string{
+		"PB_P2P_CODE=" + code,
+		"XDG_CACHE_HOME",
+		"PB_P2P_DEVICES_FILE",
+		"PB_P2P_REGISTRIES",
+		"PB_P2P_PROXY",
+		"PB_P2P_BEACON_ENABLED",
+		"PB_P2P_BEACON_PORT",
+		"PB_P2P_LOG_LEVEL",
+	})
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		m.mu.Unlock()

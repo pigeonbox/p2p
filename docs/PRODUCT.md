@@ -62,6 +62,13 @@
 
 **2026-12-20 `p2pc sync-folder` CLI + 剩余旧版本兼容清理（用户「你来弄吧 然后删除所有兼容旧代码」授权）**：新增一次性可信目录同步命令 `p2pc sync-folder --peer --folder-id --root`（本地 `ScanFolder`/`UpdateFromScan` → `Client.SyncWithPeer` 索引+块交换；`--json` 输出 `sync_scan`/`peer`/`done`；短 ID/前缀解析；未信任/已撤销拒绝；新增稳定错误码 `peer_not_trusted`）。同批删除剩余旧版本兼容路径：注册中心只接受扩展负载签名（旧八字段签名拒绝，客户端/冒烟脚本/测试同步改签；缺省名录字段=仅续租保留既有名录状态）；打洞自述/回执/族协商改为 v6 必选（删旧 `verdict` 帧与能力位降级分支，`VerdictCap/FamCap` 恒发 true）；中继发现只认 `/health` 的 `relay_pool`（删旧服务器单端口回退，diagnose/测试/帮助同步）；p2pc-web 删除 exit 事件旧 `path` 字段（前端改用 `paths`）；清理遥测 v1 等陈旧兼容表述。**仍待**：daemon 周期同步调度、文件层冲突副本物化、版本向量接入 P2/P3、watcher、P5 面板、安全评审与随包。
 
+**2026-12-20 上游生态深采用（用户「使用这些深度迭代改进」授权，PR #148 / v0.33.0）**：依据 oekit / oagentkit / goagent-kernel / goagent-runtime 文档迭代：
+- 升级 `github.com/oekit/pkg` v0.84.0→v0.85.0（吸收 kv 中立面等，保持零新模块）；
+- **p2pc-web SSE** 改用 `oekit/pkg/sse`：事件 ID 从 1 单调递增 + `Hub` 实时面 + 256 帧游标回放窗口 + `Responder`（SSE 四件套头/心跳注释帧/Last-Event-ID 补漏/慢消费者断流自愈）；前端 fetch 流解析 `id:`/`data:` 帧并在重连携带 `Last-Event-ID`；服务重启后陈旧游标回退状态快照；对照 goagent-runtime 崩溃恢复语义实现「不丢事件、断线补漏」；
+- **审计日志哈希链**：`audit.log` 接入 `oekit/pkg/auditchain`（canonical 固定字段序 + sha256 前后链接 + 创世锚 + UTC 微秒归一），`AppendAudit` 尾部自洽校验后 fail-closed 续链，`VerifyAuditFile` 检出篡改/删行/断链/未入链行；CLI `p2pc devices audit --verify`（破损退出 1）与 p2pc-web `/api/devices` 的 `audit_verify` + 「我的设备」页状态展示；
+- **子进程环境最小化**：p2pc-web 启动传输子进程改用 `oekit/pkg/procx.ChildEnv` 白名单（+ 显式放行 XDG_CACHE_HOME/PB_P2P_*，口令字面注入 PB_P2P_CODE），防止宿主敏感环境变量泄漏进子进程；
+- 既有 `oagentkit/runtime/progress` 事件总线保留（业务订阅/慢消费者 Dropped 观测），SSE 传输面独立经 oekit/sse Hub 驱动。
+
 联邦（名录/信箱/口令联邦路由）**不在冻结范围内**，继续随 PigeonBox 产品迭代。
 
 ## 三阶段拆分路线

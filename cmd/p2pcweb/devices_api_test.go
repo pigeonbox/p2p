@@ -115,12 +115,13 @@ func TestDevicesAPICRUDAndAudit(t *testing.T) {
 		t.Fatal("设备列表泄漏 link_key 原文")
 	}
 	var list struct {
-		Devices  []deviceView        `json:"devices"`
-		Path     string              `json:"path"`
-		NodeID   string              `json:"node_id"`
-		ShortID  string              `json:"short_id"`
-		Audit    []client.AuditEvent `json:"audit"`
-		Presence struct {
+		Devices     []deviceView              `json:"devices"`
+		Path        string                    `json:"path"`
+		NodeID      string                    `json:"node_id"`
+		ShortID     string                    `json:"short_id"`
+		Audit       []client.AuditEvent       `json:"audit"`
+		AuditVerify *client.AuditVerifyResult `json:"audit_verify"`
+		Presence    struct {
 			Enabled bool         `json:"enabled"`
 			Port    int          `json:"port"`
 			Nearby  []nearbyView `json:"nearby"`
@@ -146,6 +147,9 @@ func TestDevicesAPICRUDAndAudit(t *testing.T) {
 	}
 	if len(list.Audit) < 1 || list.Audit[0].Event != "device_trusted" {
 		t.Fatalf("审计事件缺失: %+v", list.Audit)
+	}
+	if list.AuditVerify == nil || !list.AuditVerify.OK || list.AuditVerify.Checked < 1 {
+		t.Fatalf("审计链校验缺失/失败: %+v", list.AuditVerify)
 	}
 
 	// 撤销 A（原因留空/控制字符消毒由 store 口径处理）

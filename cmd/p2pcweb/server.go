@@ -24,6 +24,7 @@ import (
 	"github.com/oekit/concurrency/timewheel"
 	"github.com/oekit/core/version"
 	"github.com/oekit/pkg/pathx"
+	"github.com/oekit/pkg/sse"
 	"github.com/oekit/pkg/stringx"
 	"github.com/pigeonbox/p2p/internal/client"
 )
@@ -1091,56 +1092,15 @@ func (s *Server) handleCancel(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"cancelled": s.mgr.Cancel()})
 }
 
-// handleEvents SSE：日志/口令/退出事件实时推送，15s 心跳保活。
+// handleEvents SSE：经 oekit/pkg/sse Responder 推送事件（事件 ID + 游标回放
+// + 心跳注释帧 + 慢消费者断流自愈）。
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
-	fl, ok := w.(http.Flusher)
-	if !ok {
-		http.Error(w, "不支持流式响应", http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("X-Accel-Buffering", "no")
-
-	ch := s.mgr.Subscribe()
-	defer s.mgr.Unsubscribe(ch)
-	tick := time.NewTicker(15 * time.Second)
-	defer tick.Stop()
-
-	// 快照：订阅后若传输已结束不再有事件，补一条状态让页面收敛
-	writeSSE(w, fl, Event{Type: "state", Code: s.mgr.Code(), Busy: s.mgr.Busy(), Role: s.mgr.Role()})
-	for {
-		select {
-		case ev, ok := <-ch:
-			if !ok {
-				return
-			}
-			writeSSE(w, fl, ev)
-		case <-tick.C:
-			if _, err := fmt.Fprint(w, ": ping\n\n"); err != nil {
-				return
-			}
-			fl.Flush()
-		case <-r.Context().Done():
-			return
+	// 服务重启后客户端可能携带旧进程的 Last-Event-ID（大于当前最大 ID）：
+	// 按首次连接处理（回状态快照），避免新事件被陈旧游标去重丢弃。
+	if hdr := r.Header.Get("Last-Event-ID"); hdr != "" {
+		if cur, ok := sse.ParseCursor(hdr); ok && cur > s.mgr.LastEventID() {
+			r.Header.Del("Last-Event-ID")
 		}
 	}
-}
-
-func writeSSE(w http.ResponseWriter, fl http.Flusher, ev Event) {
-	b, err := json.Marshal(ev)
-	if err != nil {
-		return
-	}
-	if _, err := fmt.Fprintf(w, "data: %s\n\n", b); err != nil {
-		return
-	}
-	fl.Flush()
-}
-
-func boolStr(b bool) string {
-	if b {
-		return "1"
-	}
-	return ""
+	s.mgr.SSEResponder().ServeHTTP(w, r)
 }

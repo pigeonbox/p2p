@@ -135,8 +135,9 @@ func devicesUsage() {
   p2pc devices show <node_id|短ID|前缀> [--devices PATH] [--json]
   p2pc devices revoke <node_id|短ID|前缀> [--reason 原因] [--devices PATH]
   p2pc devices remove <node_id|短ID|前缀> [--devices PATH]   （撤销墓碑的重新配对前置）
-  p2pc devices audit [--limit 20] [--devices PATH] [--json]
-                   查看最近审计事件（device_trusted/revoked/removed/peer_denied/daemon_*）
+  p2pc devices audit [--limit 20] [--verify] [--devices PATH] [--json]
+                   查看最近审计事件；--verify 校验审计哈希链完整性
+                   （device_trusted/revoked/removed/peer_denied/daemon_*）
 
 设备表缺省 ~/.fcb-p2p/devices.json（随 --key 目录；env PB_P2P_DEVICES_FILE 可覆盖）。
 信任由 p2pc send/recv --trust 在会话成功后写入（双方都加 --trust 才能共享链路密钥）。
@@ -155,11 +156,13 @@ func devicesCmd(args []string) {
 	jsonFlag := false
 	reason := ""
 	limit := 20
+	verify := false
 	fs.StringVar(&keyPath, "key", keyPath, "节点身份密钥路径（设备表缺省跟随其目录）")
 	fs.StringVar(&devicesPath, "devices", "", "设备表路径（缺省跟随 --key 目录 / env PB_P2P_DEVICES_FILE）")
 	fs.BoolVar(&jsonFlag, "json", false, "JSON 输出")
 	fs.StringVar(&reason, "reason", "", "撤销原因（revoke 用）")
 	fs.IntVar(&limit, "limit", 20, "audit 返回最近 N 条（1..200）")
+	fs.BoolVar(&verify, "verify", false, "audit 时校验审计哈希链完整性")
 	if err := parseArgs(fs.FlagSet, args[1:]); err != nil {
 		os.Exit(2)
 	}
@@ -179,14 +182,28 @@ func devicesCmd(args []string) {
 		}
 		auditPath := client.DefaultAuditLogPath(path)
 		events := client.ReadAuditTail(auditPath, lim)
+		var verifyRes *client.AuditVerifyResult
+		if verify {
+			vr, verr := client.VerifyAuditFile(auditPath)
+			if verr != nil {
+				failJSON(fmt.Errorf("审计校验失败: %w", verr))
+			}
+			verifyRes = &vr
+		}
 		if jsonFlag {
-			b, _ := json.MarshalIndent(map[string]any{"path": auditPath, "events": events}, "", "  ")
+			obj := map[string]any{"path": auditPath, "events": events}
+			if verifyRes != nil {
+				obj["verify"] = verifyRes
+			}
+			b, _ := json.MarshalIndent(obj, "", "  ")
 			fmt.Println(string(b))
+			if verifyRes != nil && !verifyRes.OK {
+				os.Exit(1)
+			}
 			return
 		}
 		if len(events) == 0 {
 			fmt.Println("（暂无审计事件）")
-			return
 		}
 		for _, ev := range events {
 			short := ""
@@ -197,6 +214,14 @@ func devicesCmd(args []string) {
 				fmt.Printf("%s  %-16s  %-11s  %s\n", ev.Time.Local().Format(time.RFC3339), ev.Event, short, ev.Detail)
 			} else {
 				fmt.Printf("%s  %-16s  %s\n", ev.Time.Local().Format(time.RFC3339), ev.Event, short)
+			}
+		}
+		if verifyRes != nil {
+			if verifyRes.OK {
+				fmt.Printf("✓ 审计链完整（已核 %d 条，旧无哈希前缀 %d 条）\n", verifyRes.Checked, verifyRes.Legacy)
+			} else {
+				fmt.Printf("✗ 审计链破损: %s（断点 %s）\n", verifyRes.Reason, verifyRes.FirstBrokenID)
+				os.Exit(1)
 			}
 		}
 		return
