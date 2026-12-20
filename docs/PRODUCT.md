@@ -77,6 +77,12 @@
 - `internal/client/watch.go`：`WatchFolder` 基于 `fsnotify`（依赖图中既有模块提升为直接依赖，零新模块）：递归目录监听、新建子目录自动补 watch、300ms 防抖合并通知、忽略 `.sync-part`、符号链接根拒绝；`--watch` 计划变更触发提前同步，interval 周期全扫兜底；
 - 测试：plan store CRUD/持久化/权限 0600/fail-closed/interval；WatchFolder 根/子目录触发、`.sync-part` 忽略、幂等 Close；runSyncPlans 多计划独立循环与错误续跑、watch 触发；CLI add/list/remove；capabilities/AI-USAGE/README/设计稿同步。**仍待**：文件层冲突副本物化、版本向量接入 P2/P3 交换流程、P5 网页同步面板、安全评审与 v6 随包。
 
+**2026-12-20 版本向量接入 P2/P3 + 文件层冲突副本/墓碑物化（用户「你来弄吧」授权，PR #151 / v0.36.0）**：
+- 同步子协议 **sv=2**：`sync_protocol.go` 改为「交换完整索引快照 → 双方独立 `mergeSyncFolder` 确定性合并 → Config(merged index_id/seq) 提案/确认/收尾」严格半双工交替（含空快照哨兵帧、中途错误 drain 防 net.Pipe 互阻塞、双向合并结果一致性确认）；不再依赖线性 index_id/seq 增量谱系，异 index_id 非空也可合并（合并 id 取排序 sha256 前 8 字节/空侧采纳）；
+- `sync_merge.go`：`mergeSyncFolder` 对条目缺省版本按内容生成确定性合成版本，调用 P4 `mergeSyncEntries`（允许无块表元数据条目）完成支配/并发/删除-修改/冲突副本合并，规范化 Seq=1..N；计算每端物化计划：本地 loser 原文件复制为 `<name>.sync-conflict-<loser_prefix>-<count>`，合并墓碑且本地旧条目存在 → 删除本地旧文件；`SyncFolderConflictPlan` 存入结果；
+- `RunSyncFileSession` 经 `OnMergePlan` 在应用索引前物化（原子 copy `.sync-part`→rename、拒 symlink/越界、删除普通文件拒目录/软链），随后 P3 块交换补齐 winner 与冲突副本内容；冲突数透传 `SyncFolderTransferStats.Conflicts` 与 CLI `done.conflicts`；
+- 测试：并发修改冲突物化双端收敛、不同文件并集+墓碑删除本地文件、legacy 无版本合成版本/对称性；既有一致性/1 万条分片/超限/非法条目负对照适配 sv2；全量 `go test ./...` 绿；vet/gofmt/tidy/lint 0；PR CI 与 main CI 绿；**v0.36.0 已发**。**仍待**：P5 网页同步面板、安全评审与 v6 随包（冲突物化/版本向量已完成）。
+
 联邦（名录/信箱/口令联邦路由）**不在冻结范围内**，继续随 PigeonBox 产品迭代。
 
 ## 三阶段拆分路线

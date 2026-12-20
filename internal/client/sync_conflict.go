@@ -14,6 +14,8 @@ package client
 //   - 合并结果与入参顺序无关（对称），双方独立执行得到相同合并表与冲突副本名。
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"sort"
 	"strconv"
@@ -147,7 +149,7 @@ func syncConflictName(base string, loserVersion []SyncVersion, existing map[stri
 	return cand
 }
 
-func validateMergeEntry(e SyncEntry) error {
+func validateMergeEntry(e SyncEntry, requireBlocks bool) error {
 	if err := validateSyncEntryName(e.Name); err != nil {
 		return err
 	}
@@ -166,7 +168,7 @@ func validateMergeEntry(e SyncEntry) error {
 	if len(e.Version) == 0 {
 		return fmt.Errorf("同步条目 %q 缺少 version 向量（P4 合并需要版本向量）", e.Name)
 	}
-	if !e.Deleted && e.Size > 0 && len(e.Blocks) == 0 {
+	if requireBlocks && !e.Deleted && e.Size > 0 && len(e.Blocks) == 0 {
 		return fmt.Errorf("同步条目 %q 缺少块表", e.Name)
 	}
 	return nil
@@ -187,16 +189,29 @@ func syncEntryContentEqual(a, b SyncEntry) bool {
 	return true
 }
 
+// syntheticSyncVersion 为缺少版本向量的旧索引条目生成确定性合成版本
+// （基于删除态/大小/块表指纹），让合并协议能处理未经过扫描器的条目：同内容
+// 双方合成同一版本；不同内容版本并发 → 进入冲突副本流程。
+func syntheticSyncVersion(e SyncEntry) []SyncVersion {
+	key := fmt.Sprintf("sync-legacy-v1|%t|%d|%s", e.Deleted, e.Size, syncBlocksFingerprint(e.Blocks))
+	sum := sha256.Sum256([]byte(key))
+	return []SyncVersion{{DevicePrefix: hex.EncodeToString(sum[:8]), Count: 1}}
+}
+
 // MergeSyncEntries 合并两端条目表（P4 版本向量冲突解决，对称/确定性）。
 // 输入条目须带 version 向量；输出按 name 排序。并发修改的 loser 会生成冲突副本条目
 // （保留 loser 块表与版本，Seq 取合并表最大 Seq 之后递增）。
 func MergeSyncEntries(a, b []SyncEntry) ([]SyncEntry, []SyncConflict, error) {
+	return mergeSyncEntries(a, b, true)
+}
+
+func mergeSyncEntries(a, b []SyncEntry, requireBlocks bool) ([]SyncEntry, []SyncConflict, error) {
 	am := make(map[string]SyncEntry, len(a))
 	bm := make(map[string]SyncEntry, len(b))
 	maxSeq := uint64(0)
 	add := func(dst map[string]SyncEntry, list []SyncEntry) error {
 		for _, e := range list {
-			if err := validateMergeEntry(e); err != nil {
+			if err := validateMergeEntry(e, requireBlocks); err != nil {
 				return err
 			}
 			if _, dup := dst[e.Name]; dup {

@@ -218,28 +218,38 @@ func TestSyncIndexConvergence(t *testing.T) {
 	}
 	fullFrames := res1A.Folders[0].SentIndexFrames + res1B.Folders[0].SentIndexFrames
 	fullEntries := res1A.Folders[0].SentEntries + res1B.Folders[0].SentEntries
-	if res1A.Folders[0].ModeSent != "full" || res1A.Folders[0].SentIndexFrames < 2 {
-		t.Fatalf("A 首次应为多片全量: %+v", res1A.Folders[0])
+	if res1A.Folders[0].ModeSent != "merge" || res1A.Folders[0].SentIndexFrames < 2 {
+		t.Fatalf("A 首次应为多片合并快照: %+v", res1A.Folders[0])
 	}
 	if fullEntries != 120 {
 		t.Fatalf("全量应发 120 条目, got %d", fullEntries)
 	}
 
-	// B 侧变更：新增/更新/删除/改名；同步回 A
-	for i := 120; i < 123; i++ {
-		if _, err := idxB.Upsert(fmt.Sprintf("new/f%03d.bin", i), int64(i), int64(1800000000000+i)); err != nil {
-			t.Fatal(err)
+	// B 侧变更：新增/更新/删除/改名（显式按设备前缀递增版本向量；生产走
+	// UpdateFromScan）。同步回 A 后应被版本支配传播。
+	prefixB := idB[:syncDevicePrefixHexLen]
+	bumpVersion := func(idx *FolderIndex, prefix, name string, e SyncEntry) {
+		t.Helper()
+		base := []SyncVersion(nil)
+		if old, ok := idx.Get(name); ok {
+			base = old.Version
+		}
+		e.Name = name
+		e.Version = IncrementSyncVersion(base, prefix)
+		if err := idx.PutBatch([]SyncEntry{e}); err != nil {
+			t.Fatalf("PutBatch %s: %v", name, err)
 		}
 	}
-	if _, err := idxB.Upsert("dir00/file000.txt", 9999, 1800000000999); err != nil {
-		t.Fatal(err)
+	for i := 120; i < 123; i++ {
+		bumpVersion(idxB, prefixB, fmt.Sprintf("new/f%03d.bin", i), SyncEntry{
+			Size: int64(i), MtimeMS: int64(1800000000000 + i),
+		})
 	}
-	if _, err := idxB.Delete("dir01/file001.txt"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := idxB.Rename("dir02/file002.txt", "dir02/renamed-002.txt", 777, 1800000000777); err != nil {
-		t.Fatal(err)
-	}
+	bumpVersion(idxB, prefixB, "dir00/file000.txt", SyncEntry{Size: 9999, MtimeMS: 1800000000999})
+	oldRenamed, _ := idxB.Get("dir02/file002.txt")
+	bumpVersion(idxB, prefixB, "dir01/file001.txt", SyncEntry{Deleted: true})
+	bumpVersion(idxB, prefixB, "dir02/file002.txt", SyncEntry{Deleted: true})
+	bumpVersion(idxB, prefixB, "dir02/renamed-002.txt", SyncEntry{Size: 777, MtimeMS: 1800000000777, Version: IncrementSyncVersion(oldRenamed.Version, prefixB)})
 	res2A, res2B, err2A, err2B := runSyncPair(t, testSyncFolderID, idxA, idxB, idA, idB)
 	if err2A != nil || err2B != nil {
 		t.Fatalf("增量同步失败: a=%v b=%v", err2A, err2B)
@@ -247,22 +257,13 @@ func TestSyncIndexConvergence(t *testing.T) {
 	if !reflect.DeepEqual(idxA.Snapshot(), idxB.Snapshot()) || idxA.Seq() != idxB.Seq() {
 		t.Fatalf("增量同步未收敛: A seq=%d B seq=%d", idxA.Seq(), idxB.Seq())
 	}
-	var updFrames, updEntries int
-	var sawUpdate bool
+	// sv2 合并协议：双方交换完整快照后按版本向量合并（ModeSent=merge）；
+	// 变化已在上方快照收敛断言中体现，这里确认双端走合并路径且索引一致。
+	_ = fullFrames
 	for _, r := range []*SyncSessionResult{res2A, res2B} {
-		for _, f := range r.Folders {
-			if f.ModeSent == "update" {
-				sawUpdate = true
-				updFrames += f.SentIndexFrames
-				updEntries += f.SentEntries
-			}
+		if len(r.Folders) == 0 || r.Folders[0].ModeSent != "merge" || r.Folders[0].ModeRecv != "merge" {
+			t.Fatalf("第二轮应走合并协议: %+v", r.Folders)
 		}
-	}
-	if !sawUpdate || updEntries == 0 || updEntries >= fullEntries {
-		t.Fatalf("增量应只发变化条目: sawUpdate=%v entries=%d full=%d", sawUpdate, updEntries, fullEntries)
-	}
-	if updFrames >= fullFrames {
-		t.Fatalf("增量分片数应少于全量: update=%d full=%d", updFrames, fullFrames)
 	}
 	// 墓碑/改名已传播到 A
 	if e, ok := idxA.Get("dir01/file001.txt"); !ok || !e.Deleted {
@@ -276,10 +277,18 @@ func TestSyncIndexConvergence(t *testing.T) {
 	}
 
 	// A 侧反向变更（新增 + 删除 B 刚加的），再同步收敛
-	if _, err := idxA.Upsert("from-a/another.bin", 1234, 1900000000000); err != nil {
+	prefixA := idA[:syncDevicePrefixHexLen]
+	if err := idxA.PutBatch([]SyncEntry{{
+		Name: "from-a/another.bin", Size: 1234, MtimeMS: 1900000000000,
+		Version: []SyncVersion{{DevicePrefix: prefixA, Count: 1}},
+	}}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := idxA.Delete("new/f121.bin"); err != nil {
+	oldB121, _ := idxA.Get("new/f121.bin")
+	if err := idxA.PutBatch([]SyncEntry{{
+		Name: "new/f121.bin", Deleted: true,
+		Version: IncrementSyncVersion(oldB121.Version, prefixA),
+	}}); err != nil {
 		t.Fatal(err)
 	}
 	_, _, err3A, err3B := runSyncPair(t, testSyncFolderID, idxA, idxB, idA, idB)
@@ -366,7 +375,7 @@ func TestSyncIndexRejections(t *testing.T) {
 		}
 	})
 
-	t.Run("异index_id非空拒绝", func(t *testing.T) {
+	t.Run("异index_id非空合并", func(t *testing.T) {
 		idxA := openTestIndex(t, filepath.Join(t.TempDir(), "a", "devices.json"), testSyncFolderID)
 		idxB := openTestIndex(t, filepath.Join(t.TempDir(), "b", "devices.json"), testSyncFolderID)
 		if _, err := idxA.Upsert("a.txt", 1, 1); err != nil {
@@ -376,8 +385,12 @@ func TestSyncIndexRejections(t *testing.T) {
 			t.Fatal(err)
 		}
 		_, _, errA, errB := runSyncPair(t, testSyncFolderID, idxA, idxB, idA, idB)
-		if errA == nil || errB == nil || !strings.Contains(errA.Error()+errB.Error(), "index_id_mismatch") {
-			t.Fatalf("异 index_id 应双端可读拒绝: a=%v b=%v", errA, errB)
+		if errA != nil || errB != nil {
+			t.Fatalf("sv2 应合并异 index_id 索引: a=%v b=%v", errA, errB)
+		}
+		if !reflect.DeepEqual(idxA.Snapshot(), idxB.Snapshot()) || idxA.IndexID() != idxB.IndexID() || idxA.Seq() != 2 {
+			t.Fatalf("合并未收敛: A(iid=%s seq=%d n=%d) B(iid=%s seq=%d n=%d)",
+				idxA.IndexID(), idxA.Seq(), len(idxA.Snapshot()), idxB.IndexID(), idxB.Seq(), len(idxB.Snapshot()))
 		}
 	})
 

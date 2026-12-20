@@ -131,6 +131,7 @@ type SyncFolderTransferStats struct {
 	BytesReceived   int64
 	BlocksServed    int
 	BytesServed     int64
+	Conflicts       int // 合并阶段产生的并发冲突副本数（见 SyncFolderStats.Conflicts）
 }
 
 // SyncFileSessionResult 同步索引 + 块交换会话结果。
@@ -342,12 +343,25 @@ func RunSyncFileSession(ctrl *wire.Conn, opt SyncSessionOptions, roots map[strin
 		normRoots[fid] = abs
 	}
 
+	if opt.OnMergePlan == nil {
+		opt.OnMergePlan = func(fid string, plan *SyncFolderConflictPlan) error {
+			root, ok := normRoots[fid]
+			if !ok {
+				return fmt.Errorf("folder %s 缺少本地根目录", fid)
+			}
+			return materializeSyncConflictPlan(root, plan)
+		}
+	}
 	indexRes, err := RunSyncSession(ctrl, opt)
 	res := &SyncFileSessionResult{Index: indexRes}
 	if err != nil {
 		return res, err
 	}
 	initiator := selfID < peerID
+	indexStats := make(map[string]SyncFolderStats, len(indexRes.Folders))
+	for _, fs := range indexRes.Folders {
+		indexStats[fs.FolderID] = fs
+	}
 	for _, fs := range indexRes.Folders {
 		fid := fs.FolderID
 		idx := folders[fid]
@@ -355,7 +369,7 @@ func RunSyncFileSession(ctrl *wire.Conn, opt SyncSessionOptions, roots map[strin
 			return res, fmt.Errorf("folder %s 索引缺失", fid)
 		}
 		root := normRoots[fid]
-		st := SyncFolderTransferStats{FolderID: fid}
+		st := SyncFolderTransferStats{FolderID: fid, Conflicts: indexStats[fid].Conflicts}
 		if initiator {
 			if err := pullFolderBlocks(ctrl, fid, idx, root, opt.CheckPeer, &st); err != nil {
 				res.Folders = append(res.Folders, st)

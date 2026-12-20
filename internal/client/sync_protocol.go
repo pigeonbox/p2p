@@ -1,24 +1,34 @@
 package client
 
-// Layer B P2 同步子协议 v0：索引交换（wire v6 MsgSync* 20–25，
+// Layer B 同步子协议 sv2：版本向量合并索引交换（wire v6 MsgSync* 20–25，
 // docs/WIRE-V6-SYNC-DESIGN-DRAFT.md §4）。
 //
 // 一轮同步在已建立/已认证的 wire 控制连接上运行（双向控制帧；节点 ID 小者
-// 为发起者，半双工请求-应答避免双端同时写造成死锁）：
+// 为发起者，半双工严格交替避免双端同时写造成死锁）：
 //
-//	Hello（双向，sv=1 + node_id + folders）
+//	Hello（双向，sv=2 + node_id + folders）
 //	对每个共同 folder（按 folder_id 排序）：
-//	  Config（双向，index_id/max_seq）→ 发起者推变化（Index 全量分片 / IndexUpdate
-//	  增量分片 / Config 空操作）→ 对端应用并回 Config 确认 → 对端反向推变化 →
-//	  发起者应用并回 Config 确认。
+//	  发起者发本地完整索引快照（SyncIndex 分片，空索引也发一帧哨兵）
+//	  → 响应者接收并校验后发自己的完整索引快照
+//	  → 发起者接收并校验，双方独立用确定性 mergeSyncFolder(local, remote)
+//	    计算合并索引（版本向量支配/并发冲突副本/墓碑/规范化 index_id+seq）
+//	  → 发起者发 Config(merged index_id/max_seq) 提案
+//	  → 响应者读提案、核对本地合并结果一致、物化本地冲突副本/删除、应用索引，
+//	    回 Config 确认
+//	  → 发起者核对确认、物化、应用索引，发最终 Config 确认
+//	  → 响应者核对最终确认。
 //
-// 规则（v0）：
-//   - index_id 相同才做增量（base_seq=max_seq，seq 单调校验）；
-//   - 对端空索引（max_seq=0）接受发送方全量快照并采纳其 index_id；
-//   - 非空异 index_id 返回可读 MsgSyncError{index_id_mismatch}（冲突/重建归 P4）；
-//   - 全量分片 target=512KiB、单帧 ≤1MB；累计 ≤10 万条 / ≤64MiB（超限回 MsgSyncError）；
-//   - 每次发送/应用前调用 CheckPeer（P1 撤销/信任 fresh 复查，防 TOCTOU）；
-//   - 未知消息类型/非法条目/重复 name/越界 seq 一律显式 MsgSyncError + 失败。
+// 规则（sv2）：
+//   - 双方交换完整快照再合并（不再依赖线性 index_id/seq 增量谱系）：非空异
+//     index_id 也可合并（合并 index_id 取排序对 sha256 前 8 字节，空侧采纳非空侧）；
+//   - 条目版本向量缺省时生成确定性合成版本（基于删除态/大小/块表指纹），同内容
+//     同版本、不同内容并发 → 冲突副本条目；
+//   - 并发修改 loser 生成 `<name>.sync-conflict-<prefix>-<count>` 条目（P4 规则），
+//     loser 侧在应用索引前把原文件物化为冲突副本；墓碑侧删除本地旧文件；
+//   - 全量分片 target=512KiB、单帧 ≤1MB；累计 ≤10 万条 / ≤64MiB（超限 SyncError）；
+//   - 每次发送/接收/应用前调用 CheckPeer（P1 撤销/信任 fresh 复查，防 TOCTOU）；
+//   - 中途错误先 drain 对端剩余分片再回 SyncError，半双工流不互阻塞；
+//   - 双方对合并结果 index_id/seq 双向确认；同版本不同内容显式失败不静默择一。
 
 import (
 	"encoding/json"
@@ -29,8 +39,9 @@ import (
 	"github.com/pigeonbox/p2p/internal/wire"
 )
 
-// SyncSubprotocolVersion 同步子协议版本（独立于 wire protoVersion）。
-const SyncSubprotocolVersion = 1
+// SyncSubprotocolVersion 同步子协议版本（独立于 wire protoVersion；sv2 为
+// 版本向量合并协议，与 sv1 线性增量协议不互通）。
+const SyncSubprotocolVersion = 2
 
 // SyncHello 同步握手消息（MsgSyncHello 20）。
 type SyncHello struct {
@@ -40,7 +51,7 @@ type SyncHello struct {
 	Client  string   `json:"client,omitempty"`
 }
 
-// SyncConfig 文件夹索引身份/状态（MsgSyncConfig 21）。
+// SyncConfig 合并结果确认/索引状态（MsgSyncConfig 21）。
 type SyncConfig struct {
 	FolderID string `json:"folder_id"`
 	Label    string `json:"label,omitempty"`
@@ -48,7 +59,7 @@ type SyncConfig struct {
 	MaxSeq   uint64 `json:"max_seq"`
 }
 
-// SyncIndex 全量索引快照分片（MsgSyncIndex 22）。
+// SyncIndex 完整索引快照分片（MsgSyncIndex 22）。
 type SyncIndex struct {
 	FolderID string      `json:"folder_id"`
 	IndexID  string      `json:"index_id"`
@@ -57,7 +68,8 @@ type SyncIndex struct {
 	More     bool        `json:"more,omitempty"`
 }
 
-// SyncIndexUpdate 增量索引分片（MsgSyncIndexUpdate 23）。
+// SyncIndexUpdate 增量索引分片（MsgSyncIndexUpdate 23；sv2 协议不再发送，
+// 类型保留供旧消息编解码/负对照测试）。
 type SyncIndexUpdate struct {
 	FolderID string      `json:"folder_id"`
 	IndexID  string      `json:"index_id"`
@@ -88,17 +100,21 @@ type SyncSessionOptions struct {
 	Folders    map[string]*FolderIndex // 本机已共享文件夹（folder_id → 本地索引）
 	// CheckPeer 每次发送/应用索引前复查信任/撤销（nil=不检查；调用方接 P1 门）。
 	CheckPeer func() error
+	// OnMergePlan 可选：合并结果确定后、应用合并索引之前回调（RunSyncFileSession
+	// 用它在块交换前物化本地冲突副本/删除；nil=仅更新索引）。
+	OnMergePlan func(folderID string, plan *SyncFolderConflictPlan) error
 }
 
 // SyncFolderStats 单文件夹本轮同步统计。
 type SyncFolderStats struct {
 	FolderID        string
-	ModeSent        string // full | update | noop
+	ModeSent        string // sv2 恒为 merge（完整快照交换 + 合并）
 	ModeRecv        string
 	SentEntries     int
 	RecvEntries     int
 	SentIndexFrames int
 	RecvIndexFrames int
+	Conflicts       int // 合并产生的并发冲突副本数（每端各自看到相同冲突集合）
 }
 
 // SyncSessionResult 一轮同步会话结果（双方各自填充）。
@@ -108,6 +124,7 @@ type SyncSessionResult struct {
 	MessagesRecv  int
 	MaxFrameBytes int // 收发帧明文(含 type)最大字节数，用于分片上限断言
 	Folders       []SyncFolderStats
+	ConflictPlans map[string]*SyncFolderConflictPlan
 }
 
 type syncSession struct {
@@ -214,8 +231,8 @@ func (s *syncSession) checkPeer(folderID string) error {
 	return nil
 }
 
-// RunSyncSession 运行一轮同步索引交换（双向调用；双方使用同一控制连接的
-// 两端，wire.Conn 方向标签由现有 snd/rcv 角色决定）。
+// RunSyncSession 运行一轮版本向量合并索引交换（双向调用；双方使用同一控制
+// 连接的两端，wire.Conn 方向标签由现有 snd/rcv 角色决定）。
 func RunSyncSession(ctrl *wire.Conn, opt SyncSessionOptions) (*SyncSessionResult, error) {
 	if ctrl == nil {
 		return nil, fmt.Errorf("同步会话需要控制连接")
@@ -252,7 +269,7 @@ func RunSyncSession(ctrl *wire.Conn, opt SyncSessionOptions) (*SyncSessionResult
 		ctrl: ctrl, opt: opt, selfID: selfID, peerID: peerID,
 		initiator: selfID < peerID,
 	}
-	s.res.PeerNodeID = peerID
+	s.res = SyncSessionResult{PeerNodeID: peerID, ConflictPlans: map[string]*SyncFolderConflictPlan{}}
 
 	peerFolders, err := s.handshake()
 	if err != nil {
@@ -331,11 +348,6 @@ func (s *syncSession) handshake() ([]string, error) {
 	return out, nil
 }
 
-func (s *syncSession) localConfig(idx *FolderIndex) SyncConfig {
-	iid, seq, _ := idx.state()
-	return SyncConfig{FolderID: idx.FolderID(), IndexID: iid, MaxSeq: seq}
-}
-
 func parseSyncConfig(body []byte, folderID string) (SyncConfig, error) {
 	var c SyncConfig
 	if err := json.Unmarshal(body, &c); err != nil {
@@ -356,105 +368,138 @@ func parseSyncConfig(body []byte, folderID string) (SyncConfig, error) {
 	return c, nil
 }
 
+// syncFolder sv2 合并协议（严格半双工交替，任何一端失败都能经 SyncError
+// 传给正在读帧的对端，不在 net.Pipe 上双向同时写死锁）。
 func (s *syncSession) syncFolder(idx *FolderIndex) error {
 	fid := idx.FolderID()
 	if s.initiator {
 		if err := s.checkPeer(fid); err != nil {
 			return err
 		}
-		if err := s.writeMsg(wire.MsgSyncConfig, s.localConfig(idx)); err != nil {
-			return fmt.Errorf("sync config 发送: %w", err)
+		localID, localSeq, localEntries := idx.state()
+		if err := s.sendFullPush(fid, localID, localSeq, localEntries); err != nil {
+			return err
 		}
-		peerBody, err := s.readExpected(wire.MsgSyncConfig)
+		if s.cur != nil {
+			s.cur.ModeSent = "merge"
+			s.cur.SentEntries = len(localEntries)
+		}
+		remoteID, remoteSeq, remoteEntries, err := s.recvFullSnapshot(fid)
 		if err != nil {
-			return fmt.Errorf("sync config 接收: %w", err)
+			return err
 		}
-		peerCfg, err := parseSyncConfig(peerBody, fid)
+		if s.cur != nil {
+			s.cur.ModeRecv = "merge"
+			s.cur.RecvEntries = len(remoteEntries)
+		}
+		mergedID, mergedEntries, plan, err := mergeSyncFolder(fid, localID, localSeq, localEntries, remoteID, remoteSeq, remoteEntries)
+		if err != nil {
+			return s.fail(fid, "merge_failed", "%v", err)
+		}
+		if err := s.checkPeer(fid); err != nil {
+			return err
+		}
+		seqMerged := uint64(len(mergedEntries))
+		if err := s.writeMsg(wire.MsgSyncConfig, SyncConfig{FolderID: fid, IndexID: mergedID, MaxSeq: seqMerged}); err != nil {
+			return fmt.Errorf("同步合并提案发送: %w", err)
+		}
+		body, err := s.readExpected(wire.MsgSyncConfig)
+		if err != nil {
+			return fmt.Errorf("同步合并确认接收: %w", err)
+		}
+		ack, err := parseSyncConfig(body, fid)
 		if err != nil {
 			return s.fail(fid, "bad_config", "%v", err)
 		}
-		if err := s.pushAndAwaitAck(idx, peerCfg); err != nil {
-			return err
+		if ack.IndexID != mergedID || ack.MaxSeq != seqMerged {
+			return s.fail(fid, "merge_mismatch", "合并结果不一致: 本端 %s/%d 对端确认 %s/%d", mergedID, seqMerged, ack.IndexID, ack.MaxSeq)
 		}
-		return s.receivePeerPush(idx)
+		if s.opt.OnMergePlan != nil {
+			if err := s.opt.OnMergePlan(fid, plan); err != nil {
+				return s.fail(fid, "materialize_failed", "%v", err)
+			}
+		}
+		if err := idx.applyMerged(mergedID, mergedEntries); err != nil {
+			return s.fail(fid, "apply_failed", "%v", err)
+		}
+		if s.cur != nil {
+			s.cur.Conflicts = len(plan.Conflicts)
+		}
+		s.res.ConflictPlans[fid] = plan
+		if err := s.writeMsg(wire.MsgSyncConfig, SyncConfig{FolderID: fid, IndexID: mergedID, MaxSeq: seqMerged}); err != nil {
+			return fmt.Errorf("同步合并收尾确认发送: %w", err)
+		}
+		return nil
 	}
-	peerBody, err := s.readExpected(wire.MsgSyncConfig)
-	if err != nil {
-		return fmt.Errorf("sync config 接收: %w", err)
-	}
-	peerCfg, err := parseSyncConfig(peerBody, fid)
-	if err != nil {
-		return s.fail(fid, "bad_config", "%v", err)
-	}
-	if err := s.checkPeer(fid); err != nil {
-		return err
-	}
-	if err := s.writeMsg(wire.MsgSyncConfig, s.localConfig(idx)); err != nil {
-		return fmt.Errorf("sync config 发送: %w", err)
-	}
-	if err := s.receivePeerPush(idx); err != nil {
-		return err
-	}
-	return s.pushAndAwaitAck(idx, peerCfg)
-}
 
-// pushAndAwaitAck 把本地变化推给对端（全量/增量/空操作）并等待对端 Config 确认。
-func (s *syncSession) pushAndAwaitAck(idx *FolderIndex, peerCfg SyncConfig) error {
-	fid := idx.FolderID()
+	// 响应者：先收发起者快照，再发本地快照，然后读提案/核对/物化/应用/确认。
 	if err := s.checkPeer(fid); err != nil {
 		return err
 	}
-	iid, seq, entries := idx.state()
-	mode := "noop"
-	switch {
-	case len(entries) == 0:
-		if err := s.writeMsg(wire.MsgSyncConfig, SyncConfig{FolderID: fid, IndexID: iid, MaxSeq: seq}); err != nil {
-			return fmt.Errorf("sync 空状态发送: %w", err)
-		}
-	case peerCfg.MaxSeq == 0:
-		if err := s.sendFullPush(fid, iid, seq, entries); err != nil {
-			return err
-		}
-		mode = "full"
-	case peerCfg.IndexID != iid:
-		return s.fail(fid, "index_id_mismatch", "index_id 失配: 本地 %s 对端 %s", iid, peerCfg.IndexID)
-	case peerCfg.MaxSeq < seq:
-		upd := make([]SyncEntry, 0, len(entries))
-		for _, e := range entries {
-			if e.Seq > peerCfg.MaxSeq {
-				upd = append(upd, e)
-			}
-		}
-		if len(upd) == 0 {
-			if err := s.writeMsg(wire.MsgSyncConfig, SyncConfig{FolderID: fid, IndexID: iid, MaxSeq: seq}); err != nil {
-				return fmt.Errorf("sync 空状态发送: %w", err)
-			}
-		} else {
-			if err := s.sendUpdatePush(fid, iid, peerCfg.MaxSeq, seq, upd); err != nil {
-				return err
-			}
-			mode = "update"
-		}
-	default:
-		if err := s.writeMsg(wire.MsgSyncConfig, SyncConfig{FolderID: fid, IndexID: iid, MaxSeq: seq}); err != nil {
-			return fmt.Errorf("sync 空状态发送: %w", err)
-		}
+	remoteID, remoteSeq, remoteEntries, err := s.recvFullSnapshot(fid)
+	if err != nil {
+		return err
 	}
 	if s.cur != nil {
-		s.cur.ModeSent = mode
+		s.cur.ModeRecv = "merge"
+		s.cur.RecvEntries = len(remoteEntries)
+	}
+	localID, localSeq, localEntries := idx.state()
+	if err := s.checkPeer(fid); err != nil {
+		return err
+	}
+	if err := s.sendFullPush(fid, localID, localSeq, localEntries); err != nil {
+		return err
+	}
+	if s.cur != nil {
+		s.cur.ModeSent = "merge"
+		s.cur.SentEntries = len(localEntries)
 	}
 	body, err := s.readExpected(wire.MsgSyncConfig)
 	if err != nil {
-		return fmt.Errorf("sync 确认接收: %w", err)
+		return fmt.Errorf("同步合并提案接收: %w", err)
 	}
-	ack, err := parseSyncConfig(body, fid)
+	prop, err := parseSyncConfig(body, fid)
 	if err != nil {
-		return fmt.Errorf("sync 确认解析: %w", err)
+		return s.fail(fid, "bad_config", "%v", err)
 	}
-	if mode == "full" || mode == "update" {
-		if ack.IndexID != iid || ack.MaxSeq != seq {
-			return fmt.Errorf("对端确认状态不符: index_id=%s max_seq=%d（期望 %s/%d）", ack.IndexID, ack.MaxSeq, iid, seq)
+	mergedID, mergedEntries, plan, err := mergeSyncFolder(fid, localID, localSeq, localEntries, remoteID, remoteSeq, remoteEntries)
+	if err != nil {
+		return s.fail(fid, "merge_failed", "%v", err)
+	}
+	seqMerged := uint64(len(mergedEntries))
+	if prop.IndexID != mergedID || prop.MaxSeq != seqMerged {
+		return s.fail(fid, "merge_mismatch", "合并结果不一致: 本端 %s/%d 对端提案 %s/%d", mergedID, seqMerged, prop.IndexID, prop.MaxSeq)
+	}
+	if err := s.checkPeer(fid); err != nil {
+		return err
+	}
+	if s.opt.OnMergePlan != nil {
+		if err := s.opt.OnMergePlan(fid, plan); err != nil {
+			return s.fail(fid, "materialize_failed", "%v", err)
 		}
+	}
+	if err := idx.applyMerged(mergedID, mergedEntries); err != nil {
+		return s.fail(fid, "apply_failed", "%v", err)
+	}
+	if s.cur != nil {
+		s.cur.Conflicts = len(plan.Conflicts)
+	}
+	s.res.ConflictPlans[fid] = plan
+	if err := s.writeMsg(wire.MsgSyncConfig, SyncConfig{FolderID: fid, IndexID: mergedID, MaxSeq: seqMerged}); err != nil {
+		return fmt.Errorf("同步合并确认发送: %w", err)
+	}
+	finalBody, err := s.readExpected(wire.MsgSyncConfig)
+	if err != nil {
+		return fmt.Errorf("同步合并收尾确认接收: %w", err)
+	}
+	fin, err := parseSyncConfig(finalBody, fid)
+	if err != nil {
+		return s.fail(fid, "bad_config", "%v", err)
+	}
+	if fin.IndexID != mergedID || fin.MaxSeq != seqMerged {
+		// 发起者已返回：此处不再写错误帧（避免对端已关流时写阻塞）；本地报错。
+		return fmt.Errorf("对端收尾确认不符: %s/%d（期望 %s/%d）", fin.IndexID, fin.MaxSeq, mergedID, seqMerged)
 	}
 	return nil
 }
@@ -464,32 +509,16 @@ func (s *syncSession) sendFullPush(fid, iid string, seqTo uint64, entries []Sync
 	if err != nil {
 		return err
 	}
+	if len(parts) == 0 {
+		parts = [][]SyncEntry{{}} // 空快照也发一帧明确 index_id/seq_to
+	}
 	for i, part := range parts {
 		msg := SyncIndex{FolderID: fid, IndexID: iid, SeqTo: seqTo, Entries: part, More: i < len(parts)-1}
 		if err := s.writeMsg(wire.MsgSyncIndex, msg); err != nil {
-			return fmt.Errorf("全量索引发送: %w", err)
+			return fmt.Errorf("索引快照发送: %w", err)
 		}
 		if s.cur != nil {
 			s.cur.SentIndexFrames++
-			s.cur.SentEntries += len(part)
-		}
-	}
-	return nil
-}
-
-func (s *syncSession) sendUpdatePush(fid, iid string, base, seqTo uint64, entries []SyncEntry) error {
-	parts, err := splitSyncEntries(entries)
-	if err != nil {
-		return err
-	}
-	for i, part := range parts {
-		msg := SyncIndexUpdate{FolderID: fid, IndexID: iid, BaseSeq: base, SeqTo: seqTo, Entries: part, More: i < len(parts)-1}
-		if err := s.writeMsg(wire.MsgSyncIndexUpdate, msg); err != nil {
-			return fmt.Errorf("增量索引发送: %w", err)
-		}
-		if s.cur != nil {
-			s.cur.SentIndexFrames++
-			s.cur.SentEntries += len(part)
 		}
 	}
 	return nil
@@ -523,53 +552,14 @@ func splitSyncEntries(entries []SyncEntry) ([][]SyncEntry, error) {
 	return parts, nil
 }
 
-func (s *syncSession) receivePeerPush(idx *FolderIndex) error {
-	fid := idx.FolderID()
-	typ, body, err := s.readFrame()
+// recvFullSnapshot 接收对端完整索引快照（分片聚合 + 校验 + 限额 + CheckPeer）。
+// 中途错误先 drain 剩余分片再回 SyncError（防半双工互阻塞）。
+func (s *syncSession) recvFullSnapshot(fid string) (string, uint64, []SyncEntry, error) {
+	body, err := s.readExpected(wire.MsgSyncIndex)
 	if err != nil {
-		return fmt.Errorf("同步推送接收: %w", err)
+		return "", 0, nil, fmt.Errorf("索引快照接收: %w", err)
 	}
-	switch typ {
-	case wire.MsgSyncConfig:
-		var c SyncConfig
-		if jerr := json.Unmarshal(body, &c); jerr != nil {
-			return s.fail(fid, "bad_config", "config JSON 非法: %v", jerr)
-		}
-		cfid, err := normalizeSyncFolderID(c.FolderID)
-		if err != nil || cfid != fid {
-			return s.fail(fid, "bad_config", "config folder_id 不符")
-		}
-		if s.cur != nil {
-			s.cur.ModeRecv = "noop"
-		}
-		if err := s.checkPeer(fid); err != nil {
-			return err
-		}
-		iid, seq, _ := idx.state()
-		if err := s.writeMsg(wire.MsgSyncConfig, SyncConfig{FolderID: fid, IndexID: iid, MaxSeq: seq}); err != nil {
-			return fmt.Errorf("同步确认发送: %w", err)
-		}
-		return nil
-	case wire.MsgSyncError:
-		var se SyncError
-		_ = json.Unmarshal(body, &se)
-		return fmt.Errorf("对端同步错误[%s]: %s", se.Code, se.Message)
-	case wire.MsgSyncNeedFull:
-		var nf SyncNeedFull
-		_ = json.Unmarshal(body, &nf)
-		return fmt.Errorf("对端请求全量重同步: %s", nf.Reason)
-	case wire.MsgSyncIndex:
-		return s.recvFullPush(fid, idx, body)
-	case wire.MsgSyncIndexUpdate:
-		return s.recvUpdatePush(fid, idx, body)
-	default:
-		return s.fail(fid, "unexpected_frame", "期望同步索引/配置帧, 得到 type=%d", typ)
-	}
-}
-
-func (s *syncSession) recvFullPush(fid string, idx *FolderIndex, firstBody []byte) error {
 	var (
-		body       = firstBody
 		totalBytes int
 		all        = make([]SyncEntry, 0)
 		seen       = map[string]bool{}
@@ -578,17 +568,18 @@ func (s *syncSession) recvFullPush(fid string, idx *FolderIndex, firstBody []byt
 		saw        bool
 		lastMore   bool
 	)
-	failWith := func(code, format string, args ...any) error {
+	failWith := func(code, format string, args ...any) (string, uint64, []SyncEntry, error) {
 		if lastMore {
 			s.drainPushFragments(wire.MsgSyncIndex, true)
 			lastMore = false
 		}
-		return s.fail(fid, code, format, args...)
+		err := s.fail(fid, code, format, args...)
+		return "", 0, nil, err
 	}
 	for {
 		totalBytes += len(body)
 		if totalBytes > maxSyncTotalBytes {
-			return failWith("index_too_large", "全量索引累计 %d 字节 > 上限 %d", totalBytes, maxSyncTotalBytes)
+			return failWith("index_too_large", "索引快照累计 %d 字节 > 上限 %d", totalBytes, maxSyncTotalBytes)
 		}
 		var msg SyncIndex
 		if err := json.Unmarshal(body, &msg); err != nil {
@@ -609,7 +600,7 @@ func (s *syncSession) recvFullPush(fid string, idx *FolderIndex, firstBody []byt
 			return failWith("bad_index", "分片 index_id/seq_to 不一致")
 		}
 		if len(all)+len(msg.Entries) > maxSyncEntries {
-			return failWith("index_too_large", "全量索引条目 %d > 上限 %d", len(all)+len(msg.Entries), maxSyncEntries)
+			return failWith("index_too_large", "索引快照条目 %d > 上限 %d", len(all)+len(msg.Entries), maxSyncEntries)
 		}
 		if s.opt.CheckPeer != nil {
 			if err := s.opt.CheckPeer(); err != nil {
@@ -621,14 +612,13 @@ func (s *syncSession) recvFullPush(fid string, idx *FolderIndex, firstBody []byt
 				return failWith("bad_index", "%v", err)
 			}
 			if seen[e.Name] {
-				return failWith("bad_index", "全量索引重复条目: %s", e.Name)
+				return failWith("bad_index", "索引快照重复条目: %s", e.Name)
 			}
 			seen[e.Name] = true
 			all = append(all, e)
 		}
 		if s.cur != nil {
 			s.cur.RecvIndexFrames++
-			s.cur.RecvEntries += len(msg.Entries)
 		}
 		if !msg.More {
 			lastMore = false
@@ -636,110 +626,11 @@ func (s *syncSession) recvFullPush(fid string, idx *FolderIndex, firstBody []byt
 		}
 		body, err = s.readExpected(wire.MsgSyncIndex)
 		if err != nil {
-			return fmt.Errorf("索引分片接收: %w", err)
+			return "", 0, nil, fmt.Errorf("索引快照分片接收: %w", err)
 		}
 	}
-	if err := idx.applyFull(expIndexID, expSeqTo, all); err != nil {
-		return s.fail(fid, "apply_failed", "%v", err)
+	if !saw {
+		return "", 0, nil, s.fail(fid, "bad_index", "空索引快照缺失")
 	}
-	if s.cur != nil {
-		s.cur.ModeRecv = "full"
-	}
-	iid, seq, _ := idx.state()
-	if err := s.writeMsg(wire.MsgSyncConfig, SyncConfig{FolderID: fid, IndexID: iid, MaxSeq: seq}); err != nil {
-		return fmt.Errorf("同步确认发送: %w", err)
-	}
-	return nil
-}
-
-func (s *syncSession) recvUpdatePush(fid string, idx *FolderIndex, firstBody []byte) error {
-	var (
-		body       = firstBody
-		totalBytes int
-		all        = make([]SyncEntry, 0)
-		seen       = map[string]bool{}
-		expIndexID string
-		expBase    uint64
-		expSeqTo   uint64
-		saw        bool
-		lastMore   bool
-	)
-	failWith := func(code, format string, args ...any) error {
-		if lastMore {
-			s.drainPushFragments(wire.MsgSyncIndexUpdate, true)
-			lastMore = false
-		}
-		return s.fail(fid, code, format, args...)
-	}
-	for {
-		totalBytes += len(body)
-		if totalBytes > maxSyncTotalBytes {
-			return failWith("index_too_large", "增量索引累计 %d 字节 > 上限 %d", totalBytes, maxSyncTotalBytes)
-		}
-		var msg SyncIndexUpdate
-		if err := json.Unmarshal(body, &msg); err != nil {
-			return failWith("bad_index", "SyncIndexUpdate JSON 非法: %v", err)
-		}
-		lastMore = msg.More
-		mfid, err := normalizeSyncFolderID(msg.FolderID)
-		if err != nil || mfid != fid {
-			return failWith("bad_index", "SyncIndexUpdate folder_id 不符")
-		}
-		iid, err := normalizeSyncIndexID(msg.IndexID)
-		if err != nil {
-			return failWith("bad_index", "SyncIndexUpdate index_id 非法: %v", err)
-		}
-		if msg.SeqTo < msg.BaseSeq {
-			return failWith("bad_index", "增量 seq_to < base_seq")
-		}
-		if !saw {
-			expIndexID, expBase, expSeqTo, saw = iid, msg.BaseSeq, msg.SeqTo, true
-		} else if iid != expIndexID || msg.BaseSeq != expBase || msg.SeqTo != expSeqTo {
-			return failWith("bad_index", "增量分片 index_id/base_seq/seq_to 不一致")
-		}
-		if len(all)+len(msg.Entries) > maxSyncEntries {
-			return failWith("index_too_large", "增量索引条目 %d > 上限 %d", len(all)+len(msg.Entries), maxSyncEntries)
-		}
-		if s.opt.CheckPeer != nil {
-			if err := s.opt.CheckPeer(); err != nil {
-				return failWith("peer_denied", "对端不可信/已撤销: %v", err)
-			}
-		}
-		for _, e := range msg.Entries {
-			if e.Seq <= expBase || e.Seq > expSeqTo {
-				return failWith("bad_index", "增量条目 %q seq=%d 越界 base=%d seq_to=%d", e.Name, e.Seq, expBase, expSeqTo)
-			}
-			if err := validateSyncEntry(e, expSeqTo); err != nil {
-				return failWith("bad_index", "%v", err)
-			}
-			if seen[e.Name] {
-				return failWith("bad_index", "增量重复条目: %s", e.Name)
-			}
-			seen[e.Name] = true
-			all = append(all, e)
-		}
-		if s.cur != nil {
-			s.cur.RecvIndexFrames++
-			s.cur.RecvEntries += len(msg.Entries)
-		}
-		if !msg.More {
-			lastMore = false
-			break
-		}
-		body, err = s.readExpected(wire.MsgSyncIndexUpdate)
-		if err != nil {
-			return fmt.Errorf("增量分片接收: %w", err)
-		}
-	}
-	if err := idx.applyUpdate(expIndexID, expBase, expSeqTo, all); err != nil {
-		return s.fail(fid, "apply_failed", "%v", err)
-	}
-	if s.cur != nil {
-		s.cur.ModeRecv = "update"
-	}
-	iid, seq, _ := idx.state()
-	if err := s.writeMsg(wire.MsgSyncConfig, SyncConfig{FolderID: fid, IndexID: iid, MaxSeq: seq}); err != nil {
-		return fmt.Errorf("同步确认发送: %w", err)
-	}
-	return nil
+	return expIndexID, expSeqTo, all, nil
 }
