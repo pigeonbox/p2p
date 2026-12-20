@@ -6,6 +6,7 @@ package main
 
 import (
 	"archive/zip"
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"embed"
@@ -57,6 +58,11 @@ type Server struct {
 	// P5 目录同步面板：后台单飞同步任务状态（sync.go）。
 	syncMu      sync.Mutex
 	syncRunning bool
+
+	// 后台同步计划守护（sync.go）：daemon 模式按 plans.json 周期/watch 运行。
+	daemonMu      sync.Mutex
+	daemonCancel  context.CancelFunc
+	daemonRunning bool
 }
 
 const (
@@ -460,6 +466,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /api/sync/plan/add", s.guard(s.handleSyncPlanAdd))
 	mux.HandleFunc("POST /api/sync/plan/remove", s.guard(s.handleSyncPlanRemove))
 	mux.HandleFunc("POST /api/sync/run", s.guard(s.handleSyncRun))
+	mux.HandleFunc("POST /api/sync/daemon", s.guard(s.handleSyncDaemon))
 	mux.HandleFunc("POST /api/devices/revoke", s.guard(s.handleDevicesRevoke))
 	mux.HandleFunc("POST /api/devices/remove", s.guard(s.handleDevicesRemove))
 	mux.HandleFunc("POST /api/presence", s.guard(s.handlePresence))

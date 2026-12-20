@@ -2,6 +2,8 @@ package client
 
 import (
 	"bytes"
+	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -9,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/pigeonbox/p2p/internal/wire"
 )
 
 func syncTestBytes(n int, seed byte) []byte {
@@ -351,5 +355,129 @@ func TestSyncBlockMissingServerFile(t *testing.T) {
 	msg := errA.Error() + " | " + errB.Error()
 	if !strings.Contains(msg, "file_missing") {
 		t.Fatalf("错误应含 file_missing: %s", msg)
+	}
+}
+
+// TestSyncBlockCompression 双方 hello 均声明 block_compress 时可压缩块走 zstd：
+// 落盘内容一致、统计线上字节小于逻辑字节、双方协商标记为 true。
+func TestSyncBlockCompression(t *testing.T) {
+	dir := t.TempDir()
+	rootA, rootB := filepath.Join(dir, "root-a"), filepath.Join(dir, "root-b")
+	for _, r := range []string{rootA, rootB} {
+		if err := os.MkdirAll(r, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	content := bytes.Repeat([]byte("0123456789abcdef"), 4096) // 64KiB 高可压缩
+	idxA := buildSyncTestIndex(t, filepath.Join(dir, "a", "devices.json"), testSyncFolderID, rootA, map[string][]byte{"doc.log": content}, 4096)
+	idxB := openTestIndex(t, filepath.Join(dir, "b", "devices.json"), testSyncFolderID)
+	resA, resB, errA, errB := runSyncFilePair(t, testSyncFolderID, idxA, idxB, rootA, rootB)
+	if errA != nil || errB != nil {
+		t.Fatalf("压缩同步失败: a=%v b=%v", errA, errB)
+	}
+	if !resA.Index.PeerBlockCompress || !resB.Index.PeerBlockCompress {
+		t.Fatalf("双方应协商启用块压缩: a=%v b=%v", resA.Index.PeerBlockCompress, resB.Index.PeerBlockCompress)
+	}
+	got, err := os.ReadFile(filepath.Join(rootB, "doc.log"))
+	if err != nil || !bytes.Equal(got, content) {
+		t.Fatalf("压缩同步落盘不符: err=%v len=%d", err, len(got))
+	}
+	a, b := resA.Folders[0], resB.Folders[0]
+	if a.BytesServed != int64(len(content)) || b.BytesReceived != int64(len(content)) {
+		t.Fatalf("逻辑字节统计异常: served=%d recv=%d want=%d", a.BytesServed, b.BytesReceived, len(content))
+	}
+	if a.WireBytesServed <= 0 || a.WireBytesServed >= a.BytesServed {
+		t.Fatalf("提供侧线上字节应小于逻辑字节: wire=%d raw=%d", a.WireBytesServed, a.BytesServed)
+	}
+	if b.WireBytesReceived != a.WireBytesServed {
+		t.Fatalf("双端线上字节应一致: served=%d recv=%d", a.WireBytesServed, b.WireBytesReceived)
+	}
+}
+
+// TestSyncBlockCompressionFallback 未协商/旧端仍走原始帧；未协商却收到压缩帧可读拒绝。
+func TestSyncBlockCompressionFallback(t *testing.T) {
+	dir := t.TempDir()
+	rootA := filepath.Join(dir, "root-a")
+	if err := os.MkdirAll(rootA, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	content := bytes.Repeat([]byte("abcdefgh"), 2048)
+	idxA := buildSyncTestIndex(t, filepath.Join(dir, "a", "devices.json"), testSyncFolderID, rootA, map[string][]byte{"raw.log": content}, 4096)
+	entry, ok := idxA.Get("raw.log")
+	if !ok || len(entry.Blocks) == 0 {
+		t.Fatalf("测试索引缺块表: %+v", entry)
+	}
+	blk := entry.Blocks[0]
+	drive := func(serveCompress bool) ([]byte, *SyncFolderTransferStats, error) {
+		key := [32]byte{90}
+		snd, rcv := pipeXport(t, key)
+		stats := &SyncFolderTransferStats{FolderID: testSyncFolderID}
+		done := make(chan error, 1)
+		go func() {
+			typ, body, err := snd.ctrl.ReadMsgWithDeadline(ctrlWaitBudget)
+			if err != nil {
+				done <- err
+				return
+			}
+			if typ != wire.MsgSyncRequest {
+				done <- fmt.Errorf("unexpected type %d", typ)
+				return
+			}
+			var req SyncBlockRequest
+			if err := json.Unmarshal(body, &req); err != nil {
+				done <- err
+				return
+			}
+			done <- serveOneBlock(snd.ctrl, testSyncFolderID, idxA, rootA, req, nil, stats, serveCompress)
+		}()
+		data, err := requestBlockFromPeer(rcv.ctrl, testSyncFolderID, "raw.log", blk, true, stats)
+		if serveCompress && err != nil {
+			// 客户端在未协商时拒绝读取压缩负载：关闭管道释放服务侧写协程。
+			snd.cleanup()
+			rcv.cleanup()
+		}
+		select {
+		case serr := <-done:
+			if serr != nil && err == nil {
+				err = serr
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("块交换协程超时")
+		}
+		return data, stats, err
+	}
+	// 服务端不压缩（旧端）→ 客户端按原始帧接收，统计线上字节==逻辑字节。
+	data, stats, err := drive(false)
+	if err != nil || !bytes.Equal(data, content[blk.Offset:blk.Offset+blk.Size]) {
+		t.Fatalf("原始帧回退失败: err=%v len=%d", err, len(data))
+	}
+	if stats.WireBytesServed != blk.Size {
+		t.Fatalf("原始帧线上字节应等于块大小: %d != %d", stats.WireBytesServed, blk.Size)
+	}
+	// 服务端压缩但客户端未协商（用 compress=false 直接请求）→ 可读拒绝。
+	key := [32]byte{91}
+	snd, rcv := pipeXport(t, key)
+	stats2 := &SyncFolderTransferStats{FolderID: testSyncFolderID}
+	done := make(chan struct{})
+	go func() {
+		typ, body, err := snd.ctrl.ReadMsgWithDeadline(ctrlWaitBudget)
+		if err == nil && typ == wire.MsgSyncRequest {
+			var req SyncBlockRequest
+			if json.Unmarshal(body, &req) == nil {
+				_ = serveOneBlock(snd.ctrl, testSyncFolderID, idxA, rootA, req, nil, stats2, true)
+			}
+		}
+		close(done)
+	}()
+	_, err = requestBlockFromPeer(rcv.ctrl, testSyncFolderID, "raw.log", blk, false, stats2)
+	if err == nil || !strings.Contains(err.Error(), "未协商") {
+		t.Fatalf("未协商压缩响应应拒绝: %v", err)
+	}
+	snd.cleanup()
+	rcv.cleanup()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("拒绝压缩后服务协程未退出")
 	}
 }

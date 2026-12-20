@@ -56,7 +56,7 @@ p2pc doctor --json          # 只读环境自检：{"ok":bool,"checks":[{name,st
 | `sync_scan` | `cycle`,`folder_id`,`root`,`added`,`updated`,`deleted`,`unchanged` | `sync-folder` 本地扫描更新索引结果（同步前，每周期一条） |
 | `sync_error` | `folder_id`,`cycle`,`code`,`msg`,`hint?` | 周期同步单周期可恢复失败（不终止循环，等待下一周期） |
 | `sync_stopped` | `folder_id`,`cycles` | 周期同步/计划收到 SIGINT/SIGTERM 优雅停止（退出码 0） |
-| `done` | `kind` +（`recv`: `files`,`paths[]`; `sync-folder`: `cycle`,`folder_id`,`root`,`peer_node_id`,`peer_short_id`,`files_updated`,`files_skipped`,`blocks_requested`,`blocks_received`,`bytes_received`,`blocks_served`,`bytes_served`,`conflicts`） | 会话成功结束（`sync-folder` 每周期一条；`conflicts`=本轮并发冲突副本数） |
+| `done` | `kind` +（`recv`: `files`,`paths[]`; `sync-folder`: `cycle`,`folder_id`,`root`,`peer_node_id`,`peer_short_id`,`files_updated`,`files_skipped`,`blocks_requested`,`blocks_received`,`bytes_received`,`wire_bytes_received`,`blocks_served`,`bytes_served`,`wire_bytes_served`,`conflicts`） | 会话成功结束（`sync-folder` 每周期一条；`conflicts`=本轮并发冲突副本数；`wire_bytes_*`=块帧线上字节，启用 zstd 压缩时小于逻辑 `bytes_*`） |
 | `error` | `code`,`msg`,`hint?` +（`recv` 部分失败: `files`） | 运行时失败；`code` 为稳定错误码（见 §3） |
 
 ### 2.2 error 事件的稳定错误码（`error.code`）
@@ -184,6 +184,12 @@ p2pc sync-folder --peer <短ID|node_id> --folder-id <32位hex> --root ~/Sync/项
 - 链路：设备表 `link_key` + 排序 `node_id` 经 HKDF 派生 rendezvous code → 公告/解析 → PAKE →
   候选交换/打洞/中继 → P2 **sv2 版本向量合并**（双方交换完整索引快照后对称合并：异 index_id 也可合并、
   并发修改确定性 winner + 冲突副本条目、删除墓碑传播并删除本地旧文件）+ P3 块交换（只拉缺失/损坏块、`.sync-part` 续传）；
+- 块压缩：双方 `SyncHello` 均声明 `block_compress` 时提供方对压缩收益为正的块发 zstd 帧（响应头
+  `compressed`/`wire_size`，`size`/`sha256` 仍描述原始块）；旧端不声明自动原始帧回退；拉取端 16MiB
+  解压上限 + 解码长度 + sha256 复验；
+- 本地排除：根目录 `.p2pignore`（gitignore-lite）每行一个 `path.Match` glob——无 `/` 按 basename 任意深度、
+  含 `/` 或前导 `/` 按根相对路径、尾随 `/` 仅匹配目录并整棵跳过、`#` 注释；`.p2pignore` 自身不同步；
+  符号链接/超大/非法 glob fail-closed；被新忽略的既有共享文件下次扫描转墓碑（不再共享/删除传播）；
 - 并发修改冲突：loser 侧在应用索引前把原文件物化为 `<name>.sync-conflict-<loser_prefix>-<count>`
   并通过块交换补齐双端 winner 与冲突副本内容；`done.conflicts` 报告本轮冲突副本数；同版本向量内容不一致
   显式报错不静默择一；
@@ -215,7 +221,10 @@ p2pc sync-plan run --registry http://127.0.0.1:12346 --json
   对端设备表 trusted+link_key、根目录可用、索引可打开，任一失败即 fail-closed；
 - `--watch` 使用 `fsnotify`（依赖图中既有模块，转直接依赖）递归监听并自动补新子目录，忽略 `.sync-part`；
   文件变更经 300ms 防抖触发下一轮；即使监听失败/漏事件，interval 全周期扫描仍兜底；
-- 单周期失败（对端暂离/撤销/网络抖动）继续等待下一周期；撤销后持续 `sync_error` 直到恢复信任或停止。
+- 单周期失败（对端暂离/撤销/网络抖动）继续等待下一周期；撤销后持续 `sync_error` 直到恢复信任或停止；
+- p2pc-web「目录同步」页可开启「后台自动同步」（配置 `sync_daemon:true` 或 `POST /api/sync/daemon {"enabled":true|false}`，
+  `GET /api/sync` 返回 `daemon_enabled`/`daemon_running`），由页面进程运行同一套计划循环；计划增删热重载、
+  停止时 SSE 推 `sync_stopped`；与 `p2pc sync-plan run` 建议二选一。
 
 ### 3.8 环境自检与代理
 
@@ -224,7 +233,10 @@ p2pc doctor --registry http://r:12346 --json
 PB_P2P_PROXY=socks5://127.0.0.1:1080 p2pc send 报告.pdf --json
 ```
 
-- `doctor` 逐项 `key` → `registry` → `reflector` → `relay` →（双失效时）`crossnet`；
+- `doctor` 逐项 `key` → `registry` → `reflector` → `relay` →（双失效时）`crossnet`，随后本地只读状态
+  `devices`（设备表损坏/高版本 fail，报告可信/已撤销计数）→ `audit`（`audit.log` 哈希链校验，篡改/断链 fail，
+  报告 `checked`/`legacy`）→ `sync`（`sync/plans.json` 各计划索引损坏 fail，报告条目/冲突副本计数）；
+  未初始化的设备表/审计/同步索引视为 OK（不误报阻断）；
 - `PB_P2P_PROXY` 覆盖注册中心 HTTP/WS 与中继/探测 TCP；UDP 打洞与本地发现仍直连（失败回落经代理的中继）；
 - 常见 `PB_P2P_*` 环境变量完整清单见 `p2pc capabilities --json` 的 `env[]` 与 README 配置表。
 
@@ -245,8 +257,8 @@ PB_P2P_PROXY=socks5://127.0.0.1:1080 p2pc send 报告.pdf --json
 
 ## 5. 未来/边界
 
-- 同步引擎已提供 `p2pc sync-folder`（一次性/`--interval` 周期）、`p2pc sync-plan`（持久计划/多目录/
-  `--watch` fsnotify 触发）与 p2pc-web「目录同步」面板（计划管理/索引摘要/立即同步/SSE 同步事件）；
+- 同步引擎已提供 `p2pc sync-folder`（一次性/`--interval` 周期、`.p2pignore`、块 zstd 压缩）、`p2pc sync-plan`（持久计划/多目录/
+  `--watch` fsnotify 触发）与 p2pc-web「目录同步」面板（计划管理/索引摘要/立即同步/后台自动同步 `sync_daemon`/SSE 同步事件）；
   sv2 版本向量合并 + 冲突副本/墓碑物化已接入 P2/P3；内部安全评审底稿见
   `docs/SECURITY-REVIEW-2026-12-20.md`、兼容矩阵 `docs/COMPAT-MATRIX.md`、随包编排 `docs/V6-FLEET-ROLLOUT.md`；
   **仍待外部安全评审签核与列车实际发车（owner 拍板）**。

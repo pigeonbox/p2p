@@ -153,6 +153,12 @@ func runServer(o *options) error {
 		}
 	}
 	defer s.presence.Stop()
+	if s.cfg.get().SyncDaemon {
+		if err := s.startSyncDaemon(); err != nil {
+			logf("⚠ 后台同步守护启动失败（保持关闭，可在「目录同步」页重试）: %v", err)
+		}
+	}
+	defer s.stopSyncDaemon()
 	if err := os.MkdirAll(s.outDir, 0o755); err != nil {
 		logf("⚠ 接收目录不可创建 %s: %v（传输时会再报错）", s.outDir, err)
 	}
@@ -175,6 +181,7 @@ func runServer(o *options) error {
 		signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
 		<-sig
 		s.mgr.Cancel()
+		s.stopSyncDaemon()
 		_ = httpSrv.Close()
 	})
 	if err := httpSrv.Serve(lw); err != nil && !errors.Is(err, http.ErrServerClosed) {

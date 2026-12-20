@@ -151,13 +151,20 @@ make smoke                          # 冒烟:注册/公告/解析/信令/直传�
 | **安全评审底稿 + COMPAT-MATRIX + v6 随包编排** | `docs/SECURITY-REVIEW-2026-12-20.md`（§6/§7 逐项证据 + F1–F8；F1 物化 TOCTOU 指纹复核 / F2 合并条目上限 / F3 同步审计事件已修）、`docs/COMPAT-MATRIX.md`（wire v6/sync sv2/注册中心/状态文件/发布资产格点）、`docs/V6-FLEET-ROLLOUT.md`（soak、列车 `SET="p2pc_ref=…"`、验收与回滚边界；外部签核/发车仍待 owner） | ✅ v0.38.0 |
 | **评审残留加固（F4/F5/F6）** | 本地跨进程文件锁（`syncPeer` 同对端会话互斥 + `audit.log` 追加锁，O_EXCL/心跳/陈旧回收）；SSE 回放窗口 256 帧 + 1MiB 字节上限；`docs/SECURITY-REVIEW-2026-12-20.md` F4/F5/F6 状态更新 | ✅ v0.39.0 |
 | **同步无变化快速路径（digest fast-path）** | `FolderIndex.Digest()`（folder/index/seq/entries SHA-256）+ `SyncHello.folder_digests` 可选字段（sv2 内兼容旧端回退完整交换）；摘要一致跳过索引快照/合并（noop/0 帧），P3 块修复照常执行；无变化周期不再重传全量索引 | ✅ v0.40.0 |
+| **同步自检深化（doctor 本地状态）** | `p2pc doctor` 新增 `devices`（设备表损坏/高版本 fail、可信/已撤销计数）、`audit`（`audit.log` 哈希链校验，篡改/断链 fail，缺省/空 OK）、`sync`（`plans.json` 与各 folder 索引损坏 fail、条目/冲突副本计数）只读检查；缺省未初始化状态 OK 不误报阻断 | ✅ v0.41.0 |
+| **p2pc-web 后台同步守护** | 配置 `sync_daemon: true` 或页面勾选「后台自动同步」/`POST /api/sync/daemon {"enabled":bool}` 持久化开关：p2pc-web 进程按 `plans.json` 每计划独立周期循环（同对端串行）、支持 `watch` 提前触发、SSE 推 `sync_scan`/`sync_done`/`sync_error`/`sync_stopped`；计划增删热重载；关闭/信号优雅停止 | ✅ v0.41.0 |
+| **同步模糊/性质测试** | 新增 5 组 fuzz 种子与性质测试：`FuzzValidateSyncEntryName`、`FuzzParseSyncConfig`、`FuzzMergeSyncFolderSymmetric`（两两合并对称性/冲突计数/本地副本计划不丢）、`FuzzAuditVerifyArbitrary`、`FuzzFolderDigestStable`；普通 `go test` 跑种子，CI/本地可 `-fuzz` 扩展 | ✅ v0.41.0 |
+| **同步块 zstd 压缩（协商可选）** | `SyncHello.block_compress` 双方声明后，提供方对压缩收益为正的块发送 zstd 帧（`SyncBlockResponse.Compressed/WireSize`，`Size/SHA256` 仍描述原始块）；旧端不声明则自动原始帧回退；拉取端 16MiB 解压上限 + 长度/sha256 复验；CLI/web `done`/`sync_done` 增 `wire_bytes_received`/`wire_bytes_served` | ✅ v0.41.0 |
+| **`.p2pignore` 本地排除** | 同步根目录 `.p2pignore`（gitignore-lite：每行 glob，无 `/` 按 basename 任意深度、含 `/` 或前导 `/` 按根相对路径、尾随 `/` 仅目录并整棵剪枝、`#` 注释；`.p2pignore` 自身不同步；符号链接/超大/非法 glob fail-closed）；被新忽略的既有共享文件下次扫描转墓碑 | ✅ v0.41.0 |
 | **投递到柜（PigeonBox 桥）** | p2pc-web 接收完成后经 Box 公开 API（`/share/file/` + X-API-Key）转存为快递柜分享换取 6 位取件码；配置文件柜地址+API Key 即用，Box 侧零改动（Wave A1，见 docs/PRODUCT.md） | ✅ v0.8.0 |
 
 **豁免四 R1 体验小包（2026-12-16 拍板）**：p2pc-web 二维码（口令/配对码/浏览器直下链接，前端本地生成）；p2pc-web LAN 轻接入（`--addr` 非回环 + 手机扫码一次性登录）；p2pc CLI `--exclude`/`--exclude-file`、`--stdin`/`--name`、`--rename`/`--overwrite`、`--stdout`（仅单文件）；详见 [docs/PRODUCT.md](./docs/PRODUCT.md)。以上均不改 wire。
 
 **Layer B P1 呈现面 R2（2026-12-18）**：p2pc-web「我的设备」页（设备表可信/已撤销状态、撤销/移除、最近审计）；发送/接收勾选「传输成功后信任此设备」完成双方持久信任（PAKE 会话密钥 HKDF 派生链路密钥）；勾选后二维码携带设备配对 payload（口令 + 本机短 ID，对方粘贴/扫码进「我要接收」自动识别并勾选信任）；opt-in 近场发现（默认关，局域网 presence 广播/监听独立 UDP 41028，零口令/码材料、不自动连接）。详见 docs/LAYERB-P1-TRUST-PRESTUDY.md 实现注记；不改 wire。
 
-**Layer B P5 网页同步面板（2026-12-20）**：p2pc-web 新增「目录同步」页——展示/新增/移除持久同步计划（`sync/plans.json`，对端须已 trust、根目录须已存在普通目录）、计划索引摘要（条目/墓碑/冲突副本/seq）、一键「立即同步」（单计划或全部）与同步事件日志；同步结果经既有 SSE 事件流推送 `sync_scan`/`sync_done`/`sync_error`（含 folder_id/peer_short_id/字节/冲突计数，复用 sv2 版本向量合并与冲突副本物化）；长期周期同步仍由 `p2pc sync-plan run` 承载。
+**Layer B P5 网页同步面板（2026-12-20）**：p2pc-web 新增「目录同步」页——展示/新增/移除持久同步计划（`sync/plans.json`，对端须已 trust、根目录须已存在普通目录）、计划索引摘要（条目/墓碑/冲突副本/seq）、一键「立即同步」（单计划或全部）与同步事件日志；同步结果经既有 SSE 事件流推送 `sync_scan`/`sync_done`/`sync_error`（含 folder_id/peer_short_id/字节/冲突计数，复用 sv2 版本向量合并与冲突副本物化）；长期周期同步可由网页勾选「后台自动同步」（配置 `sync_daemon: true` / `POST /api/sync/daemon`）在 p2pc-web 进程内运行，或由 `p2pc sync-plan run` 承载（同一计划请二选一；跨进程同对端文件锁会串行并可能报错重试）。
+
+**自检/同步加固与体验（2026-12-21，v0.41.0）**：`p2pc doctor` 增本地 `devices`/`audit`/`sync` 只读校验；p2pc-web 后台同步守护（开关持久化 + 计划增删热重载 + SSE `sync_stopped`）；同步块 zstd 压缩（双方 hello 协商，旧端自动回退原始帧，线上字节透出 CLI/网页事件）；`.p2pignore` 本地排除规则（gitignore-lite，`.p2pignore` 自身不共享）；5 组同步/审计 fuzz 种子与性质测试。
 
 非目标：内容 DHT 去中心化、离线传输、文件中转存储。
 
