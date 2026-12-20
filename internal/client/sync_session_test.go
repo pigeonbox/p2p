@@ -1,0 +1,229 @@
+package client
+
+import (
+	"bytes"
+	"crypto/rand"
+	"errors"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestDeriveSyncRendezvousCode(t *testing.T) {
+	idA, idB := testSyncNodeID('a'), testSyncNodeID('b')
+	key1 := bytes.Repeat([]byte{1}, 32)
+	key2 := bytes.Repeat([]byte{2}, 32)
+
+	c1, err := DeriveSyncRendezvousCode(key1, idA, idB)
+	if err != nil {
+		t.Fatalf("派生失败: %v", err)
+	}
+	if len(c1) != 64 {
+		t.Fatalf("口令长度应为 64 hex, got %d", len(c1))
+	}
+	c2, err := DeriveSyncRendezvousCode(key1, idB, idA)
+	if err != nil || c2 != c1 {
+		t.Fatalf("口令应双方对称: c1=%q c2=%q err=%v", c1, c2, err)
+	}
+	if c3, _ := DeriveSyncRendezvousCode(key2, idA, idB); c3 == c1 {
+		t.Fatal("不同 link key 应派生不同口令")
+	}
+	if c4, _ := DeriveSyncRendezvousCode(key1, idA, testSyncNodeID('c')); c4 == c1 {
+		t.Fatal("不同对端应派生不同口令")
+	}
+	if _, err := DeriveSyncRendezvousCode(key1[:31], idA, idB); err == nil {
+		t.Fatal("非 32B 链路密钥应拒")
+	}
+	if _, err := DeriveSyncRendezvousCode(key1, "bad", idB); err == nil {
+		t.Fatal("非法 node_id 应拒")
+	}
+	if _, err := DeriveSyncRendezvousCode(key1, idA, idA); err == nil {
+		t.Fatal("自配对应拒")
+	}
+}
+
+func newTrustedSyncTestClient(t *testing.T, f *fixture, dir string) *Client {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	opt := testOpts(f, filepath.Base(dir))
+	opt.NodeKeyPath = filepath.Join(dir, "node.key")
+	opt.DevicesPath = filepath.Join(dir, "devices.json")
+	opt.DisablePunch = true
+	opt.DisableUpgrade = true
+	opt.BeaconDisabled = true
+	c, err := New(opt)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	return c
+}
+
+func trustSyncTestPeer(t *testing.T, devicesPath, peerID, name string, linkKey []byte) {
+	t.Helper()
+	st, err := OpenDeviceStore(devicesPath)
+	if err != nil {
+		t.Fatalf("打开设备表: %v", err)
+	}
+	if _, err := st.Trust(peerID, name, linkKey); err != nil {
+		t.Fatalf("写入信任: %v", err)
+	}
+}
+
+func TestSyncWithPeerTrustedEndToEnd(t *testing.T) {
+	f := newFixture(t, true)
+	dir := t.TempDir()
+	ca := newTrustedSyncTestClient(t, f, filepath.Join(dir, "a"))
+	cb := newTrustedSyncTestClient(t, f, filepath.Join(dir, "b"))
+	linkKey := make([]byte, 32)
+	if _, err := rand.Read(linkKey); err != nil {
+		t.Fatal(err)
+	}
+	trustSyncTestPeer(t, ca.opt.DevicesPath, cb.id.id, "设备B", linkKey)
+	trustSyncTestPeer(t, cb.opt.DevicesPath, ca.id.id, "设备A", linkKey)
+
+	rootA, rootB := filepath.Join(dir, "root-a"), filepath.Join(dir, "root-b")
+	for _, r := range []string{rootA, rootB} {
+		if err := os.MkdirAll(r, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	files := map[string][]byte{
+		"alpha.txt":    syncTestBytes(10000, 1),
+		"dir/beta.bin": syncTestBytes(32768, 2),
+		"empty.dat":    {},
+	}
+	for name, content := range files {
+		p := filepath.Join(rootA, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, content, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	prefixA, err := DevicePrefixFromNodeID(ca.id.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scanned, err := ScanFolder(rootA, SyncScanOptions{DevicePrefix: prefixA, BlockSize: 4096})
+	if err != nil {
+		t.Fatal(err)
+	}
+	idxA, err := OpenFolderIndex(ca.opt.DevicesPath, testSyncFolderID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if upd, err := idxA.UpdateFromScan(prefixA, scanned); err != nil || upd.Added != 3 {
+		t.Fatalf("UpdateFromScan: %+v err=%v", upd, err)
+	}
+	idxB, err := OpenFolderIndex(cb.opt.DevicesPath, testSyncFolderID)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	type syncOut struct {
+		res *SyncFileSessionResult
+		err error
+	}
+	chA, chB := make(chan syncOut, 1), make(chan syncOut, 1)
+	go func() {
+		res, err := ca.SyncWithPeer(cb.id.id, testSyncFolderID, idxA, rootA)
+		chA <- syncOut{res, err}
+	}()
+	go func() {
+		res, err := cb.SyncWithPeer(ca.id.id, testSyncFolderID, idxB, rootB)
+		chB <- syncOut{res, err}
+	}()
+	deadline := time.After(30 * time.Second)
+	var oa, ob syncOut
+	select {
+	case oa = <-chA:
+	case <-deadline:
+		t.Fatal("可信同步 A 侧 30s 未返回")
+	}
+	select {
+	case ob = <-chB:
+	case <-deadline:
+		t.Fatal("可信同步 B 侧 30s 未返回")
+	}
+	if oa.err != nil || ob.err != nil {
+		t.Fatalf("可信同步失败: A=%v B=%v", oa.err, ob.err)
+	}
+	if oa.res == nil || ob.res == nil || oa.res.Index == nil || ob.res.Index == nil {
+		t.Fatalf("结果缺失: A=%+v B=%+v", oa.res, ob.res)
+	}
+	if oa.res.Index.PeerNodeID != cb.id.id || ob.res.Index.PeerNodeID != ca.id.id {
+		t.Fatalf("对端身份记录异常: A=%s B=%s", oa.res.Index.PeerNodeID, ob.res.Index.PeerNodeID)
+	}
+	if !reflect.DeepEqual(idxA.Snapshot(), idxB.Snapshot()) || idxA.IndexID() != idxB.IndexID() {
+		t.Fatalf("索引未收敛:\nA=%+v\nB=%+v", idxA.Snapshot(), idxB.Snapshot())
+	}
+	for name, want := range files {
+		got, err := os.ReadFile(filepath.Join(rootB, filepath.FromSlash(name)))
+		if err != nil {
+			t.Fatalf("B 缺文件 %s: %v", name, err)
+		}
+		if !bytes.Equal(got, want) {
+			t.Fatalf("B 文件内容不符: %s (%d vs %d)", name, len(got), len(want))
+		}
+	}
+	total := int64(len(files["alpha.txt"]) + len(files["dir/beta.bin"]))
+	if len(ob.res.Folders) != 1 || len(oa.res.Folders) != 1 {
+		t.Fatalf("文件夹统计缺失: A=%+v B=%+v", oa.res.Folders, ob.res.Folders)
+	}
+	if ob.res.Folders[0].BytesReceived != total || oa.res.Folders[0].BytesServed != total {
+		t.Fatalf("传输字节统计异常: A served=%d B recv=%d want=%d",
+			oa.res.Folders[0].BytesServed, ob.res.Folders[0].BytesReceived, total)
+	}
+	if ob.res.Folders[0].FilesUpdated != 3 {
+		t.Fatalf("B FilesUpdated=%d want 3", ob.res.Folders[0].FilesUpdated)
+	}
+}
+
+func TestSyncWithPeerRejectsUntrustedAndRevoked(t *testing.T) {
+	f := newFixture(t, true)
+	dir := t.TempDir()
+	ca := newTrustedSyncTestClient(t, f, filepath.Join(dir, "a"))
+	cb := newTrustedSyncTestClient(t, f, filepath.Join(dir, "b"))
+	idxA, err := OpenFolderIndex(ca.opt.DevicesPath, testSyncFolderID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootA := filepath.Join(dir, "root-a")
+	if err := os.MkdirAll(rootA, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := ca.SyncWithPeer("bad", testSyncFolderID, idxA, rootA); err == nil {
+		t.Fatal("非法对端 node_id 应拒")
+	}
+	if _, err := ca.SyncWithPeer(ca.id.id, testSyncFolderID, idxA, rootA); err == nil {
+		t.Fatal("自配对应拒")
+	}
+	if _, err := ca.SyncWithPeer(cb.id.id, testSyncFolderID, nil, rootA); err == nil {
+		t.Fatal("空索引应拒")
+	}
+	_, err = ca.SyncWithPeer(cb.id.id, testSyncFolderID, idxA, rootA)
+	if err == nil || !strings.Contains(err.Error(), "未信任") {
+		t.Fatalf("未信任设备应明确拒绝, got %v", err)
+	}
+
+	linkKey := bytes.Repeat([]byte{7}, 32)
+	trustSyncTestPeer(t, ca.opt.DevicesPath, cb.id.id, "设备B", linkKey)
+	st, err := OpenDeviceStore(ca.opt.DevicesPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Revoke(cb.id.id, "lost"); err != nil {
+		t.Fatal(err)
+	}
+	_, err = ca.SyncWithPeer(cb.id.id, testSyncFolderID, idxA, rootA)
+	if !errors.Is(err, ErrDeviceRevoked) {
+		t.Fatalf("撤销设备应返回 ErrDeviceRevoked, got %v", err)
+	}
+}

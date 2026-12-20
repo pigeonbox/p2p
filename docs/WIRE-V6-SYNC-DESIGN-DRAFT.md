@@ -230,12 +230,21 @@
     幂等、修改/删除/复活版本递增与持久化；版本向量比较表；冲突矩阵（并发双方修改/离线交叉改/顺序支配/
     删除-修改交叉/并发删除/同版本一致/同版本冲突报错/冲突副本重名追加）；200 轮属性测试（合并对称、数据
     不丢、name 唯一排序、冲突名合法）。
-- **未完成**：CLI/daemon 同步接线、真实可信会话建立（P1 设备表/链路密钥 → 同步连接）、实际文件层冲突副本
+- **已完成（可信设备同步会话接线，2026-12-20）**：
+  - `internal/client/sync_session.go`：`DeriveSyncRendezvousCode(linkKey, selfNodeID, peerNodeID)`（32B link_key +
+    排序双方 node_id 经 HKDF 域分隔派生 64 hex 高熵 rendezvous code）；`Client.SyncWithPeer(peerID, folderID, idx, root)`
+    （设备表校验 trusted/link_key/撤销墓碑 → 同口令公告/解析 → registry 信道身份钉定 → 版本协商 → PAKE →
+    候选交换/打洞/中继承载 → 复用 `RunSyncFileSession` 完成索引交换 + 块交换；node_id 小者公告发起、大者
+    解析响应；`CheckPeer` 全程 fresh 撤销复查；未信任/缺 link_key/已撤销直接可读拒绝）。
+  - 测试 `internal/client/sync_session_test.go`：口令派生对称/域分隔/非法输入负对照；真实 fixture 端到端
+    （双客户端互 trust → P4 扫描索引 → 并发 `SyncWithPeer` → B 落盘/索引/块统计收敛）；未信任/已撤销/
+    非法参数拒绝。
+- **未完成**：CLI/daemon 同步接线、实际文件层冲突副本
   物化（把 loser 内容写成冲突副本文件并与 P3 拉块协同）、文件系统 watcher（需新依赖单独拍板）、直连 QUIC
   多流块级并行与吞吐压测、P4 版本向量接入 P2/P3 索引交换合并流程、P5 网页同步面板、§7 v6 车队随包编排
   （hub#559）、COMPAT-MATRIX v6 格点、安全评审 §6 逐项签核。
 - **已知边界**：文本目前仅走普通口令会话（`--pair --text` 暂不支持，配对接收链路已具备
   `postGateRecv` 文本分流但发送侧未接配对铸码）；P5 文本子命令/网页文本展示后置。P2 索引交换仍按
   `index_id`+seq 线性谱系运行（P4 合并引擎/版本向量字段已就绪，接入 P2/P3 同步流程与真实冲突文件物化
-  为下一步）；P2/P3/P4 引擎尚未接入真实可信会话建立（由后续 CLI/daemon 调用方用 P1 设备表/链路密钥
-  提供已认证连接与 CheckPeer）。
+  为下一步）；P2/P3/P4 引擎已可由 `Client.SyncWithPeer` 通过 P1 设备表/链路密钥建立可信会话；
+  CLI/daemon 的配置/调度入口与 `CheckPeer` 钩子接线仍待后续。

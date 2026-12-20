@@ -1,0 +1,213 @@
+package client
+
+// Layer B P4/P5 可信设备同步会话接线（wire v6 同步引擎 ↔ P1 设备表/链路密钥）。
+//
+// 信任来源仍是成功会话后的 --trust（DeriveDeviceLinkKey 落 devices.json）；
+// 后续重连不再人工传口令：双方用设备表中的 32B 链路密钥 + 排序后的双方
+// node_id 经 HKDF 派生同一高熵 rendezvous code（64 hex），registry 只看到
+// SHA-256(code) 公告，信道再走协商 + PAKE + 身份钉定。传输通道复用既有
+// 候选交换/打洞/中继/token 流程，通道上直接跑 RunSyncFileSession
+//（索引交换 P2 + 块交换 P3）。
+//
+// 角色确定性：node_id 字典序小者为发送/公告侧（与 RunSyncSession 的发起者
+// 一致），大者为接收/解析侧；双端并发调用 SyncWithPeer 即配对完成。
+
+import (
+	"encoding/hex"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/pigeonbox/p2p/internal/wire"
+)
+
+const syncRendezvousLabel = "sync-rendezvous/v1"
+
+// DeriveSyncRendezvousCode 从设备链路密钥派生可信同步 rendezvous code。
+// linkKey 须为 32B；双方 node_id 排序后参与 HKDF 标签（域分隔，防与
+// device-link/cand 等用途复用），返回 64 位小写 hex 口令。
+func DeriveSyncRendezvousCode(linkKey []byte, selfNodeID, peerNodeID string) (string, error) {
+	if len(linkKey) != 32 {
+		return "", fmt.Errorf("链路密钥须为 32 字节（got %d）", len(linkKey))
+	}
+	a, err := normalizeNodeID(selfNodeID)
+	if err != nil {
+		return "", fmt.Errorf("本机 node_id 非法: %w", err)
+	}
+	b, err := normalizeNodeID(peerNodeID)
+	if err != nil {
+		return "", fmt.Errorf("对端 node_id 非法: %w", err)
+	}
+	if a == b {
+		return "", fmt.Errorf("同步口令不能与自己配对")
+	}
+	if b < a {
+		a, b = b, a
+	}
+	k := wire.DeriveKey(linkKey, syncRendezvousLabel+":"+a+":"+b)
+	return hex.EncodeToString(k[:]), nil
+}
+
+// SyncWithPeer 与已信任设备跑一轮共享文件夹同步（索引交换 + 块交换）。
+//
+// 前置：双方设备表中对端为 trusted 且带 32B link_key（先经 --trust 建立），
+// 双方以同一 folderID/index 根目录并发调用本方法；node_id 小者负责公告与
+// 发起，大者解析并响应。返回本端结果（含索引交换统计与块拉取/提供统计）。
+func (c *Client) SyncWithPeer(peerID, folderID string, idx *FolderIndex, root string) (*SyncFileSessionResult, error) {
+	if c == nil || c.id == nil {
+		return nil, fmt.Errorf("客户端未初始化")
+	}
+	self, err := normalizeNodeID(c.id.id)
+	if err != nil {
+		return nil, fmt.Errorf("本机 node_id 非法: %w", err)
+	}
+	peer, err := normalizeNodeID(peerID)
+	if err != nil {
+		return nil, fmt.Errorf("对端 node_id 非法: %w", err)
+	}
+	if self == peer {
+		return nil, fmt.Errorf("同步会话不能与自己配对")
+	}
+	if idx == nil {
+		return nil, fmt.Errorf("同步索引为空")
+	}
+	fid, err := normalizeSyncFolderID(folderID)
+	if err != nil {
+		return nil, err
+	}
+	if idx.FolderID() != fid {
+		return nil, fmt.Errorf("folder %s 与索引 folder_id %s 不符", fid, idx.FolderID())
+	}
+	if strings.TrimSpace(root) == "" {
+		return nil, fmt.Errorf("folder %s 缺少本地根目录", fid)
+	}
+	devPath := c.opt.DevicesPath
+	if strings.TrimSpace(devPath) == "" {
+		devPath = ResolveDeviceStorePath(c.opt.NodeKeyPath)
+	}
+	st, err := OpenDeviceStore(devPath)
+	if err != nil {
+		return nil, fmt.Errorf("打开设备表: %w", err)
+	}
+	rec, ok := st.Get(peer)
+	if !ok {
+		return nil, fmt.Errorf("对端设备未信任: %s（需双方先完成配对并 --trust）", peer[:12])
+	}
+	if rec.State == DeviceStateRevoked {
+		return nil, fmt.Errorf("%w: %s", ErrDeviceRevoked, peer[:12])
+	}
+	if rec.State != DeviceStateTrusted || strings.TrimSpace(rec.LinkKey) == "" {
+		return nil, fmt.Errorf("对端缺少可信链路密钥: %s（请重新配对并 --trust）", peer[:12])
+	}
+	linkKey, err := hex.DecodeString(rec.LinkKey)
+	if err != nil || len(linkKey) != 32 {
+		return nil, fmt.Errorf("设备表链路密钥损坏: %s", peer[:12])
+	}
+	code, err := DeriveSyncRendezvousCode(linkKey, self, peer)
+	if err != nil {
+		return nil, err
+	}
+	checkPeer := func() error { return c.checkPeerRevoked(peer) }
+
+	if self < peer {
+		dereg, err := c.setupNodeAnnounce(code)
+		if err != nil {
+			return nil, fmt.Errorf("可信同步公告: %w", err)
+		}
+		defer dereg()
+		ch, err := joinChannel(c.log, c.opt.Registry, code, c.id, channelJoinWait)
+		if err != nil {
+			return nil, fmt.Errorf("可信同步信道: %w", err)
+		}
+		defer ch.close()
+		if ch.peerID != peer {
+			return nil, fmt.Errorf("身份核对失败: 信道对端 %s ≠ 预期可信设备 %s", ch.peerID, peer)
+		}
+		session, err := c.gateSend(ch, code)
+		if err != nil {
+			return nil, err
+		}
+		return c.runSyncOnChannel(ch, session, true, c.opt.Registry, self, peer, fid, idx, root, checkPeer)
+	}
+
+	var winner *registryAPI
+	for _, base := range c.registryChain(code) {
+		reg := newRegistryAPI(base)
+		id, rerr := c.resolveRetry(reg, code, 4*time.Second)
+		if rerr == nil {
+			if id != peer {
+				return nil, fmt.Errorf("身份核对失败: 公告节点 %s ≠ 预期可信设备 %s", id, peer)
+			}
+			winner = reg
+			break
+		}
+	}
+	if winner == nil {
+		return nil, fmt.Errorf("可信同步解析: 全部注册中心均未找到对端公告")
+	}
+	dereg := c.setupNode(winner)
+	defer dereg()
+	ch, err := joinChannel(c.log, winner.base, code, c.id, channelJoinWait)
+	if err != nil {
+		return nil, fmt.Errorf("可信同步信道: %w", err)
+	}
+	defer ch.close()
+	session, err := c.gateRecv(ch, code, peer)
+	if err != nil {
+		return nil, err
+	}
+	return c.runSyncOnChannel(ch, session, false, winner.base, self, peer, fid, idx, root, checkPeer)
+}
+
+// runSyncOnChannel 在已过 PAKE 门的信道上建传输通道并跑一轮索引+块交换。
+func (c *Client) runSyncOnChannel(ch *channel, session []byte, isSender bool, regBase, self, peer, fid string, idx *FolderIndex, root string, checkPeer func() error) (*SyncFileSessionResult, error) {
+	cert, ownFP, err := sessionCert()
+	if err != nil {
+		return nil, fmt.Errorf("会话证书: %w", err)
+	}
+	sock4, sock6, mapped, releaseSockets := c.punchSockets()
+	closeSocks := func() {
+		if sock4 != nil {
+			_ = sock4.Close()
+		}
+		if sock6 != nil {
+			_ = sock6.Close()
+		}
+	}
+	own := c.buildCandidates(sock4, sock6, mapped)
+	own.CertFP = ownFP
+	peerCand, err := exchangeCandidates(ch, wire.DeriveKey(session, "cand"), own)
+	if err != nil {
+		closeSocks()
+		releaseSockets()
+		return nil, err
+	}
+	c.debugCandidates(own, peerCand)
+
+	sw := &xswap{}
+	x, via, err := c.establish(sw, sock4, sock6, mapped, session, cert, peerCand, isSender, ch, regBase)
+	if err != nil {
+		closeSocks()
+		releaseSockets()
+		return nil, err
+	}
+	sw.store(x)
+	defer func() {
+		sw.finish(isSender)
+		releaseSockets()
+	}()
+	c.log.Info("传输通道建立", "via", via)
+
+	res, err := RunSyncFileSession(x.ctrl, SyncSessionOptions{
+		NodeID:     self,
+		PeerNodeID: peer,
+		Client:     "p2pc-sync/1",
+		Folders:    map[string]*FolderIndex{fid: idx},
+		CheckPeer:  checkPeer,
+	}, map[string]string{fid: root})
+	if err != nil {
+		return res, fmt.Errorf("可信同步会话: %w", err)
+	}
+	c.log.Info("可信同步完成", "peer", peer[:12], "folder", fid, "via", via)
+	return res, nil
+}
