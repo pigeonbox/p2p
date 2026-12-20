@@ -59,20 +59,50 @@ func runSyncFolderLoop(ctx context.Context, interval time.Duration, cycle func(i
 	}
 }
 
-func emitSyncCycleError(cycle int, err error) {
+func emitSyncCycleError(folderID string, cycle int, err error) {
 	cls := classifyError(err)
 	if jsonOut {
 		fields := map[string]any{"cycle": cycle, "code": cls.Code, "msg": err.Error()}
+		if folderID != "" {
+			fields["folder_id"] = folderID
+		}
 		if cls.Hint != "" {
 			fields["hint"] = cls.Hint
 		}
 		emitEvent("sync_error", fields)
 		return
 	}
-	fmt.Fprintf(os.Stderr, "✗ [周期 %d] 同步失败: %v\n", cycle, err)
+	prefix := ""
+	if folderID != "" {
+		prefix = "[" + folderID[:8] + "] "
+	}
+	fmt.Fprintf(os.Stderr, "✗ %s[周期 %d] 同步失败: %v\n", prefix, cycle, err)
 	if cls.Hint != "" {
 		fmt.Fprintf(os.Stderr, "  提示: %s\n", cls.Hint)
 	}
+}
+
+// prepareSyncRoot 校验/创建同步根目录（拒绝符号链接/非目录），返回绝对路径。
+func prepareSyncRoot(raw string) (string, error) {
+	absRoot, err := filepath.Abs(raw)
+	if err != nil {
+		return "", fmt.Errorf("根目录解析: %w", err)
+	}
+	if fi, lerr := os.Lstat(absRoot); lerr == nil {
+		if fi.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("拒绝符号链接根目录: %s", absRoot)
+		}
+		if !fi.IsDir() {
+			return "", fmt.Errorf("同步根不是目录: %s", absRoot)
+		}
+	} else if os.IsNotExist(lerr) {
+		if mkerr := os.MkdirAll(absRoot, 0o755); mkerr != nil {
+			return "", fmt.Errorf("创建同步根目录: %w", mkerr)
+		}
+	} else {
+		return "", lerr
+	}
+	return absRoot, nil
 }
 
 func syncFolderCmd(args []string) {
@@ -116,23 +146,9 @@ func syncFolderCmd(args []string) {
 		failJSON(fmt.Errorf("对端设备未信任: %s（%s…）需双方先完成配对并 --trust", client.ShortNodeID(rec.NodeID), rec.NodeID[:12]))
 	}
 
-	absRoot, err := filepath.Abs(*root)
+	absRoot, err := prepareSyncRoot(*root)
 	if err != nil {
-		failJSON(fmt.Errorf("根目录解析: %w", err))
-	}
-	if fi, lerr := os.Lstat(absRoot); lerr == nil {
-		if fi.Mode()&os.ModeSymlink != 0 {
-			failJSON(fmt.Errorf("拒绝符号链接根目录: %s", absRoot))
-		}
-		if !fi.IsDir() {
-			failJSON(fmt.Errorf("同步根不是目录: %s", absRoot))
-		}
-	} else if os.IsNotExist(lerr) {
-		if mkerr := os.MkdirAll(absRoot, 0o755); mkerr != nil {
-			failJSON(fmt.Errorf("创建同步根目录: %w", mkerr))
-		}
-	} else {
-		failJSON(lerr)
+		failJSON(err)
 	}
 
 	c, err := client.New(*opt)
@@ -210,7 +226,7 @@ func syncFolderCmd(args []string) {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	runSyncFolderLoop(ctx, *interval, runCycle,
-		func(cycle int, err error) { emitSyncCycleError(cycle, err) },
+		func(cycle int, err error) { emitSyncCycleError(fid, cycle, err) },
 		func(cycles int) {
 			if jsonOut {
 				emitEvent("sync_stopped", map[string]any{"folder_id": fid, "cycles": cycles})

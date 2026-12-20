@@ -65,6 +65,9 @@ p2pc devices remove <短ID|node_id前缀>                  # 显式移除墓碑�
 p2pc sync --registry http://home.enjoye.top:56788 --heartbeat 30s  # 守护：租约续租+设备表心跳+断网退避重连
 p2pc sync-folder --peer <短ID> --folder-id <32hex> --root DIR    # 已信任设备间一次性目录同步（双方同时运行）
 p2pc sync-folder ... --interval 30s                              # 周期同步（扫描→同步循环，SIGINT/SIGTERM 优雅停止）
+p2pc sync-plan add --peer <短ID> --folder-id <32hex> --root DIR --interval 30s --watch  # 持久计划（多目录）
+p2pc sync-plan run --registry http://r:12346                     # 运行全部持久计划（同对端串行/异对端并行）
+p2pc sync-plan list --json                                       # 查看计划（sync/plans.json）
 
 # 文本/剪贴板小消息（wire v6；≤64KiB UTF-8；对端须 v6 同版）
 p2pc send --text "会议改到 15:00" --name "备注" --registry http://home.enjoye.top:56788
@@ -82,7 +85,7 @@ p2pc doctor --json                     # 环境自检 {"ok":bool,"checks":[...]}
 
 **人类与 AI 使用流程（2026-12-19 易用性优化）**：
 - 人类：缺省全人读文案 + 交互接受门；错误在 stderr 追加 `提示:` 可操作建议；PAKE 后立即显示「对端身份已核对（短 ID）」，非 TTY 交互门有明确提示；`p2pc doctor` 自检、`devices list` 带本机短 ID、`devices audit` 看审计、`send --text` 发文本、`recv` 控制字符转义展示且绝不自动写剪贴板。
-- AI/脚本：`p2pc capabilities --json` / `version --json` / `doctor --json` 三步发现；`send/recv --json` 输出 NDJSON 事件（`code`/`pair_code`/`pair_request`/`peer`/`progress`/`trust`/`text`/`done`/`error`），`sync --json` 输出 `daemon_*` 生命周期事件，`sync-folder --json` 输出 `sync_scan`/`peer`/`done`（周期模式另有 `sync_error`/`sync_stopped`）；`error` 事件带稳定 `code` + `hint`（未知错误 `command_failed`）；退出码统一 `0/1/2`；口令走 `PB_P2P_CODE` env（`p2pc recv -`）不进 argv。完整契约、错误码表与配方见 [docs/AI-USAGE.md](./docs/AI-USAGE.md)。
+- AI/脚本：`p2pc capabilities --json` / `version --json` / `doctor --json` 三步发现；`send/recv --json` 输出 NDJSON 事件（`code`/`pair_code`/`pair_request`/`peer`/`progress`/`trust`/`text`/`done`/`error`），`sync --json` 输出 `daemon_*` 生命周期事件，`sync-folder --json` 输出 `sync_scan`/`peer`/`done`（周期模式另有 `sync_error`/`sync_stopped`），`sync-plan run --json` 复用同套事件并带 `folder_id`/`cycle`；`error` 事件带稳定 `code` + `hint`（未知错误 `command_failed`）；退出码统一 `0/1/2`；口令走 `PB_P2P_CODE` env（`p2pc recv -`）不进 argv。完整契约、错误码表与配方见 [docs/AI-USAGE.md](./docs/AI-USAGE.md)。
 
 CLI 缺省 registry 是 `http://127.0.0.1:12346`（本机自建场景）；`--registry` 传裸域名自动走 DNS SRV（`_p2pc._tcp.<域>`）发现，多源 failover 用 `--registries`（或 `PB_P2P_REGISTRIES`）。
 
@@ -138,6 +141,8 @@ make smoke                          # 冒烟:注册/公告/解析/信令/直传�
 | **上游生态深采用（oekit/pkg v0.85）** | p2pc-web SSE 接 `oekit/pkg/sse`（事件 ID / Last-Event-ID 游标回放 / 慢消费者断流自愈 / 前端断线补漏）；`audit.log` 接 `oekit/pkg/auditchain` 哈希链（`devices audit --verify`、p2pc-web `audit_verify` + 页面状态）；子进程环境改 `oekit/pkg/procx.ChildEnv` 白名单最小化；保留 `oagentkit/runtime/progress` 总线 | ✅ v0.33.0 |
 
 | **目录同步周期调度（`sync-folder --interval`）** | `--interval >0` 每周期扫描→索引交换→块交换循环；单周期失败输出 `sync_error`（稳定 code/hint）不终止循环；SIGINT/SIGTERM 优雅停止输出 `sync_stopped`（退出码 0）；每周期 `sync_scan`/`done` 带 `cycle` 字段 | ✅ v0.34.0 |
+
+| **持久同步计划/多目录编排 + fsnotify watcher** | `sync/plans.json`（0600 原子写、损坏 fail-closed、folder_id 唯一）+ `p2pc sync-plan add|list|remove|run`；`run` 每计划独立周期循环、同对端多目录串行/不同对端并行、运行前逐条校验设备信任+根+索引；`--watch` 用 `fsnotify`（既有依赖提升为直接依赖）递归监听+300ms 防抖+自动补新子目录+忽略 `.sync-part`，周期全扫兜底；`sync_error` 带 `folder_id` | ✅ v0.35.0 |
 | **投递到柜（PigeonBox 桥）** | p2pc-web 接收完成后经 Box 公开 API（`/share/file/` + X-API-Key）转存为快递柜分享换取 6 位取件码；配置文件柜地址+API Key 即用，Box 侧零改动（Wave A1，见 docs/PRODUCT.md） | ✅ v0.8.0 |
 
 **豁免四 R1 体验小包（2026-12-16 拍板）**：p2pc-web 二维码（口令/配对码/浏览器直下链接，前端本地生成）；p2pc-web LAN 轻接入（`--addr` 非回环 + 手机扫码一次性登录）；p2pc CLI `--exclude`/`--exclude-file`、`--stdin`/`--name`、`--rename`/`--overwrite`、`--stdout`（仅单文件）；详见 [docs/PRODUCT.md](./docs/PRODUCT.md)。以上均不改 wire。

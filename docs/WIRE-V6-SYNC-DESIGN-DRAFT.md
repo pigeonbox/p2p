@@ -250,7 +250,16 @@
   - `cmd/p2pc/syncfolder.go`：`--interval >0` 周期循环（每周期扫描→索引交换→块交换），单周期失败输出
     `sync_error`（code/hint）并继续等待下一周期；SIGINT/SIGTERM 优雅停止输出 `sync_stopped`（退出码 0）；
     `sync_scan`/`done` 增 `cycle` 字段；`runSyncFolderLoop` 调度循环单测。
-- **未完成**：daemon 持久同步计划/多目录编排、实际文件层冲突副本
+- **已完成（持久同步计划/多目录编排 + watcher，2026-12-20）**：
+  - `internal/client/sync_plan.go`：`sync/plans.json`（0600 原子写、version 1、folder_id 唯一、损坏/高版本 fail-closed）
+    + `SyncPlanStore`（List/Add/Remove 前缀/IntervalDuration，root 绝对化、interval>0 缺省 30s）；
+  - `cmd/p2pc/syncplan.go`：`p2pc sync-plan add|list|remove|run`：run 逐条预检设备信任/根/索引/watcher，
+    每计划独立周期循环；同对端多目录 peer mutex 串行、不同对端并行；单周期失败 `sync_error`（folder_id）续跑；
+    信号停止每计划 `sync_stopped`；`--json` add/list/remove 单 JSON、run NDJSON；
+  - `internal/client/watch.go`：`WatchFolder` 基于 fsnotify（既有依赖提升直接，无新模块）递归监听 + 自动补新子目录
+    + 300ms 防抖 + 忽略 `.sync-part`；`--watch` 触发提前同步，周期全扫兜底。
+  - 测试：`sync_plan_test.go`/`watch_test.go`/`cmd/p2pc/syncplan_test.go`。
+- **未完成**：实际文件层冲突副本
   物化（把 loser 内容写成冲突副本文件并与 P3 拉块协同）、文件系统 watcher（需新依赖单独拍板）、直连 QUIC
   多流块级并行与吞吐压测、P4 版本向量接入 P2/P3 索引交换合并流程、P5 网页同步面板、§7 v6 车队随包编排
   （hub#559）、COMPAT-MATRIX v6 格点、安全评审 §6 逐项签核。

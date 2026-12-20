@@ -70,6 +70,8 @@ func main() {
 		syncCmd(os.Args[2:])
 	case "sync-folder":
 		syncFolderCmd(os.Args[2:])
+	case "sync-plan":
+		syncPlanCmd(os.Args[2:])
 	case "capabilities":
 		capabilitiesCmd(os.Args[2:])
 	case "version":
@@ -114,6 +116,13 @@ func usage() {
                   与已信任对端同步共享目录（扫描→索引交换→块交换；双方同时
                   运行；--interval >0 周期循环直到 SIGINT/SIGTERM；--json 输出
                   sync_scan/peer/done/sync_error/sync_stopped/error）
+  p2pc sync-plan add --peer <id|短ID> --folder-id <32hex> --root <目录>
+                  [--interval 30s] [--watch]
+  p2pc sync-plan list | remove <folder_id|前缀>
+  p2pc sync-plan run [--registry URL] [--key PATH] [--devices PATH] [--json]
+                  持久同步计划（sync/plans.json）与多目录编排：run 运行全部
+                  计划直到信号停止；同对端串行、不同对端并行；--watch 用
+                  fsnotify 监听变更提前触发（周期全扫兜底）
   p2pc directory [--registry URL]                  列在线名录(JSON)
   p2pc mailbox [--registry URL] [--key PATH] [--watch] [--interval 5s]
                   [--discoverable] [--name 显示名]  弹出/轮询密封邀请(NDJSON)

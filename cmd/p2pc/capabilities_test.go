@@ -34,7 +34,7 @@ func TestCapabilitiesJSON(t *testing.T) {
 			seen[name] = true
 		}
 	}
-	for _, want := range []string{"send", "recv", "devices", "sync", "sync-folder", "doctor", "capabilities", "version"} {
+	for _, want := range []string{"send", "recv", "devices", "sync", "sync-folder", "sync-plan", "doctor", "capabilities", "version"} {
 		if !seen[want] {
 			t.Fatalf("commands 缺 %q", want)
 		}
