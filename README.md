@@ -145,11 +145,15 @@ make smoke                          # 冒烟:注册/公告/解析/信令/直传�
 | **持久同步计划/多目录编排 + fsnotify watcher** | `sync/plans.json`（0600 原子写、损坏 fail-closed、folder_id 唯一）+ `p2pc sync-plan add|list|remove|run`；`run` 每计划独立周期循环、同对端多目录串行/不同对端并行、运行前逐条校验设备信任+根+索引；`--watch` 用 `fsnotify`（既有依赖提升为直接依赖）递归监听+300ms 防抖+自动补新子目录+忽略 `.sync-part`，周期全扫兜底；`sync_error` 带 `folder_id` | ✅ v0.35.0 |
 
 | **版本向量合并协议 sv2 + 文件层冲突副本/墓碑物化** | 同步子协议 sv=2：每文件夹交换完整索引快照后双方独立确定性合并（`mergeSyncFolder`：版本向量支配/并发冲突副本/合成 legacy 版本/规范化 index_id+seq/异 index_id 合并）；loser 侧应用索引前把原文件物化为 `<name>.sync-conflict-<prefix>-<count>`，墓碑删除本地旧文件，随后 P3 块交换补齐双端内容；冲突计数 `conflicts` 透出 CLI `done`；同版本不同内容显式失败 | ✅ v0.36.0 |
+
+| **P5 网页同步面板（p2pc-web「目录同步」）** | `/api/sync` 列表（计划/对端信任态/索引条目·墓碑·冲突·seq/运行态/版本）、`/api/sync/plan/add|remove` 计划管理、`/api/sync/run` 后台单飞立即同步（单计划/全部，sv2 合并+冲突物化）；SSE 推送 `sync_scan`/`sync_done`/`sync_error`；前端新「目录同步」页管理计划、查看索引摘要与实时同步日志 | ✅ v0.37.0 |
 | **投递到柜（PigeonBox 桥）** | p2pc-web 接收完成后经 Box 公开 API（`/share/file/` + X-API-Key）转存为快递柜分享换取 6 位取件码；配置文件柜地址+API Key 即用，Box 侧零改动（Wave A1，见 docs/PRODUCT.md） | ✅ v0.8.0 |
 
 **豁免四 R1 体验小包（2026-12-16 拍板）**：p2pc-web 二维码（口令/配对码/浏览器直下链接，前端本地生成）；p2pc-web LAN 轻接入（`--addr` 非回环 + 手机扫码一次性登录）；p2pc CLI `--exclude`/`--exclude-file`、`--stdin`/`--name`、`--rename`/`--overwrite`、`--stdout`（仅单文件）；详见 [docs/PRODUCT.md](./docs/PRODUCT.md)。以上均不改 wire。
 
 **Layer B P1 呈现面 R2（2026-12-18）**：p2pc-web「我的设备」页（设备表可信/已撤销状态、撤销/移除、最近审计）；发送/接收勾选「传输成功后信任此设备」完成双方持久信任（PAKE 会话密钥 HKDF 派生链路密钥）；勾选后二维码携带设备配对 payload（口令 + 本机短 ID，对方粘贴/扫码进「我要接收」自动识别并勾选信任）；opt-in 近场发现（默认关，局域网 presence 广播/监听独立 UDP 41028，零口令/码材料、不自动连接）。详见 docs/LAYERB-P1-TRUST-PRESTUDY.md 实现注记；不改 wire。
+
+**Layer B P5 网页同步面板（2026-12-20）**：p2pc-web 新增「目录同步」页——展示/新增/移除持久同步计划（`sync/plans.json`，对端须已 trust、根目录须已存在普通目录）、计划索引摘要（条目/墓碑/冲突副本/seq）、一键「立即同步」（单计划或全部）与同步事件日志；同步结果经既有 SSE 事件流推送 `sync_scan`/`sync_done`/`sync_error`（含 folder_id/peer_short_id/字节/冲突计数，复用 sv2 版本向量合并与冲突副本物化）；长期周期同步仍由 `p2pc sync-plan run` 承载。
 
 非目标：内容 DHT 去中心化、离线传输、文件中转存储。
 

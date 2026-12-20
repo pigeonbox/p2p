@@ -62,6 +62,19 @@ type Event struct {
 	// ShortID pair_request/trusted：短 ID+校验位（p2p#90；client.ShortNodeID 下发，
 	// 与敲门方 CLI 自显同串——JS 只展示不重算，保证两端逐字一致）。
 	ShortID string `json:"short_id,omitempty"`
+
+	// 目录同步事件（sync_scan / sync_done / sync_error）字段。
+	FolderID      string `json:"folder_id,omitempty"`
+	PeerShortID   string `json:"peer_short_id,omitempty"`
+	Added         int    `json:"added,omitempty"`
+	Updated       int    `json:"updated,omitempty"`
+	Deleted       int    `json:"deleted,omitempty"`
+	Unchanged     int    `json:"unchanged,omitempty"`
+	FilesUpdated  int    `json:"files_updated,omitempty"`
+	FilesSkipped  int    `json:"files_skipped,omitempty"`
+	Conflicts     int    `json:"conflicts,omitempty"`
+	BytesReceived int64  `json:"bytes_received,omitempty"`
+	BytesServed   int64  `json:"bytes_served,omitempty"`
 }
 
 // Manager 单会话传输管理器。
