@@ -147,6 +147,8 @@ make smoke                          # 冒烟:注册/公告/解析/信令/直传�
 | **版本向量合并协议 sv2 + 文件层冲突副本/墓碑物化** | 同步子协议 sv=2：每文件夹交换完整索引快照后双方独立确定性合并（`mergeSyncFolder`：版本向量支配/并发冲突副本/合成 legacy 版本/规范化 index_id+seq/异 index_id 合并）；loser 侧应用索引前把原文件物化为 `<name>.sync-conflict-<prefix>-<count>`，墓碑删除本地旧文件，随后 P3 块交换补齐双端内容；冲突计数 `conflicts` 透出 CLI `done`；同版本不同内容显式失败 | ✅ v0.36.0 |
 
 | **P5 网页同步面板（p2pc-web「目录同步」）** | `/api/sync` 列表（计划/对端信任态/索引条目·墓碑·冲突·seq/运行态/版本）、`/api/sync/plan/add|remove` 计划管理、`/api/sync/run` 后台单飞立即同步（单计划/全部，sv2 合并+冲突物化）；SSE 推送 `sync_scan`/`sync_done`/`sync_error`；前端新「目录同步」页管理计划、查看索引摘要与实时同步日志 | ✅ v0.37.0 |
+
+| **安全评审底稿 + COMPAT-MATRIX + v6 随包编排** | `docs/SECURITY-REVIEW-2026-12-20.md`（§6/§7 逐项证据 + F1–F8；F1 物化 TOCTOU 指纹复核 / F2 合并条目上限 / F3 同步审计事件已修）、`docs/COMPAT-MATRIX.md`（wire v6/sync sv2/注册中心/状态文件/发布资产格点）、`docs/V6-FLEET-ROLLOUT.md`（soak、列车 `SET="p2pc_ref=…"`、验收与回滚边界；外部签核/发车仍待 owner） | ✅ v0.38.0 |
 | **投递到柜（PigeonBox 桥）** | p2pc-web 接收完成后经 Box 公开 API（`/share/file/` + X-API-Key）转存为快递柜分享换取 6 位取件码；配置文件柜地址+API Key 即用，Box 侧零改动（Wave A1，见 docs/PRODUCT.md） | ✅ v0.8.0 |
 
 **豁免四 R1 体验小包（2026-12-16 拍板）**：p2pc-web 二维码（口令/配对码/浏览器直下链接，前端本地生成）；p2pc-web LAN 轻接入（`--addr` 非回环 + 手机扫码一次性登录）；p2pc CLI `--exclude`/`--exclude-file`、`--stdin`/`--name`、`--rename`/`--overwrite`、`--stdout`（仅单文件）；详见 [docs/PRODUCT.md](./docs/PRODUCT.md)。以上均不改 wire。

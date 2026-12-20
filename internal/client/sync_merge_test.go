@@ -200,3 +200,88 @@ func TestMergeSyncFolderLegacySyntheticVersions(t *testing.T) {
 		t.Fatal("冲突副本名不应等于原名")
 	}
 }
+
+func TestMaterializeSyncConflictPlanRefusesChangedLocalFiles(t *testing.T) {
+	root := t.TempDir()
+	writeMergeTestFile(t, root, "doc.txt", "old-content")
+	oldPath := filepath.Join(root, "doc.txt")
+	oldBlocks, err := ComputeSyncBlocks(oldPath, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldSize := int64(len("old-content"))
+	// 扫描后用户改写文件：冲突副本物化必须拒（不复制旧/新错配内容、保留新文件）
+	writeMergeTestFile(t, root, "doc.txt", "new-content-longer")
+	plan := &SyncFolderConflictPlan{
+		FolderID: testSyncFolderID,
+		LocalCopies: []SyncLocalCopy{{
+			From: "doc.txt", To: "doc.txt.sync-conflict-aaaa-1",
+			Size: oldSize, Blocks: oldBlocks,
+		}},
+	}
+	if err := materializeSyncConflictPlan(root, plan); err == nil || !strings.Contains(err.Error(), "扫描后已修改") {
+		t.Fatalf("changed copy source should be refused, err=%v", err)
+	}
+	if got := readMergeTestFile(t, root, "doc.txt"); got != "new-content-longer" {
+		t.Fatalf("new content must be preserved: %q", got)
+	}
+	if _, err := os.Lstat(filepath.Join(root, "doc.txt.sync-conflict-aaaa-1")); !os.IsNotExist(err) {
+		t.Fatalf("refused conflict copy must not exist: err=%v", err)
+	}
+
+	// 墓碑删除同理：扫描后本地改写 → 拒绝删除并保留文件
+	writeMergeTestFile(t, root, "gone.txt", "original")
+	gp := filepath.Join(root, "gone.txt")
+	gb, err := ComputeSyncBlocks(gp, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeMergeTestFile(t, root, "gone.txt", "changed-after-scan")
+	delPlan := &SyncFolderConflictPlan{
+		FolderID: testSyncFolderID,
+		LocalDeletes: []SyncLocalDelete{{
+			Name: "gone.txt", Size: int64(len("original")), Blocks: gb,
+		}},
+	}
+	if err := materializeSyncConflictPlan(root, delPlan); err == nil || !strings.Contains(err.Error(), "扫描后已修改") {
+		t.Fatalf("changed delete target should be refused, err=%v", err)
+	}
+	if got := readMergeTestFile(t, root, "gone.txt"); got != "changed-after-scan" {
+		t.Fatalf("changed file must be preserved before tombstone delete: %q", got)
+	}
+
+	// 未变化的墓碑目标正常删除
+	writeMergeTestFile(t, root, "gone2.txt", "remove-me")
+	gp2 := filepath.Join(root, "gone2.txt")
+	gb2, err := ComputeSyncBlocks(gp2, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	okPlan := &SyncFolderConflictPlan{
+		FolderID: testSyncFolderID,
+		LocalDeletes: []SyncLocalDelete{{
+			Name: "gone2.txt", Size: int64(len("remove-me")), Blocks: gb2,
+		}},
+	}
+	if err := materializeSyncConflictPlan(root, okPlan); err != nil {
+		t.Fatalf("unchanged tombstone target should delete: %v", err)
+	}
+	if _, err := os.Lstat(gp2); !os.IsNotExist(err) {
+		t.Fatalf("unchanged tombstone target should be removed: err=%v", err)
+	}
+}
+
+func TestMergeSyncFolderRejectsTooManyEntries(t *testing.T) {
+	old := maxSyncEntries
+	maxSyncEntries = 1
+	defer func() { maxSyncEntries = old }()
+	fid := testSyncFolderID
+	pA := strings.Repeat("a", 16)
+	pB := strings.Repeat("b", 16)
+	a := []SyncEntry{{Name: "a", Size: 1, MtimeMS: 1, Seq: 1, Version: []SyncVersion{{DevicePrefix: pA, Count: 1}}}}
+	b := []SyncEntry{{Name: "b", Size: 1, MtimeMS: 1, Seq: 1, Version: []SyncVersion{{DevicePrefix: pB, Count: 1}}}}
+	if _, _, _, err := mergeSyncFolder(fid, "0011223344556677", 1, a, "8899aabbccddeeff", 1, b); err == nil ||
+		!strings.Contains(err.Error(), "超上限") {
+		t.Fatalf("合并后超条目上限应拒: %v", err)
+	}
+}

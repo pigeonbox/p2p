@@ -23,17 +23,28 @@ import (
 )
 
 // SyncLocalCopy 本地冲突副本物化动作（From 原文件 → To 冲突副本路径，相对 root）。
+// Size/Blocks 为本地扫描时该条目的期望内容指纹：应用前复核本地文件未被
+// 并发修改，防「扫描后本地改文件 → 冲突复制/墓碑删除丢新数据」。
 type SyncLocalCopy struct {
-	From string `json:"from"`
-	To   string `json:"to"`
+	From   string      `json:"from"`
+	To     string      `json:"to"`
+	Size   int64       `json:"size,omitempty"`
+	Blocks []SyncBlock `json:"blocks,omitempty"`
+}
+
+// SyncLocalDelete 墓碑传播删除动作 + 扫描时期望内容指纹（应用前复核）。
+type SyncLocalDelete struct {
+	Name   string      `json:"name"`
+	Size   int64       `json:"size,omitempty"`
+	Blocks []SyncBlock `json:"blocks,omitempty"`
 }
 
 // SyncFolderConflictPlan 单文件夹合并后的本地物化计划（每端各自计算）。
 type SyncFolderConflictPlan struct {
-	FolderID     string          `json:"folder_id"`
-	Conflicts    []SyncConflict  `json:"conflicts,omitempty"`
-	LocalCopies  []SyncLocalCopy `json:"local_copies,omitempty"`
-	LocalDeletes []string        `json:"local_deletes,omitempty"`
+	FolderID     string            `json:"folder_id"`
+	Conflicts    []SyncConflict    `json:"conflicts,omitempty"`
+	LocalCopies  []SyncLocalCopy   `json:"local_copies,omitempty"`
+	LocalDeletes []SyncLocalDelete `json:"local_deletes,omitempty"`
 }
 
 func mergedSyncIndexID(localID, remoteID string, localEmpty, remoteEmpty bool) string {
@@ -104,7 +115,10 @@ func mergeSyncFolder(folderID, localID string, localSeq uint64, localEntries []S
 			continue
 		}
 		if CompareSyncVersions(le.Version, c.LoserVersion) == VersionEqual {
-			plan.LocalCopies = append(plan.LocalCopies, SyncLocalCopy{From: c.BaseName, To: c.ConflictName})
+			plan.LocalCopies = append(plan.LocalCopies, SyncLocalCopy{
+				From: c.BaseName, To: c.ConflictName,
+				Size: le.Size, Blocks: cloneSyncBlocks(le.Blocks),
+			})
 		}
 	}
 	for _, e := range merged {
@@ -112,13 +126,46 @@ func mergeSyncFolder(folderID, localID string, localSeq uint64, localEntries []S
 			continue
 		}
 		if old, ok := localByName[e.Name]; ok && !old.Deleted {
-			plan.LocalDeletes = append(plan.LocalDeletes, e.Name)
+			plan.LocalDeletes = append(plan.LocalDeletes, SyncLocalDelete{
+				Name: e.Name, Size: old.Size, Blocks: cloneSyncBlocks(old.Blocks),
+			})
 		}
 	}
 	sort.Slice(plan.LocalCopies, func(i, j int) bool { return plan.LocalCopies[i].From < plan.LocalCopies[j].From })
-	sort.Strings(plan.LocalDeletes)
+	sort.Slice(plan.LocalDeletes, func(i, j int) bool { return plan.LocalDeletes[i].Name < plan.LocalDeletes[j].Name })
+	if len(merged) > maxSyncEntries {
+		return "", nil, nil, fmt.Errorf("合并后条目 %d 超上限 %d", len(merged), maxSyncEntries)
+	}
 	mergedID := mergedSyncIndexID(localID, remoteID, localEmpty, remoteEmpty)
 	return mergedID, merged, plan, nil
+}
+
+// verifyLocalFileMatches 校验本地文件仍与扫描时内容指纹一致（普通文件、
+// 大小一致、块表哈希无缺失）。用于物化冲突副本/墓碑删除前的 TOCTOU 防护。
+func verifyLocalFileMatches(path, name string, size int64, blocks []SyncBlock) error {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		return fmt.Errorf("文件缺失: %w", err)
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("拒绝符号链接: %s", name)
+	}
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("非普通文件: %s", name)
+	}
+	if fi.Size() != size {
+		return fmt.Errorf("大小已变化（扫描 %d，当前 %d）", size, fi.Size())
+	}
+	if len(blocks) > 0 {
+		missing, err := inspectMissingBlocks(path, blocks)
+		if err != nil {
+			return err
+		}
+		if len(missing) > 0 {
+			return fmt.Errorf("内容已变化（%d 块不匹配）", len(missing))
+		}
+	}
+	return nil
 }
 
 // materializeSyncConflictPlan 在块交换前物化本地冲突/删除动作：
@@ -132,6 +179,11 @@ func materializeSyncConflictPlan(root string, plan *SyncFolderConflictPlan) erro
 	if fi, err := os.Stat(root); err != nil || !fi.IsDir() {
 		return fmt.Errorf("冲突物化根目录不可用: %s", root)
 	}
+	// 扫描后本地文件可能已被用户修改：物化/删除均先复验扫描时期望指纹，
+	// 不一致则 fail-closed 返回错误（不丢新数据，重新扫描后下一轮按新版本合并）。
+	verify := func(target, name string, size int64, blocks []SyncBlock) error {
+		return verifyLocalFileMatches(target, name, size, blocks)
+	}
 	for _, cp := range plan.LocalCopies {
 		src, err := syncTargetPath(root, cp.From)
 		if err != nil {
@@ -141,12 +193,8 @@ func materializeSyncConflictPlan(root string, plan *SyncFolderConflictPlan) erro
 		if err != nil {
 			return fmt.Errorf("冲突副本目标路径: %w", err)
 		}
-		fi, err := os.Lstat(src)
-		if err != nil {
-			return fmt.Errorf("冲突副本源文件缺失 %s: %w", cp.From, err)
-		}
-		if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
-			return fmt.Errorf("冲突副本源路径非普通文件: %s", cp.From)
+		if err := verify(src, cp.From, cp.Size, cp.Blocks); err != nil {
+			return fmt.Errorf("本地文件在扫描后已修改，拒绝物化冲突副本 %s: %w（请重新扫描同步）", cp.From, err)
 		}
 		if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 			return fmt.Errorf("冲突副本目录: %w", err)
@@ -162,29 +210,26 @@ func materializeSyncConflictPlan(root string, plan *SyncFolderConflictPlan) erro
 			return fmt.Errorf("落盘冲突副本 %s: %w", cp.To, err)
 		}
 	}
-	for _, name := range plan.LocalDeletes {
-		target, err := syncTargetPath(root, name)
+	for _, del := range plan.LocalDeletes {
+		target, err := syncTargetPath(root, del.Name)
 		if err != nil {
 			return fmt.Errorf("删除同步路径: %w", err)
 		}
-		fi, err := os.Lstat(target)
-		if err != nil {
+		if _, err := os.Lstat(target); err != nil {
 			if os.IsNotExist(err) {
 				continue
 			}
-			return fmt.Errorf("检查同步删除 %s: %w", name, err)
+			return fmt.Errorf("检查同步删除 %s: %w", del.Name, err)
 		}
-		if fi.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("拒绝删除符号链接: %s", name)
-		}
-		if fi.IsDir() {
-			return fmt.Errorf("拒绝删除目录条目: %s", name)
+		if err := verify(target, del.Name, del.Size, del.Blocks); err != nil {
+			return fmt.Errorf("本地文件在扫描后已修改，拒绝按墓碑删除 %s: %w（请重新扫描同步）", del.Name, err)
 		}
 		if err := os.Remove(target); err != nil {
-			return fmt.Errorf("删除同步文件 %s: %w", name, err)
+			return fmt.Errorf("删除同步文件 %s: %w", del.Name, err)
 		}
 		_ = os.Remove(target + ".sync-part")
 	}
+
 	return nil
 }
 

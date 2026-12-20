@@ -1,0 +1,87 @@
+# PigeonBeam 安全评审底稿（2026-12-20，Layer B P1–P5 + wire v6 / sync sv2）
+
+> **状态说明（如实声明）**：本文件是 **p2p 仓内部安全评审** 的完整底稿与逐项证据，
+> 覆盖 `docs/WIRE-V6-SYNC-DESIGN-DRAFT.md` §6 与 `docs/LAYERB-P1-TRUST-PRESTUDY.md` §7 检查表，
+> 并记录本轮评审发现与已落地的加固修复。
+> **外部独立安全评审/签核尚未完成**——`docs/PRODUCT.md` 与 hub#517/#559 中的外部签核门槛仍保持 OPEN，
+> 本文件不冒充外部审计报告。对外发布/随包切换前须由台账 owner 决定是否补外部评审。
+
+## 1. 范围与版本
+
+| 组件 | 版本/标识 | 说明 |
+|---|---|---|
+| `p2pc` / `p2pc-web` / `p2pd` | 本评审随 v0.38.0 发布 | 单仓三二进制；本评审覆盖 `internal/client`、`internal/registry`、`internal/server`、`internal/wire`、`cmd/p2pc`、`cmd/p2pcweb` |
+| wire 传输协议 | **v6**（严格等值） | v5/v4 端协商层可读拒绝；文本 `MsgText`/`MsgTextAck`；同步消息 20–29 |
+| 同步子协议 | **sv2**（版本向量合并） | v0.36.0 起；完整快照交换 + 确定性合并 + 冲突副本/墓碑物化 |
+| 信任地基 | P1（devices.json / audit.log / link key） | P1 地基 + R2 呈现面 + 审计哈希链（v0.33.0） |
+| 同步产品面 | CLI `sync-folder` / `sync-plan` / p2pc-web「目录同步」 | v0.32–v0.37 |
+
+不在范围：PigeonBox 业务侧（server/core/hub）权限、P2P 以外 Web 安全（由各自仓评审）、
+上游 `oekit`/`oagentkit` 供应链审计（仅使用其 lockdown 规则与既有模块）及独立第三方渗透测试。
+
+## 2. 资产、角色与信任边界
+
+**资产**
+- 节点身份根 `node.key`（Ed25519 seed）；设备表 `devices.json`（含 32B `link_key`）；
+  `audit.log` 审计链；同步数据与元数据（`sync/<folder_id>.json`、`sync/plans.json`、本地共享目录内容）；
+  长期会话密钥/PAKE 会话密钥；目录/信箱中的联邦元数据。
+
+**信任边界**
+- `p2pd` 注册中心/信令/中继：**不可信中继**——只看到口令哈希、公告、密文控制帧/数据帧、`/health` 等；
+  不接触明文口令、link key、文件内容。同步 rendezvous code 由双方 `link_key` + 排序 node_id 经 HKDF 派生，
+  注册中心仅见其 SHA-256 公告。
+- 设备对端：**已信任设备仍按恶意对端建模**（协议解析/路径/资源上限/版本向量合并全部做不可信输入处理）。
+- 本机其他用户：`p2pcweb` 默认回环监听 + 随机令牌/Cookie + Host 校验；`p2pc` 仅本机 CLI。
+- `p2pcweb` 本机管理员：可配置同步计划根目录（要求已存在普通目录、拒 symlink），属本地受信管理员能力。
+
+**主要攻击面**
+1. 恶意/失控可信设备：构造非法索引条目、超限快照、非法块表、路径穿越、符号链接、冲突副本名注入、重复 name/seq 乱序、版本向量伪造。
+2. 被动/主动网络攻击者与不可信中继：窃听、篡改、重放、拒绝服务；PAKE + AEAD + 严格版本协商 + 撤销门。
+3. 本机低权用户/同机进程：读取 argv/env 中的 bearer 口令（已消除：`PB_P2P_CODE` env；p2pc-web 子进程 env 白名单）；读取密钥/设备表/审计（0600）；篡改审计日志（哈希链可检出）。
+4. 本地用户误操作/TOCTOU：扫描后继续改写文件与同步落盘/墓碑删除竞态；SSE 慢消费者/断线事件丢失。
+
+## 3. §6 检查表逐项结论（内部评审）
+
+| # | 检查项（§6/§7） | 结论 | 证据（代码/测试） |
+|---|---|---|---|
+| 1 | **信任**：只在 P1 可信设备间同步；撤销/TOCTOU 每请求复查；审计记 sync 事件；ad-hoc 口令不启用同步 | ✅ 通过（本轮补齐 sync 审计） | `internal/client/sync_session.go`：`SyncWithPeer` 强制设备表 trusted + 32B link_key、无口令同步入口；`DeriveSyncRendezvousCode`（HKDF 域分隔）；`CheckPeer` 在握手/快照每帧/合并应用前/块服务/块拉取每块复查；`recordSyncAudit` 写 `sync_completed`/`sync_failed`（哈希链）；`TestSyncWithPeerRejectsUntrustedAndRevoked`、`TestSyncWithPeerTrustedEndToEnd`（审计链校验）、`TestSyncCheckPeerGate` |
+| 2 | **路径/文件**：`sanitizeRel` 同口径；拒绝符号链接；落盘限定 folder 根不越界；冲突副本/墓碑物化安全 | ✅ 通过（本轮加固 TOCTOU） | `syncTargetPath`（逐段拒 symlink、Rel 越界检查）；`ScanFolder` 跳过 symlink；`ChooseSyncBlockSize`/`ComputeSyncBlocks`/`pullOneFileBlocks`/`serveOneBlock` 拒 symlink/非普通文件/越界块；`validateSyncEntryName`；`materializeSyncConflictPlan` 本轮新增 `verifyLocalFileMatches`（大小+块哈希复验，扫描后本地改动则 fail-closed 拒绝复制/删除）；p2pc-web plan add 要求已存在普通目录并拒 symlink；`TestMaterializeSyncConflictPlanRefusesChangedLocalFiles`、`TestSyncMergeConflictMaterializesConflictCopy`、`TestSyncMergeUnionAndTombstoneDeletion`、`TestScanFolder` |
+| 3 | **资源上限**：单帧 1MB；索引/条目/块数/响应字节上限；zstd 上限；内存按字节限额 | ✅ 通过（本轮补合并后条目上限） | `wire.MaxMessageSize`=1MB；`syncFragmentTarget`=512KiB；`maxSyncEntries`=100k、`maxSyncTotalBytes`=64MiB；本轮 `mergeSyncFolder` 增合并结果条目上限检查（`TestMergeSyncFolderRejectsTooManyEntries`）；`maxSyncBlocksPerEntry`=2000、`maxSyncBlockBytes`=16MiB、`syncBlockChunkSize`=256KiB；`maxZstdDecodeBytes`=2MiB；`SyncPlanStore`≤128；HTTP body 8–16KiB 限制；SSE 回放窗口 256 帧（残留风险见 §4-F6） |
+| 4 | **重放/乱序**：wire epoch/seq 重放窗；应用层版本向量/合并确认；不信任 mtime 排序 | ✅ 通过 | wire AEAD nonce 方向标签 + epoch/seq；sv2 完整快照交换 + `mergeSyncFolder` 对称确定性合并 + Config 双向 index_id/seq 核对；条目版本向量 `DevicePrefix+Count`（非 mtime），缺失版本按内容指纹合成确定性版本；同版本不同内容显式失败；冲突副本名确定性；`TestSyncIndexConvergence`、`TestSyncIndex10kFragmentation`、`TestSyncMerge*`、`TestMergeSyncFolderLegacySyntheticVersions` |
+| 5 | **状态机边界**：已认证且 folder 已共享才处理；非法 JSON/未知帧/超限显式错误+关闭；文本转义不自动执行 | ✅ 通过 | `handshake` 校验 sv=2 + 预期 peer node_id；`readExpected` 拒绝未知类型/`SyncError`/`NeedFull`；快照校验 folder/index/seq/重复 name/非法条目、中途错误 drain 剩余分片防半双工互锁；文本 `NormalizeTextMessage`（≤64KiB UTF-8、kind、名称消毒）与 `EscapeTextForDisplay`，拒绝不自动执行/写剪贴板；`TestNormalizeTextMessage`、`TestEscapeTextForDisplay`、`TestSyncIndexRejections` |
+| 6 | **不可信中继**：服务器只见密文；中继 token 仍由 PAKE 派生 | ✅ 通过 | wire 全帧 AEAD（ChaCha20-Poly1305，HKDF 派生方向密钥）；中继 token=`relayToken(session)`；信令信道仅明文版本帧/加密候选与控制帧；同步数据/控制全走 `wire.Conn`；注册中心仅存 code hash；`TestTextConnAcceptReject`、`TestSyncWithPeerTrustedEndToEnd` |
+| 7 | **私钥与本地存储**：私钥不落日志；devices/audit/plans/index 0600 + 原子写；无口令/会话密钥 | ✅ 通过（审计链残留见 F5） | `node.key` 0600 且不进日志；`DeviceStore`/`SyncPlanStore`/`FolderIndex` 临时文件+fsync+rename 0600；`audit.log` 0600 O_APPEND + `oekit/pkg/auditchain` sha256 链；目录 0700；p2pc-web 子进程 env 改 `oekit/pkg/procx.ChildEnv` 白名单（`TestChildArgvHasNoSecret`）；`devices audit --verify` 检出篡改/删行/断链/未入链行（`TestVerifyAudit*`） |
+| 8 | **失败可读**：revoked/异版本/损坏/超限/合并冲突不静默降级为信任 | ✅ 通过 | `checkVersion` 严格等值 + 可读升级提示；设备撤销/不可信/损坏设备表/同步错误全部可读 `code`/`hint`（`cmd/p2pc/errors.go`）；`sync_error` 不终止周期；失败不自动信任/不降级（`TestNoVersionCompatSneaksBack`、`TestNegotiateIncompatiblePeers`、`TestSyncWithPeerRejectsUntrustedAndRevoked`） |
+| 9 | **SSE/网页面**：鉴权、重放/断线恢复、慢消费者、无敏感信息泄漏 | ✅ 通过（残留见 F6） | `/api/sync*` 全在 `guard` 后（恒时令牌/Cookie + Host 校验）；SSE `oekit/pkg/sse` 游标回放 + Last-Event-ID + 陈旧游标回落状态快照（`TestSSE*`）；审计 API 不返回 `link_key` 原文（`TestDevicesAPICRUDAndAudit`）；`/api/sync` 只返回短 ID/名称/路径/索引计数 |
+| 10 | **依赖/供应链** | ✅ 通过（CI） | 无新增第三方模块（`fsnotify` 由既有 indirect 提升 direct；`oekit/pkg` v0.85）；CI `go test -race ./...`、`go vet`、`govulncheck`、`golangci-lint v2.14`、gitleaks、Dep guard 全绿（v0.37.0 main CI） |
+
+## 4. 本轮评审发现与处置
+
+| ID | 级别 | 问题 | 处置 | 状态 |
+|---|---|---|---|---|
+| **F1** | 高（数据完整性） | 冲突副本物化/墓碑删除在「扫描后本地文件被修改」时会丢新内容或物化错配内容（TOCTOU） | `materializeSyncConflictPlan` 依计划携带的扫描时期望 `Size/Blocks` 先 `verifyLocalFileMatches`（大小 + 块哈希）；不一致 fail-closed 拒绝复制/删除并提示重新扫描；新增 `TestMaterializeSyncConflictPlanRefusesChangedLocalFiles` | ✅ 已修（v0.38.0） |
+| **F2** | 中（资源上限） | sv2 合并结果最多可为两端条目之和（并发冲突副本可再膨胀），超过单快照 10 万条上限 | `mergeSyncFolder` 增加合并后 `len(merged) > maxSyncEntries` 拒绝；新增 `TestMergeSyncFolderRejectsTooManyEntries` | ✅ 已修（v0.38.0） |
+| **F3** | 中（可审计性） | §6 要求 `audit.log` 记录 sync 事件，但同步成功/失败此前未写审计 | `SyncWithPeer` 经 `recordSyncAudit` 写 `sync_completed`（folder/文件数/字节/冲突数）与 `sync_failed`（错误摘要≤200 rune，不含口令/密钥）；随审计哈希链可验；e2e 断言 | ✅ 已修（v0.38.0） |
+| **F4** | 中（可用性/串扰） | 同步 rendezvous code 仅由 link_key + 排序 node_id 派生，不含 folder_id：同对端多目录若被**并发**发起会共用同一注册中心信道；进程内调度已按 peer mutex 串行，但 CLI 与 p2pc-web 两进程同时同步同一对端仍可能碰撞 | 现网缓解：`sync-plan run` 同对端串行、p2pc-web 单飞、`sync-folder` 单会话；建议下一同步子协议版本把 folder_id 纳入派生标签或加跨进程锁（需随版本发布，避免静默破坏 sv2 互操作） | ⚠️ 残留（已记录，需后续拍板） |
+| **F5** | 低（审计并发） | `audit.log` 追加仅进程内 mutex + O_APPEND，无跨进程文件锁；多进程（CLI/daemon/p2pc-web）并发写可能分叉哈希链（`VerifyAuditFile` 可检出，不会静默通过） | 现网单写者建议；后续可接 flock 或集中审计写入；不降低检测能力 | ⚠️ 残留 |
+| **F6** | 低（内存上限） | SSE 回放窗口固定 256 帧（不按字节封顶）；单条日志行上限 1MB，极端本地日志可占用较大回放内存 | p2pc-web 为本地受信进程且日志来自自身子进程；后续可给回放窗口加总字节上限 | ⚠️ 残留 |
+| **F7** | 流程 | 外部独立安全评审/签核未完成；NAS 三端 `P2PC_REF` 仍 v0.11.0（wire v4）一线，最新发布 v0.37.0/v0.38.0（wire v6 + sv2）需走列车显式抬版 | 发布/随包编排见 `docs/V6-FLEET-ROLLOUT.md` 与 hub#559/#517；**未经外部签核/owner 拍板不绕列车手改** | ⚠️ 流程待办 |
+| **F8** | 低（可用性） | 撤销状态仅本机设备表生效，不向对端广播撤销声明；被撤销设备被本机拒绝，但对方可能仍信任本机（双方需各自 revoke） | 设计边界（D-P1-4：v0 本机手动+审计）；文档/UI 明确提示双方各自撤销；后续可做签名撤销声明同步 | ⚠️ 设计边界 |
+
+> 本轮已修复 F1/F2/F3（代码 + 测试）；F4–F8 为已登记残留/流程边界，不阻塞内部评审结论，但外部签核与车队抬版仍须 owner 拍板。
+
+## 5. 验证记录
+
+- 全量测试：`GOWORK=off go test ./... -count=1`（`internal/client` 全量、`cmd/p2pc`、`cmd/p2pcweb`、`internal/interop`、`internal/registry`、`internal/server`、`internal/signaling` 等全绿）。
+- 竞争检测：`GOWORK=off go test -race ./...` 由 CI 执行且绿；本轮新增/变更面另跑 `-race`。
+- 静态/供应链：`go vet ./...`、`gofmt -l .`、`go mod tidy -diff`、`golangci-lint run ./...`（0 issues）、
+  CI `govulncheck`、gitleaks、Dep guard 全绿。
+- 负对照重点：`TestNoVersionCompatSneaksBack`、`TestNegotiateIncompatiblePeers`、`TestSyncIndexRejections`、
+  `TestSyncCheckPeerGate`、`TestVerifyAuditDetectsTamperDeleteAndCorruptTail`、`TestMaterializeSyncConflictPlanRefusesChangedLocalFiles`、
+  `TestMergeSyncFolderRejectsTooManyEntries`、`TestChildArgvHasNoSecret`。
+
+## 6. 结论（内部）
+
+- Layer B P1–P5 + wire v6 + sync sv2 的 §6 检查项在内部评审范围内 **全部有对应防线与测试证据**；
+  本轮发现 3 项可修问题已修复并测试（F1/F2/F3），其余残留项已明确边界与后续动作。
+- **外部安全评审签核仍为待办**；在 owner 完成外部签核/拍板前，任何对外随包切换不得把本文件当作外部审计通过证明。
