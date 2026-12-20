@@ -180,6 +180,6 @@ PB_P2P_PROXY=socks5://127.0.0.1:1080 p2pc send 报告.pdf --json
 
 ## 5. 未来/边界
 
-- 同步索引交换（P2 引擎）目前是 Go 库能力（`internal/client`），CLI/daemon/网页同步面板尚未接线；
-  `p2pc capabilities --json` 的 `commands[]` 会随新命令同步更新。
+- 同步引擎（索引交换 P2 / 块交换 P3 / 扫描与冲突 P4 / 可信设备会话 `Client.SyncWithPeer`）目前是 Go 库能力
+  （`internal/client`）：CLI/daemon/网页同步面板尚未接线；`p2pc capabilities --json` 的 `commands[]` 会随新命令同步更新。
 - `p2pc capabilities --json` 的 `schema` / `schema_version` 发生破坏性变更时会升版本；新增命令/字段为兼容增量。
