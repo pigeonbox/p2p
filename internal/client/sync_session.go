@@ -48,6 +48,14 @@ func DeriveSyncRendezvousCode(linkKey []byte, selfNodeID, peerNodeID string) (st
 	return hex.EncodeToString(k[:]), nil
 }
 
+// NodeID 返回本机 node_id（64 位 hex；New 构造后必非空）。
+func (c *Client) NodeID() string {
+	if c == nil || c.id == nil {
+		return ""
+	}
+	return c.id.id
+}
+
 // SyncWithPeer 与已信任设备跑一轮共享文件夹同步（索引交换 + 块交换）。
 //
 // 前置：双方设备表中对端为 trusted 且带 32B link_key（先经 --trust 建立），

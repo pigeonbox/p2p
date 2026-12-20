@@ -3,7 +3,7 @@
 // 语义:名录是「实例名录」不是「房间列表」——只含 opt-in 节点的
 // node_id/显示名/对外基址/密封公钥/上线时刻,绝无口令与房间信息
 // (口令即授权模型不破)。opt-in 经注册扩展字段 Discoverable 携带,
-// 服务端双格式签名验证(扩展负载/旧负载),缺省不可发现。
+// 注册签名恒覆盖扩展负载，缺省不可发现。
 package registry
 
 import (
@@ -49,20 +49,16 @@ func (s *Service) Directory(ctx context.Context) ([]DirectoryEntry, error) {
 
 // presenceCtx 名录扩展段校验结果。
 type presenceCtx struct {
-	extended     bool // 请求携带任一扩展字段(须扩展签名)
 	discoverable bool
 	publicURL    string
 	boxPub       string
 }
 
-// validatePresence 校验名录扩展字段并判定签名格式。
+// validatePresence 校验名录扩展字段。
 // 规则:Discoverable 显式 true 时必须携带合法 box_pub(名录条目必须可被
 // 密封邀请);public_url 非空时须为 http/https;box_pub 非空时须为 32 字节 hex。
 func validatePresence(in RegisterInput) (presenceCtx, error) {
-	p := presenceCtx{extended: in.Discoverable != nil || in.PublicURL != "" || in.BoxPub != ""}
-	if !p.extended {
-		return p, nil
-	}
+	p := presenceCtx{}
 	if in.Discoverable != nil {
 		p.discoverable = *in.Discoverable
 	}

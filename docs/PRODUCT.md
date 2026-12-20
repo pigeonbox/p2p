@@ -60,6 +60,8 @@
 
 **2026-12-20 可信设备同步会话接线（用户「继续拉远端 然后迭代 合并main 再跌迭代测试」授权）**：`internal/client/sync_session.go` 新增 `DeriveSyncRendezvousCode`（link key + 排序 node_id HKDF 域分隔 64hex）与 `Client.SyncWithPeer`（设备表 trusted/link_key/撤销墓碑硬校验 → registry 公告/解析身份钉定 → 版本协商/PAKE → 候选交换/打洞/中继 → `RunSyncFileSession` 索引交换+块交换；node_id 小者公告发起、大者解析响应；`CheckPeer` 全程 fresh 撤销复查）；同步引擎首次接入真实可信会话建立。**仍待**：CLI/daemon 同步配置/调度、文件层冲突副本物化、版本向量接入 P2/P3 交换流程、watcher、P5 面板、安全评审与随包。
 
+**2026-12-20 `p2pc sync-folder` CLI + 剩余旧版本兼容清理（用户「你来弄吧 然后删除所有兼容旧代码」授权）**：新增一次性可信目录同步命令 `p2pc sync-folder --peer --folder-id --root`（本地 `ScanFolder`/`UpdateFromScan` → `Client.SyncWithPeer` 索引+块交换；`--json` 输出 `sync_scan`/`peer`/`done`；短 ID/前缀解析；未信任/已撤销拒绝；新增稳定错误码 `peer_not_trusted`）。同批删除剩余旧版本兼容路径：注册中心只接受扩展负载签名（旧八字段签名拒绝，客户端/冒烟脚本/测试同步改签；缺省名录字段=仅续租保留既有名录状态）；打洞自述/回执/族协商改为 v6 必选（删旧 `verdict` 帧与能力位降级分支，`VerdictCap/FamCap` 恒发 true）；中继发现只认 `/health` 的 `relay_pool`（删旧服务器单端口回退，diagnose/测试/帮助同步）；p2pc-web 删除 exit 事件旧 `path` 字段（前端改用 `paths`）；清理遥测 v1 等陈旧兼容表述。**仍待**：daemon 周期同步调度、文件层冲突副本物化、版本向量接入 P2/P3、watcher、P5 面板、安全评审与随包。
+
 联邦（名录/信箱/口令联邦路由）**不在冻结范围内**，继续随 PigeonBox 产品迭代。
 
 ## 三阶段拆分路线
@@ -139,5 +141,4 @@
 
 - 四项策略缺省值**逐字等于** 2026-11-15 前的硬编码值（1.5s / 4s / 2s / 允许回退）⇒ 不配置时回退决策链与今天完全一致。
 - **取值口径逐字不变**：与原 viper 实现做**逐项对账**（21 组矩阵：取值 + 告警文案与出现顺序全等）⇒ 换实现不改行为（时长解析复刻 `cast.ToDuration` 字符串分支：串内不含 `ns/u/µ/m/h` 时按纳秒解析，故 `"5"` 仍是 5ns）。
-- 遥测契约**向后兼容**：签名负载升 v2（`node_id|kind|path|reason|net|dur_ms|ts`），服务端仍接受旧客户端的 v1 负载（仅当 `net` 与 `dur_ms` 都缺省时才回落）。
-- 已知代价（如实记录）：**新客户端 → 旧服务端**时遥测上报会被旧服务端拒签（负载格式变了），丢的只是这一维度遥测，传输本身不受影响；两端同版本即无此问题。
+- 遥测契约 v2：签名负载 `node_id|kind|path|reason|net|dur_ms|ts`；旧 v1 负载验签回落已随 #145 删除（服务端只接受 v2）。

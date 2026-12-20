@@ -53,7 +53,8 @@ p2pc doctor --json          # 只读环境自检：{"ok":bool,"checks":[{name,st
 | `daemon_started` / `daemon_reconnected` | `node_id`,`short_id`,`heartbeat`,`lease_ttl` | 守护首次上线 / 断网退避后恢复上线 |
 | `daemon_reconnecting` | `node_id`,`short_id`,`backoff`,`err` | 守护注册/续租失败，退避后重试 |
 | `daemon_stopped` | `node_id`,`short_id` | 守护退出（ctx/信号取消并注销租约后） |
-| `done` | `kind` +（`recv`: `files`,`paths[]`） | 会话成功结束 |
+| `sync_scan` | `folder_id`,`root`,`added`,`updated`,`deleted`,`unchanged` | `sync-folder` 本地扫描更新索引结果（同步前） |
+| `done` | `kind` +（`recv`: `files`,`paths[]`; `sync-folder`: `folder_id`,`root`,`peer_node_id`,`peer_short_id`,`files_updated`,`files_skipped`,`blocks_requested`,`blocks_received`,`bytes_received`,`blocks_served`,`bytes_served`） | 会话成功结束 |
 | `error` | `code`,`msg`,`hint?` +（`recv` 部分失败: `files`） | 运行时失败；`code` 为稳定错误码（见 §3） |
 
 ### 2.2 error 事件的稳定错误码（`error.code`）
@@ -62,6 +63,7 @@ p2pc doctor --json          # 只读环境自检：{"ok":bool,"checks":[{name,st
 |---|---|---|
 | `version_mismatch` | 双方 wire 协议版本不同（严格等值；v6 拒 v5/v4） | 双端升级到同版本；用 `p2pc version --json` 核对 `wire_version` |
 | `device_revoked` | 对端在设备表撤销墓碑中，配对门拒绝 | `p2pc devices remove <设备>` 后双方重新 `--trust` 配对 |
+| `peer_not_trusted` | 对端不在设备表/未信任/缺少链路密钥，或短 ID 未找到 | 双方先完成一次配对并 `--trust` 写入设备表；`p2pc devices list --json` 核对 |
 | `device_store_error` | 设备表/审计路径损坏、高版本或权限错误 | `p2pc devices list --json` 查看；备份并修复/移走损坏文件 |
 | `pair_code_invalid` | 配对码不存在/已过期/已拒绝/已使用 | 让对方重新亮码（5 分钟有效、一次性） |
 | `peer_not_found` | 注册中心解析不到口令公告 | 核对口令与注册中心（`p2pc doctor --json`）；确认发送方已启动并公告 |
@@ -152,7 +154,27 @@ p2pc sync --registry http://127.0.0.1:12346 --heartbeat 30s --json
 - 非 TTY 环境下 `send --pair` / `recv` 交互接受门会 stderr 提示改用 `--yes` / `--pair-stdin` / `--json`，
   避免脚本在 EOF 上误判——自动化请显式带非交互旗标。
 
-### 3.6 环境自检与代理
+### 3.6 可信设备目录同步（p2pc sync-folder）
+
+```bash
+# 双方**同时**执行（各自指定本地根目录；文件夹 ID 双方一致）
+# 设备表中对端须为 trusted 且带 link_key（先经 --trust 建立）
+p2pc sync-folder --peer <短ID|node_id> --folder-id <32位hex> --root ~/Sync/项目 \
+  --registry http://127.0.0.1:12346 --json
+# {"event":"sync_scan","folder_id":"...","root":"...","added":1,"updated":0,"deleted":0,"unchanged":2}
+# {"event":"peer","node_id":"...","short_id":"..."}
+# {"event":"done","kind":"sync-folder","folder_id":"...","root":"...","peer_node_id":"...","peer_short_id":"...",
+#  "files_updated":2,"files_skipped":1,"blocks_requested":2,"blocks_received":2,"bytes_received":12345,
+#  "blocks_served":0,"bytes_served":0}
+```
+
+- 链路：设备表 `link_key` + 排序 `node_id` 经 HKDF 派生 rendezvous code → 公告/解析 → PAKE →
+  候选交换/打洞/中继 → P2 索引交换 + P3 块交换（只拉缺失/损坏块、`.sync-part` 续传）；
+- 本地根目录不存在会自动创建；符号链接根目录/符号链接文件被拒；未信任/已撤销设备直接拒绝；
+- 角色由 `node_id` 字典序确定（小者公告发起、大者解析响应），双方须同时运行；对端身份由设备表钉定；
+- `--json` 顺序：`sync_scan` → `peer`（PAKE 后）→ `done`，失败输出 `error`（稳定 `code`/`hint`）。
+
+### 3.7 环境自检与代理
 
 ```bash
 p2pc doctor --registry http://r:12346 --json
@@ -180,6 +202,7 @@ PB_P2P_PROXY=socks5://127.0.0.1:1080 p2pc send 报告.pdf --json
 
 ## 5. 未来/边界
 
-- 同步引擎（索引交换 P2 / 块交换 P3 / 扫描与冲突 P4 / 可信设备会话 `Client.SyncWithPeer`）目前是 Go 库能力
-  （`internal/client`）：CLI/daemon/网页同步面板尚未接线；`p2pc capabilities --json` 的 `commands[]` 会随新命令同步更新。
+- 同步引擎已提供 CLI 一次性入口 `p2pc sync-folder`（扫描 + 可信会话 + 索引/块交换）；**仍待**：daemon 周期调度、
+  文件层冲突副本物化、版本向量接入索引交换、watcher、p2pc-web 同步面板；`p2pc capabilities --json` 的 `commands[]`
+  会随新命令同步更新。
 - `p2pc capabilities --json` 的 `schema` / `schema_version` 发生破坏性变更时会升版本；新增命令/字段为兼容增量。

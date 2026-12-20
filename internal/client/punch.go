@@ -24,7 +24,7 @@ import (
 
 // candInfo 打洞候选与传输凭据（经 PAKE 派生密钥加密后过信令信道）。
 // v4/v6 各自独立候选族(显式分栈——双栈通配会让 QUIC 地址族混用静默丢包,
-// 见 Send/Receive 的历史教训);JSON 字段向后兼容,旧对端忽略未知字段。
+// 见 Send/Receive 的历史教训)。
 type candInfo struct {
 	UDPPublic  string   `json:"udp_public"`  // 反射器观察到的 IPv4 映射地址
 	UDPLAN     []string `json:"udp_lan"`     // 本机各网卡 IPv4:port
@@ -33,15 +33,10 @@ type candInfo struct {
 	UDPMapped  string   `json:"udp_mapped"`  // PCP/NAT-PMP/UPnP 端口映射外部地址
 	CertFP     string   `json:"cert_fp"`     // 临时证书指纹 hex(sha256(DER))
 	RelayToken string   `json:"relay_token"`
-	// VerdictCap 本端支持「打洞判定互告」（p2p#111 S1 并行化）：
-	// 打洞后把本侧 punch 结论经信令信道告知对端，对端据此判断「对端会不会拨入」。
-	// 可选字段 ⇒ 旧对端忽略（JSON 向后兼容）；**只有对端广告了能力本端才发判定帧**
-	// ⇒ 旧对端绝不会收到无法识别的帧。
+	// VerdictCap/FamCap 为 v6 协议固定能力声明（本端恒 true）：打洞后自述
+	// （failed+族）与发送侧回执为必选路径，不再按对端能力位降级。
 	VerdictCap bool `json:"verdict_cap,omitempty"`
-	// FamCap 本端支持**族协商**（S3）：打洞后自述里带「我要拨哪一族」，
-	// 对端据此定向监听 ⇒ 消除双族错位下的拨入扑空。
-	// 可选字段（旧对端忽略）；只有对端广告了该能力，本端才发带族的自述与回执。
-	FamCap bool `json:"fam_cap,omitempty"`
+	FamCap     bool `json:"fam_cap,omitempty"`
 }
 
 // sealOpen k_cand 加解密助手（nonce 前缀格式,与 wire 一致的思路）。

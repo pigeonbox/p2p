@@ -74,7 +74,8 @@ func (r *registryAPI) register(ctx context.Context, n *nodeIdentity, name string
 	}
 	body["ts"] = time.Now().Unix()
 	payload := registry.BuildPayload(n.id, "http://direct.invalid", name, ver,
-		"direct", fmt.Sprint(int64(ttl/time.Second)), body["nonce"].(string), fmt.Sprint(body["ts"].(int64)))
+		"direct", fmt.Sprint(int64(ttl/time.Second)), body["nonce"].(string), fmt.Sprint(body["ts"].(int64)),
+		"0", "", "") // 不带名录字段=仅续租（保留既有名录状态）
 	body["sig"] = n.sign(payload)
 	return r.do(ctx, http.MethodPost, "/v1/nodes/register", body, nil)
 }

@@ -1085,10 +1085,11 @@
       if (!p.exit) {
         setPhase('done');
         if (role === 'recv') {
-          appendLog('✓ 已保存: ' + (p.path || ''));
-          $('live-hint').textContent = '已保存到 ' + (p.path || '下载目录');
+          const paths = p.paths && p.paths.length ? p.paths : [];
+          appendLog('✓ 已保存: ' + (paths[0] || ''));
+          $('live-hint').textContent = '已保存到 ' + (paths[0] || '下载目录');
           $('live-hint').style.display = 'block';
-          renderDeliver(p.paths && p.paths.length ? p.paths : (p.path ? [p.path] : []));
+          renderDeliver(paths);
         }
       } else if ((p.err || '').indexOf('kill') >= 0) {
         setPhase('cancelled');

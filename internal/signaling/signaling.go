@@ -303,8 +303,7 @@ func (h *Hub) join(hash string, p *peer) (JoinOutcome, *session, error) {
 // leave 对等端退出：仅摘除退出方。对端仍连着时保留会话回等待位，新对端可
 // 直接补位配对（2026-10-05 审计 P2：此前任一端退出即删整个会话并断开双方，
 // 知道 hash 的第三方可"配对即断"反复杀死会话，阻塞该口令的传输）。
-// 会话最终回收由 janitor 按 SessionTTL 兜底；对端若为旧客户端，收到
-// peer_left 自行退出时会走同一路径清理空会话，语义收敛不变。
+// 会话最终回收由 janitor 按 SessionTTL 兜底；补位对端保留在会话内等新对端接入。
 func (h *Hub) leave(sess *session, p *peer) {
 	// 摘除与取同侪在 detach 的同一临界区完成(p2p#40):之后的并发 join
 	// 改不动这个快照 ⇒ 刚补位配对的新对端不会被误发 peer_left,漏通知的
@@ -331,7 +330,7 @@ func (h *Hub) leave(sess *session, p *peer) {
 
 	// 排障:「传输中途对端消失」——leave 是 readPump 断开的统一出口,
 	// Debug 级(每次断连一条,不进缺省面)。peer_left 是否送达对端由 other
-	// 是否非空体现(旧客户端收不到时对端会留在会话等补位/超时回收)。
+	// 是否非空体现。
 	h.log.Debug("信令对端离开", "node_id", p.nodeID, "ip", p.ip,
 		"hash8", shortHash(sess.hash), "peer_left_sent", other != nil)
 

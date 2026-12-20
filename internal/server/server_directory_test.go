@@ -35,7 +35,7 @@ func TestDirectoryEndpointOptInOnly(t *testing.T) {
 
 	hidden := newNodeKey(t)
 	if resp := c.register(hidden, "https://hidden.example.com"); resp.StatusCode != http.StatusOK {
-		t.Fatalf("旧格式注册失败: %d %s", resp.StatusCode, resp.Body)
+		t.Fatalf("名录外注册失败: %d %s", resp.StatusCode, resp.Body)
 	}
 	visible := newNodeKey(t)
 	if resp := c.registerDiscoverable(visible); resp.StatusCode != http.StatusOK {
@@ -73,13 +73,13 @@ func TestDirectoryEndpointForgedPresenceRejected(t *testing.T) {
 	c := testClient{t: t, base: ts}
 	k := newNodeKey(t)
 	ts2 := time.Now().Unix()
-	// 带扩展字段但旧负载签名 → 401
+	// 带名录字段但未按扩展负载签名 → 401
 	body := map[string]any{
 		"node_id": k.id, "url": "http://direct.invalid", "name": "evil", "version": "v",
 		"caps": []string{"direct"}, "ttl_seconds": 600,
 		"nonce": "ne", "ts": ts2,
 		"discoverable": true, "box_pub": testBoxPubHex,
-		"sig": k.sign(t, k.id, "http://direct.invalid", "evil", "v", "download", "600", "ne", fmt.Sprint(ts2)),
+		"sig": k.sign(t, k.id, "http://direct.invalid", "evil", "v", "direct", "600", "ne", fmt.Sprint(ts2)),
 	}
 	resp, _ := c.do(http.MethodPost, "/v1/nodes/register", body, nil)
 	if resp.StatusCode != http.StatusUnauthorized {

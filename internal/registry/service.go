@@ -129,13 +129,12 @@ func (s *Service) MailboxPop(ctx context.Context, toNode string, auth PopAuth) (
 	return entries, nil
 }
 
-// RegisterInput 注册/心跳请求。node_id 即公钥,sig 对 BuildPayload(
-// node_id,url,name,version,caps,ttl_seconds,nonce,ts) 的 Ed25519 签名。
-// 名录扩展段(Discoverable/PublicURL/BoxPub)任一出现时,sig 改对扩展负载
-// BuildPayload(旧八字段,discoverable(1/0),public_url,box_pub)——双格式
-// 向后兼容:旧客户端不带=不可发现。缺省(未出现)字段注册时 sticky 保留
-// 既有名录状态(federation 心跳/p2pc 直传注册与名录注册共写同一 node_id,
-// 非显式字段不得互踩)。
+// RegisterInput 注册/心跳请求。node_id 即公钥,sig 对扩展负载
+// BuildPayload(node_id,url,name,version,caps,ttl_seconds,nonce,ts,
+// discoverable(1/0),public_url,box_pub) 的 Ed25519 签名。
+// 名录字段缺省（Discoverable=nil 且 PublicURL/BoxPub 为空）表示「仅续租，
+// 不触碰既有名录状态」；显式携带才覆写（同一 node_id 可由直传注册与名录
+// 心跳共用，非名录注册不得互踩名录段）。
 type RegisterInput struct {
 	NodeID     string   `json:"node_id"`
 	URL        string   `json:"url"`
@@ -220,20 +219,18 @@ func (s *Service) RegisterNode(ctx context.Context, in RegisterInput, ip string)
 	if err != nil {
 		return store.Node{}, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
 	}
-	// 名录扩展段:任一出现即验扩展负载(旧签名拒绝),字段本身先行校验。
+	// 名录段校验先行；签名恒覆盖扩展负载（不再接受旧八字段格式）。
 	presence, err := validatePresence(in)
 	if err != nil {
 		return store.Node{}, fmt.Errorf("%w: %v", ErrInvalidRequest, err)
 	}
-	payload := BuildPayload(in.NodeID, in.URL, in.Name, in.Version,
-		strings.Join(in.Caps, ","), fmt.Sprint(in.TTLSeconds), in.Nonce, fmt.Sprint(in.TS))
-	if presence.extended {
-		disc := "0"
-		if presence.discoverable {
-			disc = "1"
-		}
-		payload = BuildPayload(string(payload), disc, presence.publicURL, presence.boxPub)
+	disc := "0"
+	if presence.discoverable {
+		disc = "1"
 	}
+	payload := BuildPayload(in.NodeID, in.URL, in.Name, in.Version,
+		strings.Join(in.Caps, ","), fmt.Sprint(in.TTLSeconds), in.Nonce, fmt.Sprint(in.TS),
+		disc, presence.publicURL, presence.boxPub)
 	if err := verifySig(pub, payload, in.Sig); err != nil {
 		return store.Node{}, err
 	}
@@ -259,8 +256,7 @@ func (s *Service) RegisterNode(ctx context.Context, in RegisterInput, ip string)
 		ID: in.NodeID, URL: in.URL, Name: name, Version: version, Caps: caps,
 		IP: ip, RegisteredAt: now, ExpiresAt: now.Add(ttl),
 	}
-	// 名录段 sticky:未携带扩展字段的注册(federation 心跳/p2pc 直传等旧格式
-	// 客户端)不触碰既有名录状态;显式携带才覆写。
+	// 名录段：未携带名录字段的注册只续租、不触碰既有名录状态；显式携带才覆写。
 	if prev, ok, gerr := s.p.Store.GetNode(ctx, in.NodeID); gerr == nil && ok {
 		if in.Discoverable == nil {
 			n.Discoverable = prev.Discoverable
@@ -277,7 +273,7 @@ func (s *Service) RegisterNode(ctx context.Context, in RegisterInput, ip string)
 		} else {
 			n.BoxPub = presence.boxPub
 		}
-	} else if in.Discoverable != nil {
+	} else {
 		n.Discoverable = presence.discoverable
 		n.PublicURL = presence.publicURL
 		n.BoxPub = presence.boxPub

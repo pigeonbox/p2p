@@ -57,8 +57,8 @@ type SyncVersion struct {
 	Count        uint64 `json:"count"`
 }
 
-// SyncEntry 同步索引条目（JSON 字段与设计稿 §4.2 对齐；Blocks 为 P3 可选扩展，
-// Version 为 P4 可选版本向量；旧条目缺省字段仍兼容）。
+// SyncEntry 同步索引条目（JSON 字段与设计稿 §4.2 对齐；Blocks 为可选块表，
+// Version 为可选版本向量）。
 type SyncEntry struct {
 	Name    string        `json:"name"`
 	Size    int64         `json:"size"`
@@ -179,7 +179,7 @@ func validateSyncEntryName(name string) error {
 }
 
 // validateSyncBlocks 校验块表（若提供）：连续覆盖 [0,size)、sha256 小写 hex、
-// 单块 ≤16MiB、块数 ≤2000；Block 为空表示旧索引未带块表（P2 兼容）。
+// 单块 ≤16MiB、块数 ≤2000；blocks 为空表示条目未带块表（块交换阶段跳过）。
 func validateSyncBlocks(name string, size int64, blocks []SyncBlock) error {
 	if len(blocks) == 0 {
 		return nil
@@ -429,7 +429,7 @@ func (f *FolderIndex) Upsert(name string, size, mtimeMS int64) (SyncEntry, error
 	return f.UpsertWithBlocks(name, size, mtimeMS, nil)
 }
 
-// UpsertWithBlocks 记录文件条目 + P3 块表（同值幂等；空 blocks 等价旧口径）。
+// UpsertWithBlocks 记录文件条目 + 块表（同值幂等；空 blocks 表示不带块表）。
 func (f *FolderIndex) UpsertWithBlocks(name string, size, mtimeMS int64, blocks []SyncBlock) (SyncEntry, error) {
 	if err := validateSyncEntryName(name); err != nil {
 		return SyncEntry{}, err
@@ -450,7 +450,7 @@ func (f *FolderIndex) UpsertWithBlocks(name string, size, mtimeMS int64, blocks 
 	oldSeq := f.seq
 	var ver []SyncVersion
 	if had {
-		ver = cloneSyncVersions(old.Version) // 旧 API 不改变版本向量（P4 写入走 UpdateFromScan）
+		ver = cloneSyncVersions(old.Version) // Upsert API 不改变版本向量（扫描器写入走 UpdateFromScan）
 	}
 	rec := SyncEntry{Name: name, Size: size, MtimeMS: mtimeMS, Seq: oldSeq + 1, Blocks: blocks, Version: ver}
 	f.entries[name] = rec

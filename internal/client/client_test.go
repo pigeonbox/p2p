@@ -472,24 +472,6 @@ func httpGet(url string) (int, error) {
 	return resp.StatusCode, nil
 }
 
-// TestRelayAddrDerivation 默认中继地址:registry 带端口时须换端口而非拼接。
-func TestRelayAddrDerivation(t *testing.T) {
-	cases := map[string]string{
-		"http://10.44.129.215:22346": "10.44.129.215:12347",
-		"http://10.44.129.215":       "10.44.129.215:12347",
-		"http://p2p:12346":           "p2p:12347",
-	}
-	for reg, want := range cases {
-		c, err := New(Options{Registry: reg, NodeKeyPath: filepath.Join(t.TempDir(), "k"), Quiet: !testLogEnabled()})
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got := c.relayAddr(); got != want {
-			t.Fatalf("registry=%s: relay=%s 期望 %s", reg, got, want)
-		}
-	}
-}
-
 // TestReceiverFirstRace 接收方先于发送方启动(解析首发 miss):
 // resolve 短重试应吃掉时序差,双方正常完成传输。
 func TestReceiverFirstRace(t *testing.T) {

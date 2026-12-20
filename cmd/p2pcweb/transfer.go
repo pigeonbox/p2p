@@ -49,7 +49,6 @@ type Event struct {
 	Busy  bool     `json:"busy,omitempty"`  // state：是否有传输进行中
 	Role  string   `json:"role,omitempty"`  // state：send | recv | send-pair | recv-pair
 	Exit  int      `json:"exit"`            // exit：子进程退出码（0=成功;勿加 omitempty,否则成功态被省略致前端误判失败）
-	Path  string   `json:"path,omitempty"`  // exit：接收落盘路径（首个,兼容旧前端）
 	Paths []string `json:"paths,omitempty"` // exit：接收落盘路径清单（多文件）
 	Err   string   `json:"err,omitempty"`   // exit：失败原因
 	Got   int64    `json:"got"`             // progress：已传字节
@@ -72,7 +71,6 @@ type Manager struct {
 	role        string // send | recv | send-pair | recv-pair
 	code        string
 	logLevel    string   // 传输子进程日志级别(透传 --log-level;空=不传,子进程走缺省/env)
-	donePath    string   // 首个落盘路径（兼容字段）
 	donePaths   []string // 全部落盘路径
 	cleanup     func()
 
@@ -187,8 +185,8 @@ func (m *Manager) Start(kind, registry, code, path, outDir, relay string, noPunc
 	if isPair {
 		startCode = "" // 配对码由子进程铸出后经 PAIR-CODE 标记行回传
 	}
-	m.cmd, m.stdin, m.running, m.pairPending, m.role, m.code, m.donePath, m.donePaths, m.cleanup =
-		cmd, stdin, true, false, kind, startCode, "", nil, cleanup
+	m.cmd, m.stdin, m.running, m.pairPending, m.role, m.code, m.donePaths, m.cleanup =
+		cmd, stdin, true, false, kind, startCode, nil, cleanup
 	m.mu.Unlock()
 
 	if !isPair {
@@ -224,10 +222,6 @@ func (m *Manager) pipe(r io.Reader) {
 			paths := parseDonePaths(line)
 			m.mu.Lock()
 			m.donePaths = paths
-			m.donePath = ""
-			if len(paths) > 0 {
-				m.donePath = paths[0]
-			}
 			m.mu.Unlock()
 			continue
 		}
@@ -348,7 +342,7 @@ func parsePairStateLine(line string) (string, bool) {
 }
 
 // parseDonePaths DONE 标记行 → 落盘路径清单。多文件以 \x1f 连接（路径可含
-// 空格，控制字节不会出现在文件名）；单文件形态与旧版逐字节一致。
+// 空格，控制字节不会出现在文件名）。
 func parseDonePaths(line string) []string {
 	v := strings.TrimSpace(strings.TrimPrefix(line, doneMarker))
 	if v == "" {
@@ -385,9 +379,8 @@ func (m *Manager) wait() {
 	err := m.cmd.Wait()
 	m.mu.Lock()
 	cleanup := m.cleanup
-	path := m.donePath
 	paths := m.donePaths
-	m.running, m.pairPending, m.role, m.code, m.donePath, m.donePaths, m.cleanup = false, false, "", "", "", nil, nil
+	m.running, m.pairPending, m.role, m.code, m.donePaths, m.cleanup = false, false, "", "", nil, nil
 	if m.stdin != nil {
 		_ = m.stdin.Close() // Wait 后子进程已退出,管道收尾(幂等)
 		m.stdin = nil
@@ -408,7 +401,7 @@ func (m *Manager) wait() {
 	if cleanup != nil {
 		cleanup()
 	}
-	m.broadcast(Event{Type: "exit", Exit: exitCode, Path: path, Paths: paths, Err: msg})
+	m.broadcast(Event{Type: "exit", Exit: exitCode, Paths: paths, Err: msg})
 }
 
 // resolveChildCode 子进程口令来源：--code 旗标（人工调试用）优先，其次

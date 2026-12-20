@@ -340,7 +340,7 @@ func writeErr(w http.ResponseWriter, status int, msg string) {
 
 // guard 令牌 + Host 校验。
 //
-// 凭据形态（p2p#58）：X-P2PCWEB 头（前端 sessionStorage / 旧客户端）或
+// 凭据形态（p2p#58）：X-P2PCWEB 头（前端 sessionStorage）或
 // HttpOnly 会话 Cookie（一次性配对码 / 页面内令牌表单换得）。**URL query
 // 里的长期令牌（?t=）已彻底不再接受**——它会把凭据写进浏览器历史、截图、
 // 反代 access log。首屏文档未认证时返回输入令牌/配对码的登录页，而不是

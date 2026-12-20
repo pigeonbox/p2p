@@ -18,10 +18,9 @@ import (
 // 对端判定=失败 ⇒ 对端不会拨入 ⇒ 监听无意义 ⇒ **立即**落中继。
 // 设计与取舍见 docs/S1-PARALLEL-FALLBACK.md；实测见 docs/SYMMETRIC-NAT-RETEST.md。
 //
-// 本文件三条判据：
-//   B：双方 punch 失败 + 对端支持判定 ⇒ 发送侧**立即**落中继（不等监听预算）；
-//   C：判定帧与候选帧可辨（分流正确，升级读帧才不会误把判定当 offer）；
-//   D：向后兼容：对端不广告能力 ⇒ 行为与改动前一致（仍等满监听预算）。
+// 本文件两条判据：
+//   B：双方 punch 失败 ⇒ 发送侧**立即**落中继（不等监听预算）；
+//   C：判定帧与候选帧可辨（分流正确，升级读帧才不会误把判定当 offer）。
 //
 // 兜底能力不丢由既有判据 sender_symmetric_fallback_test.go 保证
 // （对端 punch 成功并拨入 ⇒ 发送侧接住 ⇒ 直连成立）。
@@ -82,7 +81,7 @@ func joinPair(t *testing.T, f *fixture, ca, cb *Client, code string) (*channel, 
 //
 // ⚠️ 套接字必须是**真实**的：兜底监听要用它们等满预算，
 // 传 nil 会让 listenFirst 立刻失败 ⇒ 判据失去区分度。
-func newS1Lab(t *testing.T, f *fixture, verdictCap bool) *s1Lab {
+func newS1Lab(t *testing.T, f *fixture) *s1Lab {
 	t.Helper()
 	so := testOpts(f, "s1par-send")
 	so.PunchBudget = time.Second
@@ -129,8 +128,8 @@ func newS1Lab(t *testing.T, f *fixture, verdictCap bool) *s1Lab {
 		sa4: sa4, sa6: sa6, sb4: sb4, sb6: sb6,
 		session: make([]byte, 32),
 	}
-	lab.peerA = &candInfo{UDPLAN: lanCandidates(sb4), UDPLAN6: lanCandidates6(sb6), CertFP: fpB, VerdictCap: verdictCap}
-	lab.peerB = &candInfo{UDPLAN: lanCandidates(sa4), UDPLAN6: lanCandidates6(sa6), CertFP: fpA, VerdictCap: verdictCap}
+	lab.peerA = &candInfo{UDPLAN: lanCandidates(sb4), UDPLAN6: lanCandidates6(sb6), CertFP: fpB, VerdictCap: true, FamCap: true}
+	lab.peerB = &candInfo{UDPLAN: lanCandidates(sa4), UDPLAN6: lanCandidates6(sa6), CertFP: fpA, VerdictCap: true, FamCap: true}
 	return lab
 }
 
@@ -159,7 +158,7 @@ func injectPunchAlwaysFail(t *testing.T) {
 func TestS1ParallelFallsBackFastWhenPeerPunchFailed(t *testing.T) {
 	f := newFixture(t, true)
 	injectPunchAlwaysFail(t)
-	lab := newS1Lab(t, f, true)
+	lab := newS1Lab(t, f)
 
 	// 接收侧：punch 失败 ⇒ 落中继，并把判定「失败」发给发送侧。
 	done := make(chan struct{})
@@ -200,61 +199,10 @@ func TestS1ParallelFallsBackFastWhenPeerPunchFailed(t *testing.T) {
 	t.Logf("发送侧在 %s 内落中继（punch 1s + 对端判定往返）", elapsed)
 }
 
-// TestS1ParallelKeepsLegacyBehaviourWithoutVerdictCap 判据 D（**向后兼容**）：
-// 对端**不广告**判定能力（旧对端）⇒ 本侧不得读判定帧 ⇒ 行为与改动前一致：
-// 仍等满兜底监听预算再落中继。
-//
-// 风险面：若「能力位」门禁写错，发送侧会把**候选帧/升级 offer** 当判定读走
-// ⇒ 升级通道废掉 ⇒ 故这里同时断言「没有早退」。
-//
-// 慢用例（约 7s，等满 quicOpBudget）：断言「发送侧耗时 ≥ 4s」⇒ 说明没走早退路径。
-func TestS1ParallelKeepsLegacyBehaviourWithoutVerdictCap(t *testing.T) {
-	f := newFixture(t, true)
-	injectPunchAlwaysFail(t)
-	// verdictCap=false ⇒ 双方都不发/不读判定 ⇒ 旧行为。
-	lab := newS1Lab(t, f, false)
-
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		x, _, err := lab.cb.establish(&xswap{}, lab.sb4, lab.sb6, "", lab.session, lab.certB, lab.peerB, false, lab.chB, "")
-		_ = err
-		if x != nil && x.cleanup != nil {
-			x.cleanup()
-		}
-	}()
-
-	start := time.Now()
-	x, via, err := lab.ca.establish(&xswap{}, lab.sa4, lab.sa6, "", lab.session, lab.certA, lab.peerA, true, lab.chA, "")
-	elapsed := time.Since(start)
-	if err != nil {
-		t.Fatalf("发送侧 establish 失败: %v", err)
-	}
-	if x != nil && x.cleanup != nil {
-		defer x.cleanup()
-	}
-	if !strings.Contains(via, "relay") {
-		t.Fatalf("发送侧未落中继(via=%q)", via)
-	}
-	if elapsed < 4*time.Second {
-		t.Fatalf("发送侧 %s 就落中继：未等监听预算 ⇒ 与旧对端的兼容行为不一致（且可能读走了非判定帧）", elapsed)
-	}
-	select {
-	case <-done:
-	case <-time.After(20 * time.Second):
-		t.Fatal("接收侧 20s 内未结束")
-	}
-	t.Logf("旧对端（无判定能力）行为保持：等满监听预算后落中继，耗时 %s", elapsed)
-}
-
-// TestBuildCandidatesAdvertisesVerdictCap 判据 F（**能力位必须真的置上**）：
-// 判定互告靠候选里的 VerdictCap 告知对端 ⇒ 漏置 ⇒ 对端永不发判定
-// ⇒ 发送侧照旧空转满监听预算（真机实验台实测：漏置时 TTFB 17.4s / S1 窗口 9s）。
-//
-// ⚠️ 这条判据是被**真机实验台**逼出来的：判据 B 手工构造候选（带能力位）⇒ 绿；
-// 而生产路径 buildCandidates 漏置 ⇒ 真机侧毫无变化 ⇒ 单元判据全绿却功能未生效。
-// ⇒ 凡「能力靠字段传递」的机制，都要有一条钉在**生产构造点**上的判据。
-func TestBuildCandidatesAdvertisesVerdictCap(t *testing.T) {
+// TestBuildCandidatesAdvertisesPunchCaps 能力声明必须真的置上：
+// 候选里的 VerdictCap/FamCap 是 v6 协议固定能力声明；漏置会让仍按能力位
+// 决策的已部署 v6 端点退回旧路径。判据钉在**生产构造点** buildCandidates 上。
+func TestBuildCandidatesAdvertisesPunchCaps(t *testing.T) {
 	f := newFixture(t, false)
 	c := mustRootfixClient(t, testOpts(f, "verdict-cap"))
 	// 真实套接字：buildCandidates 内的反射查询要用它（nil 会 panic）。
@@ -264,8 +212,8 @@ func TestBuildCandidatesAdvertisesVerdictCap(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = sock.Close() })
 	ci := c.buildCandidates(sock, nil, "")
-	if !ci.VerdictCap {
-		t.Fatal("buildCandidates 未置 VerdictCap ⇒ 对端不会发判定 ⇒ 发送侧照旧空转满监听预算")
+	if !ci.VerdictCap || !ci.FamCap {
+		t.Fatal("buildCandidates 未置 VerdictCap/FamCap ⇒ 已部署 v6 端点不会发带族自述/回执")
 	}
 }
 
@@ -277,7 +225,7 @@ func TestVerdictFrameDiscrimination(t *testing.T) {
 	copy(k[:], []byte("s1par-verdict-key-32bytes!!"))
 
 	// 候选帧不得被误判为判定帧。
-	plain, err := json.Marshal(&candInfo{UDPLAN: []string{"10.0.0.1:1234"}, VerdictCap: true})
+	plain, err := json.Marshal(&candInfo{UDPLAN: []string{"10.0.0.1:1234"}, VerdictCap: true, FamCap: true})
 	if err != nil {
 		t.Fatal(err)
 	}

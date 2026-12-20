@@ -34,7 +34,7 @@ func TestCapabilitiesJSON(t *testing.T) {
 			seen[name] = true
 		}
 	}
-	for _, want := range []string{"send", "recv", "devices", "doctor", "capabilities", "version"} {
+	for _, want := range []string{"send", "recv", "devices", "sync", "sync-folder", "doctor", "capabilities", "version"} {
 		if !seen[want] {
 			t.Fatalf("commands 缺 %q", want)
 		}
@@ -46,7 +46,7 @@ func TestCapabilitiesJSON(t *testing.T) {
 			evSet[s] = true
 		}
 	}
-	for _, want := range []string{"code", "peer", "progress", "trust", "text", "daemon_started", "daemon_stopped", "done", "error"} {
+	for _, want := range []string{"code", "peer", "progress", "trust", "text", "daemon_started", "daemon_stopped", "sync_scan", "done", "error"} {
 		if !evSet[want] {
 			t.Fatalf("json_events 缺 %q", want)
 		}
@@ -59,7 +59,7 @@ func TestCapabilitiesJSON(t *testing.T) {
 			codeSet[s] = true
 		}
 	}
-	for _, want := range []string{"version_mismatch", "device_revoked", "timeout", "command_failed"} {
+	for _, want := range []string{"version_mismatch", "device_revoked", "peer_not_trusted", "timeout", "command_failed"} {
 		if !codeSet[want] {
 			t.Fatalf("error_event.codes 缺 %q", want)
 		}

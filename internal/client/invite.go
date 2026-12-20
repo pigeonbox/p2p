@@ -32,11 +32,11 @@ const mailboxInterval = 5 * time.Second
 // 最长该时长)。
 const mailboxLease = 10 * time.Minute
 
-// registerPresence 带名录段注册/心跳(discoverable=false 时旧格式,
-// sticky 不触碰既有名录状态)。
+// registerPresence 带名录段注册/心跳；discoverable=false 时不携带名录字段
+// （仅续租，保留既有名录状态）。
 func (r *registryAPI) registerPresence(ctx context.Context, n *nodeIdentity, name string, ttl time.Duration, discoverable bool) error {
 	boxPubHex := ""
-	disc := ""
+	disc := "0"
 	if discoverable {
 		pub, err := BoxPubHex(n.priv)
 		if err != nil {
@@ -51,13 +51,13 @@ func (r *registryAPI) registerPresence(ctx context.Context, n *nodeIdentity, nam
 		"caps": []string{"direct"}, "ttl_seconds": int64(ttl / time.Second),
 		"nonce": "p2pc-" + fmt.Sprintf("%d", time.Now().UnixNano()), "ts": time.Now().Unix(),
 	}
-	payload := []string{n.id, "http://direct.invalid", name, ver, "direct",
-		fmt.Sprintf("%d", int64(ttl/time.Second)), body["nonce"].(string), fmt.Sprintf("%d", body["ts"].(int64))}
 	if discoverable {
 		body["discoverable"] = true
 		body["box_pub"] = boxPubHex
-		payload = append(payload, disc, "", boxPubHex) // public_url 留空(sticky 保留既有)
 	}
+	payload := []string{n.id, "http://direct.invalid", name, ver, "direct",
+		fmt.Sprintf("%d", int64(ttl/time.Second)), body["nonce"].(string), fmt.Sprintf("%d", body["ts"].(int64)),
+		disc, "", boxPubHex} // public_url 留空保留既有
 	body["sig"] = n.sign(registry.BuildPayload(payload...))
 	return r.do(ctx, "POST", "/v1/nodes/register", body, nil)
 }

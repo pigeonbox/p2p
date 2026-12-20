@@ -60,7 +60,7 @@ func (f *fixture) register(t *testing.T, n testNode, ttlSec int64) {
 		Caps: []string{"download"}, TTLSeconds: ttlSec, Nonce: "n", TS: time.Now().Unix(),
 	}
 	in.Sig = n.sign(t, in.NodeID, in.URL, in.Name, in.Version, "download",
-		itoa(in.TTLSeconds), in.Nonce, itoa(in.TS))
+		itoa(in.TTLSeconds), in.Nonce, itoa(in.TS), "0", "", "")
 	if _, err := f.svc.RegisterNode(context.Background(), in, "10.0.0.1"); err != nil {
 		t.Fatalf("注册失败: %v", err)
 	}
@@ -144,13 +144,13 @@ func TestRegisterTokenMode(t *testing.T) {
 	svc := New(Params{Store: st, RequireToken: "secret", MinNodeTTL: time.Minute, MaxNodeTTL: time.Hour, MaxAnnounces: 1, MaxAnnounceTTL: time.Hour})
 	n := newNode(t)
 	in := RegisterInput{NodeID: n.id, URL: "https://x.com", TTLSeconds: 600, Nonce: "n", TS: time.Now().Unix(), Token: "wrong"}
-	in.Sig = n.sign(t, in.NodeID, in.URL, "", "", "", itoa(600), "n", itoa(in.TS))
+	in.Sig = n.sign(t, in.NodeID, in.URL, "", "", "", itoa(600), "n", itoa(in.TS), "0", "", "")
 	if _, err := svc.RegisterNode(context.Background(), in, "1.1.1.1"); !errors.Is(err, ErrUnauthorized) {
 		t.Fatalf("期望 ErrUnauthorized,得到: %v", err)
 	}
 	in.Token = "secret"
 	in.TS = time.Now().Unix()
-	in.Sig = n.sign(t, in.NodeID, in.URL, "", "", "", itoa(600), "n", itoa(in.TS))
+	in.Sig = n.sign(t, in.NodeID, in.URL, "", "", "", itoa(600), "n", itoa(in.TS), "0", "", "")
 	if _, err := svc.RegisterNode(context.Background(), in, "1.1.1.1"); err != nil {
 		t.Fatalf("正确 token 应通过: %v", err)
 	}

@@ -65,8 +65,7 @@ type Relay struct {
 	Port int
 	// Pool 中继池（p2p#89 / Layer A2，2026-12-13 D3 豁免）：多中继地址
 	// （host:port 列表，**配置序=优先级**）。空=缺省单中继：/health 以
-	// relay_pool **单元素**列表自发现，行为与旧版逐字一致（老客户端仍读
-	// relay_port，零感知）。列表走配置文件——viper AutomaticEnv 对列表
+	// relay_pool **单元素**列表自发现。列表走配置文件——viper AutomaticEnv 对列表
 	// 语义不可靠，刻意不提供 env 面。
 	Pool []string
 	// MbpsPerChannel 单信道带宽上限（Mbps,0=不限）。

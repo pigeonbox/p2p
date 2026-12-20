@@ -147,7 +147,7 @@ const maxZstdDecodeBytes = 2 << 20
 
 // zstd 编解码器:EncodeAll/DecodeAll 无状态,进程级复用且并发安全。
 // WithEncoderCRC(false)：外层 wire AEAD + 每文件 sha256 已覆盖完整性，zstd 帧内
-// xxhash64 CRC 冗余（省 4B/帧与校验 CPU）；标准解码器兼容无 CRC 帧，跨版本互通。
+// xxhash64 CRC 冗余（省 4B/帧与校验 CPU）；标准 zstd 解码器可解码无 CRC 帧。
 var (
 	zEnc, _ = zstd.NewWriter(nil,
 		zstd.WithEncoderConcurrency(1), zstd.WithEncoderLevel(zstd.SpeedFastest),
@@ -424,10 +424,8 @@ func sendAll(getX srcGetter, paths []string, progress func(sent, total int64), b
 	useHashAfter := total >= hashAfterMinTotal
 
 	x := getX()
-	// v5 实质增益:manifest 按 512KB 目标分片发送,文件数不再受 wire 单帧
-	// 1MB 上限约束(v4 是单帧装全量清单 ⇒ 大目录会撞 MaxMessageSize)。
-	// 协商已强制双端同版 ⇒ 这里**无需按 agreed 分流**——删掉版本兼容逻辑
-	// 换来的正是这个简化。单片时 more 不出字段,出帧与 v4 逐字节一致。
+	// manifest 按 512KB 目标分片发送,文件数不受 wire 单帧 1MB 上限约束。
+	// 协商强制双端同版 ⇒ 无需按 agreed 分流；单片时 more 不出字段。
 	parts := splitManifestEntries(entries)
 	for i, part := range parts {
 		meta, _ := json.Marshal(manifestMsg{
