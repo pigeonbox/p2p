@@ -265,3 +265,123 @@ func TestFetchHealthStatus(t *testing.T) {
 		t.Fatal("非 200 应报错")
 	}
 }
+
+// TestDiagnoseDevicesAuditSyncChecks 设备表/审计链/同步计划索引只读自检：
+// 缺失 ok；损坏/篡改/断链 fail-closed；正常 ok。
+func TestDiagnoseDevicesAuditSyncChecks(t *testing.T) {
+	dir := t.TempDir()
+	devPath := filepath.Join(dir, "devices.json")
+	keyPath := filepath.Join(dir, "node.key")
+	writeKey(t, keyPath, strings.Repeat("ab", 32))
+
+	// 缺失：全部 ok
+	if c := checkDevices(devPath); c.Status != CheckOK || !strings.Contains(c.Detail, "尚未登记") {
+		t.Fatalf("缺设备表应 ok: %+v", c)
+	}
+	if c := checkAudit(devPath); c.Status != CheckOK {
+		t.Fatalf("缺审计日志应 ok: %+v", c)
+	}
+	if c := checkSyncIndexes(devPath); c.Status != CheckOK || !strings.Contains(c.Detail, "未配置") {
+		t.Fatalf("缺同步计划应 ok: %+v", c)
+	}
+
+	// 正常设备表 + 审计链 + 同步计划/索引
+	st, err := OpenDeviceStore(devPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := testNodeID("diag")
+	if _, err := st.Trust(id, "NAS", make([]byte, 32)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Revoke(testNodeID("rev"), "lost"); err != nil {
+		t.Fatal(err)
+	}
+	if err := AppendAudit(DefaultAuditLogPath(devPath), AuditEvent{Event: "device_trusted", NodeID: id, Detail: "x"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := AppendAudit(DefaultAuditLogPath(devPath), AuditEvent{Event: "device_revoked", NodeID: testNodeID("rev"), Detail: "lost"}); err != nil {
+		t.Fatal(err)
+	}
+	if c := checkDevices(devPath); c.Status != CheckOK || !strings.Contains(c.Detail, "trusted=1 revoked=1") {
+		t.Fatalf("设备表检查异常: %+v", c)
+	}
+	if c := checkAudit(devPath); c.Status != CheckOK || !strings.Contains(c.Detail, "checked=2") {
+		t.Fatalf("审计链检查异常: %+v", c)
+	}
+	pst, err := OpenSyncPlanStore(devPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	folderID := strings.Repeat("ab", 16)
+	if _, err := pst.Add(SyncPlan{FolderID: folderID, PeerNodeID: id, Root: dir, Interval: "30s"}); err != nil {
+		t.Fatal(err)
+	}
+	idx, err := OpenFolderIndex(devPath, folderID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := idx.PutBatch([]SyncEntry{
+		{Name: "a.txt", Size: 1, MtimeMS: 1},
+		{Name: "a.txt.sync-conflict-aaaa-1", Size: 1, MtimeMS: 1},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if c := checkSyncIndexes(devPath); c.Status != CheckOK || !strings.Contains(c.Detail, "同步计划 1 个") ||
+		!strings.Contains(c.Detail, "冲突副本 1") {
+		t.Fatalf("同步计划检查异常: %+v", c)
+	}
+
+	// 设备表损坏 → fail
+	corruptDev := filepath.Join(dir, "corrupt-devices.json")
+	if err := os.WriteFile(corruptDev, []byte("{broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if c := checkDevices(corruptDev); c.Status != CheckFail {
+		t.Fatalf("损坏设备表应 fail: %+v", c)
+	}
+	// 审计链篡改 → fail
+	auditPath := DefaultAuditLogPath(devPath)
+	b, err := os.ReadFile(auditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(b)), "\n")
+	lines[0] = strings.Replace(lines[0], `"detail":"x"`, `"detail":"tampered"`, 1)
+	if err := os.WriteFile(auditPath, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if c := checkAudit(devPath); c.Status != CheckFail || !strings.Contains(c.Detail, "破损") {
+		t.Fatalf("篡改审计链应 fail: %+v", c)
+	}
+	// 同步计划损坏 → fail；索引损坏 → fail
+	planPath := SyncPlanPath(devPath)
+	if err := os.WriteFile(planPath, []byte("{broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if c := checkSyncIndexes(devPath); c.Status != CheckFail {
+		t.Fatalf("损坏同步计划应 fail: %+v", c)
+	}
+	corruptDir := filepath.Join(dir, "corrupt-sync")
+	if err := os.MkdirAll(filepath.Join(corruptDir, "sync"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(corruptDir, "sync", "plans.json"),
+		[]byte(`{"version":1,"plans":[{"folder_id":"`+folderID+`","peer_node_id":"`+id+`","root":"/tmp","interval":"30s"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(corruptDir, "sync", folderID+".json"), []byte("{broken"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if c := checkSyncIndexes(corruptDir); c.Status != CheckFail {
+		t.Fatalf("损坏同步索引应 fail: %+v", c)
+	}
+	// Diagnose 整体包含新增检查项
+	checks := Diagnose(Options{Registry: "http://127.0.0.1:1", NodeKeyPath: keyPath, DevicesPath: devPath}, 150*time.Millisecond)
+	m := byName(checks)
+	for _, name := range []string{"devices", "audit", "sync"} {
+		if _, ok := m[name]; !ok {
+			t.Fatalf("Diagnose 缺 %s 检查项", name)
+		}
+	}
+}

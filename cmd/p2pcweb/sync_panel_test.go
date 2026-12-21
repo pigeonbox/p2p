@@ -246,4 +246,52 @@ func TestSyncPanelRunEndToEnd(t *testing.T) {
 		}
 		time.Sleep(30 * time.Millisecond)
 	}
+
+	// 后台自动同步守护：开启后立即按计划跑一轮（A 新增文件 → B 拉取）；
+	// 关闭后状态复位且持久化到配置。
+	if err := os.WriteFile(filepath.Join(rootA, "daemon.txt"), []byte("auto-daemon"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bDone2 := make(chan error, 1)
+	go func() {
+		_, berr := cb.SyncFolderCycle(aID, folderID, idxB, rootB, nil)
+		bDone2 <- berr
+	}()
+	resp, body = apiDo(t, "POST", ts.URL+"/api/sync/daemon", "tk", map[string]bool{"enabled": true})
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"running":true`) {
+		t.Fatalf("enable daemon: %d %s", resp.StatusCode, body)
+	}
+	select {
+	case berr := <-bDone2:
+		if berr != nil {
+			t.Fatalf("B 侧 daemon 同步失败: %v", berr)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("B 侧 daemon 同步 30s 未完成")
+	}
+	daemonDone := false
+	deadline = time.After(15 * time.Second)
+	for !daemonDone {
+		select {
+		case ev := <-events:
+			if ev.Type == "sync_done" && ev.FolderID == folderID && ev.BytesServed == int64(len("auto-daemon")) {
+				daemonDone = true
+			}
+			if ev.Type == "sync_error" && ev.FolderID == folderID {
+				t.Fatalf("daemon 同步事件报错: %+v", ev)
+			}
+		case <-deadline:
+			t.Fatal("15s 未收到 daemon sync_done 事件")
+		}
+	}
+	if got, err := os.ReadFile(filepath.Join(rootB, "daemon.txt")); err != nil || string(got) != "auto-daemon" {
+		t.Fatalf("B 落盘 daemon 文件不符: %q err=%v", got, err)
+	}
+	resp, body = apiDo(t, "POST", ts.URL+"/api/sync/daemon", "tk", map[string]bool{"enabled": false})
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"running":false`) {
+		t.Fatalf("disable daemon: %d %s", resp.StatusCode, body)
+	}
+	if fresh := newCfgStoreAt(filepath.Join(dir, "cfg.json")).get(); fresh.SyncDaemon {
+		t.Fatalf("关闭后 sync_daemon 应持久化为 false: %+v", fresh)
+	}
 }

@@ -29,8 +29,12 @@ func syncFolderUsage() {
 与已信任对端（双方先完成配对并 --trust）同步共享目录：
   1) 扫描本地根目录并更新同步索引（sync/<folder_id>.json）；
   2) 用设备表中的长期链路密钥派生 rendezvous code 完成公告/解析/PAKE；
-  3) 跑索引交换 + 块交换（只拉缺失/损坏块，支持 .sync-part 续传）。
+  3) 跑索引交换 + 块交换（只拉缺失/损坏块，支持 .sync-part 续传；
+     双方均支持时块帧自动 zstd 压缩，旧端自动回退原始帧）。
 双方需同时运行本命令；文件夹 ID 为 32 位 hex，双方必须一致。
+根目录 .p2pignore 可声明本地排除规则（gitignore-lite：每行 glob；无 / 按
+basename 任意深度、含 / 或前导 / 按根相对路径、尾随 / 仅目录；# 注释；
+.p2pignore 自身不同步）；被新忽略的既有共享文件下次扫描会墓碑化。
 --interval 缺省 0 = 一次性；>0 时每周期（扫描→同步）循环执行，直到
 SIGINT/SIGTERM 优雅停止（单周期失败输出 sync_error 并等待下一周期）。
 
@@ -204,8 +208,8 @@ func syncFolderCmd(args []string) {
 				"peer_node_id": rec.NodeID, "peer_short_id": peerShort,
 				"files_updated": stats.FilesUpdated, "files_skipped": stats.FilesSkipped,
 				"blocks_requested": stats.BlocksRequested, "blocks_received": stats.BlocksReceived,
-				"bytes_received": stats.BytesReceived,
-				"blocks_served":  stats.BlocksServed, "bytes_served": stats.BytesServed,
+				"bytes_received": stats.BytesReceived, "wire_bytes_received": stats.WireBytesReceived,
+				"blocks_served": stats.BlocksServed, "bytes_served": stats.BytesServed, "wire_bytes_served": stats.WireBytesServed,
 				"conflicts": stats.Conflicts,
 			})
 			return nil

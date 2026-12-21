@@ -420,7 +420,11 @@
           <button class="btn sm" id="sync-run-all">全部同步</button>
           <button class="btn sm ghost" id="sync-refresh">刷新</button>
         </div>
-        <p class="mini" style="margin:8px 0 0;">长期周期同步由 <span class="mono">p2pc sync-plan run</span> 承载；这里可管理计划并立即触发一轮同步（结果经 SSE 实时推送）。本地根目录须为已存在的普通目录。</p>
+        <p class="mini" style="margin:8px 0 0;">可按计划周期自动同步（后台守护 / CLI <span class="mono">p2pc sync-plan run</span>），也可立即触发一轮（结果经 SSE 实时推送）。本地根目录须为已存在的普通目录。</p>
+        <div class="hrow" style="margin-top:8px">
+          <label class="chk grow"><input type="checkbox" id="sync-daemon" /><span>后台自动同步（按计划周期 / watch 运行；增删计划自动重载）</span></label>
+        </div>
+        <div class="err" id="sync-daemon-err"></div>
         <details class="settings" open>
           <summary>新增同步计划</summary>
           <div class="hrow" style="margin-top:8px">
@@ -1553,6 +1557,8 @@
     function renderSync(data) {
       const sv = $('sync-sv');
       if (sv) sv.textContent = data.sync_subprotocol_version || '?';
+      const dm = $('sync-daemon');
+      if (dm) dm.checked = !!data.daemon_enabled;
       const sel = $('sync-peer');
       const prev = sel.value;
       sel.textContent = '';
@@ -1644,6 +1650,20 @@
     if ($('sync-refresh')) {
       $('sync-refresh').onclick = refreshSync;
       $('sync-run-all').onclick = () => runSync('');
+      if ($('sync-daemon')) {
+        $('sync-daemon').onchange = async function () {
+          const want = this.checked;
+          $('sync-daemon-err').textContent = '';
+          try {
+            await postJSON('sync/daemon', { enabled: want });
+            toast(want ? '已开启后台自动同步' : '已关闭后台自动同步');
+            refreshSync();
+          } catch (e) {
+            this.checked = !want;
+            $('sync-daemon-err').textContent = e.message || '切换后台自动同步失败';
+          }
+        };
+      }
       $('sync-add').onclick = async () => {
         $('sync-err').textContent = '';
         try {

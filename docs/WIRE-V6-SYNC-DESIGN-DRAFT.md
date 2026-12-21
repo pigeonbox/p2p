@@ -287,10 +287,14 @@
     双方同 folder 摘要相同即跳过该 folder 的完整快照/合并交换（`ModeSent/Recv=noop`、0 索引帧）；
     P3 块拉取/提供仍执行（坏块修复、缺失文件、.sync-part 续传不受影响）；
   - 测试 `TestSyncDigestFastPathSkipsIndexExchange`。
+- **已完成（五向自改进轮次，2026-12-21，v0.41.0）**：
+  - 自检：`client.Diagnose` 追加本地只读 `devices`/`audit`/`sync` 检查（未初始化 OK；损坏/篡改 fail）；
+  - p2pc-web 后台同步守护：`Config.SyncDaemon` + `POST /api/sync/daemon` + 页面开关，进程内按计划周期/watch 运行，计划增删热重载、优雅停止推 `sync_stopped`，端到端测试；
+  - 模糊/性质测试：`FuzzValidateSyncEntryName`/`FuzzParseSyncConfig`/`FuzzMergeSyncFolderSymmetric`/`FuzzAuditVerifyArbitrary`/`FuzzFolderDigestStable`；
+  - 块 zstd 压缩：`SyncHello.block_compress` 双方声明协商，旧端自动原始帧回退；`SyncBlockResponse.Compressed/WireSize`，专用 16MiB 上限解码器 + 长度/sha256 复验；`WireBytesReceived/WireBytesServed` 透出 CLI/web 事件；
+  - `.p2pignore` 本地排除：`ScanFolder` gitignore-lite 规则（basename/根相对路径/目录剪枝/注释；自身不同步；非法/符号链接/超大 fail-closed），新忽略既有文件转墓碑。
 - **未完成（流程/后续）**：外部安全评审签核（owner）、§7 v6 车队随包实际发车（hub#559/#517，待 soak 与 owner 拍板）、
   直连 QUIC 多流块级并行与吞吐压测；F4–F6 残留项后续版本评估。
 - **已知边界**：文本目前仅走普通口令会话（`--pair --text` 暂不支持，配对接收链路已具备
-  `postGateRecv` 文本分流但发送侧未接配对铸码）；P5 文本子命令/网页文本展示后置。P2 索引交换仍按
-  `index_id`+seq 线性谱系运行（P4 合并引擎/版本向量字段已就绪，接入 P2/P3 同步流程与真实冲突文件物化
-  为下一步）；P2/P3/P4 引擎已可由 `Client.SyncWithPeer` 通过 P1 设备表/链路密钥建立可信会话；
-  CLI/daemon 的配置/调度入口与 `CheckPeer` 钩子接线仍待后续。
+  `postGateRecv` 文本分流但发送侧未接配对铸码）；P5 文本子命令/网页文本展示后置。P2 sv2 版本向量合并
+  已接入 P2/P3 与 CLI/daemon/p2pc-web 入口（含 `CheckPeer` 钩子）；直连多流块级并行/吞吐压测未做。

@@ -110,6 +110,14 @@
 - P3 块修复仍独立执行：摘要相同也照常走块拉取/服务，坏块/缺失文件/.sync-part 续传修复不受影响（sync_blocks 测试全绿验证）；
 - 测试 `TestSyncDigestFastPathSkipsIndexExchange`（收敛后 noop/0 帧；一端版本变化摘要失配恢复 merge 并传播；合并后摘要再收敛）；全量测试/vet/lint/CI 绿；**v0.40.0 已发**。
 
+**2026-12-21 五向自改进轮次（用户「持续改进 5-10 轮 每次走不同方向」授权，PR #156 / v0.41.0）**：
+- 轮 1 **自检深化**：`p2pc doctor` 追加本地只读 `devices`（设备表损坏/高版本 fail、可信/已撤销计数）、`audit`（`audit.log` 哈希链校验，篡改/断链 fail）、`sync`（`plans.json`/索引损坏 fail、条目/冲突副本计数）；未初始化状态 OK 不误报；
+- 轮 2 **p2pc-web 后台同步守护**：`Config.SyncDaemon`（`sync_daemon`）持久化 + 页面开关 + `POST /api/sync/daemon`；进程内按 `plans.json` 每计划独立周期（同对端串行、`watch` 提前触发），`GET /api/sync` 返回 `daemon_enabled/daemon_running`，计划增删热重载，关闭/信号优雅停止并推 `sync_stopped`；端到端测试覆盖启停与落盘；
+- 轮 3 **同步模糊/性质测试**：新增 `fuzz_test.go` 五组 fuzz（条目名校验、SyncConfig 解析、merge 对称性/冲突计数/本地副本守衡、审计链任意输入校验、FolderIndex 摘要稳定）；
+- 轮 4 **同步块 zstd 压缩**：`SyncHello.block_compress` 协商（旧端自动原始帧回退）；`SyncBlockResponse.Compressed/WireSize`、专用 16MiB 上限 zstd 解码器；`SyncFolderTransferStats` 增 `WireBytesReceived/WireBytesServed` 并透出 CLI `done` 与 p2pc-web `sync_done`；
+- 轮 5 **`.p2pignore` 本地排除**：ScanFolder gitignore-lite 规则（basename 任意深度 / 根相对路径 / 目录剪枝 / `#` 注释；`.p2pignore` 自身不同步；符号链接/超大/非法 glob fail-closed），被新忽略的既有文件下次扫描转墓碑；
+- 全量测试/vet/lint/CI 绿；README/AI-USAGE/TROUBLESHOOTING/COMPAT-MATRIX 同步更新；**v0.41.0 已发**。**仍待流程项**：外部安全评审签核、soak 到期后经列车抬 NAS `P2PC_REF`。
+
 联邦（名录/信箱/口令联邦路由）**不在冻结范围内**，继续随 PigeonBox 产品迭代。
 
 ## 三阶段拆分路线

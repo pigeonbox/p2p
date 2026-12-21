@@ -10,6 +10,7 @@ package client
 import (
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -39,6 +40,108 @@ func normalizeDevicePrefix(prefix string) (string, error) {
 	return p, nil
 }
 
+const (
+	syncIgnoreFileName = ".p2pignore"
+	maxSyncIgnoreBytes = 1 << 20
+	maxSyncIgnoreRules = 10000
+)
+
+type syncIgnoreRule struct {
+	pattern  string
+	anchored bool // 含 / 或前导 /：相对根目录匹配；否则按 basename 任意深度匹配
+	dirOnly  bool // 尾随 /：仅匹配目录（目录整棵跳过）
+	baseOnly bool
+}
+
+type syncIgnoreMatcher struct{ rules []syncIgnoreRule }
+
+// loadSyncIgnore 读取根目录 .p2pignore（gitignore-lite）：
+//   - 每行一个路径 glob（path.Match），空行与 # 开头为注释；
+//   - 无 / 的模式按 basename 任意深度匹配；含 / 或前导 / 的模式按相对根路径匹配；
+//   - 尾随 / 仅匹配目录（跳过整棵子树）；
+//   - .p2pignore 自身不参与同步；符号链接/超大/非法 glob fail-closed。
+func loadSyncIgnore(root string) (*syncIgnoreMatcher, error) {
+	p := filepath.Join(root, syncIgnoreFileName)
+	fi, err := os.Lstat(p)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("读取 %s: %w", syncIgnoreFileName, err)
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("拒绝符号链接 %s", syncIgnoreFileName)
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s 不是普通文件", syncIgnoreFileName)
+	}
+	if fi.Size() > maxSyncIgnoreBytes {
+		return nil, fmt.Errorf("%s 过大: %d 字节 > %d", syncIgnoreFileName, fi.Size(), maxSyncIgnoreBytes)
+	}
+	data, err := os.ReadFile(p)
+	if err != nil {
+		return nil, fmt.Errorf("读取 %s: %w", syncIgnoreFileName, err)
+	}
+	var rules []syncIgnoreRule
+	for i, raw := range strings.Split(string(data), "\n") {
+		line := strings.TrimSpace(strings.TrimSuffix(raw, "\r"))
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		r := syncIgnoreRule{}
+		if strings.HasPrefix(line, "/") {
+			r.anchored = true
+			line = strings.TrimPrefix(line, "/")
+		}
+		if strings.HasSuffix(line, "/") {
+			r.dirOnly = true
+			line = strings.TrimSuffix(line, "/")
+		}
+		if line == "" {
+			return nil, fmt.Errorf("%s 第 %d 行规则为空", syncIgnoreFileName, i+1)
+		}
+		if _, merr := path.Match(line, "x"); merr != nil {
+			return nil, fmt.Errorf("%s 第 %d 行规则非法 %q: %w", syncIgnoreFileName, i+1, line, merr)
+		}
+		r.pattern = line
+		if strings.Contains(line, "/") {
+			r.anchored = true
+		}
+		r.baseOnly = !r.anchored
+		rules = append(rules, r)
+		if len(rules) > maxSyncIgnoreRules {
+			return nil, fmt.Errorf("%s 规则超过上限 %d", syncIgnoreFileName, maxSyncIgnoreRules)
+		}
+	}
+	if len(rules) == 0 {
+		return nil, nil
+	}
+	return &syncIgnoreMatcher{rules: rules}, nil
+}
+
+// ignored 判断相对路径（ToSlash）是否被忽略；目录命中由调用方 SkipDir 整棵剪枝。
+func (m *syncIgnoreMatcher) ignored(rel string, isDir bool) bool {
+	if m == nil {
+		return false
+	}
+	base := path.Base(rel)
+	for _, r := range m.rules {
+		if r.dirOnly && !isDir {
+			continue
+		}
+		target := rel
+		if r.baseOnly {
+			target = base
+		} else if !r.anchored {
+			continue
+		}
+		if ok, _ := path.Match(r.pattern, target); ok {
+			return true
+		}
+	}
+	return false
+}
+
 // ScanFolder 扫描本地共享目录并返回条目（按相对路径排序；不含墓碑/符号链接/.sync-part）。
 // Version 初始值为 {DevicePrefix, 1}；实际版本递增由 UpdateFromScan 基于旧条目完成。
 func ScanFolder(root string, opt SyncScanOptions) ([]SyncEntry, error) {
@@ -63,6 +166,10 @@ func ScanFolder(root string, opt SyncScanOptions) ([]SyncEntry, error) {
 	if err != nil {
 		return nil, err
 	}
+	ignore, err := loadSyncIgnore(absRoot)
+	if err != nil {
+		return nil, fmt.Errorf("扫描 %s: %w", absRoot, err)
+	}
 	var entries []SyncEntry
 	err = filepath.WalkDir(absRoot, func(p string, d os.DirEntry, werr error) error {
 		if werr != nil {
@@ -70,6 +177,23 @@ func ScanFolder(root string, opt SyncScanOptions) ([]SyncEntry, error) {
 		}
 		if d.Type()&os.ModeSymlink != 0 {
 			return nil // 不跟随、不记录符号链接
+		}
+		rel, rerr := filepath.Rel(absRoot, p)
+		if rerr != nil {
+			return rerr
+		}
+		name := filepath.ToSlash(rel)
+		if name == "." {
+			return nil
+		}
+		if name == syncIgnoreFileName {
+			return nil // 本地忽略规则不参与同步
+		}
+		if ignore.ignored(name, d.IsDir()) {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
 		}
 		if d.IsDir() {
 			return nil
@@ -81,11 +205,6 @@ func ScanFolder(root string, opt SyncScanOptions) ([]SyncEntry, error) {
 		if !info.Mode().IsRegular() {
 			return nil // 跳过设备/FIFO/socket 等
 		}
-		rel, rerr := filepath.Rel(absRoot, p)
-		if rerr != nil {
-			return rerr
-		}
-		name := filepath.ToSlash(rel)
 		if strings.HasSuffix(name, ".sync-part") {
 			return nil // 内部临时文件
 		}

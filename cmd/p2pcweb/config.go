@@ -22,6 +22,9 @@ type Config struct {
 	// Presence opt-in 近场发现（R2；默认关）：开启后局域网广播/监听
 	// kind=presence（零码材料），仅用于「我的设备」页附近列表，不自动连接。
 	Presence bool `json:"presence"`
+	// SyncDaemon 后台同步计划守护（默认关）：开启后按 sync/plans.json 的
+	// 每条计划周期/watch 自动同步，事件经 SSE 推送；长期运行建议配合服务守护。
+	SyncDaemon bool `json:"sync_daemon,omitempty"`
 }
 
 func configPath() (string, error) {

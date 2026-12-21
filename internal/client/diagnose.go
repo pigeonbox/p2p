@@ -53,6 +53,15 @@ func Diagnose(opt Options, timeout time.Duration) []Check {
 		}
 	}
 	checks := []Check{checkKey(opt.NodeKeyPath)}
+	devPath := opt.DevicesPath
+	if strings.TrimSpace(devPath) == "" {
+		devPath = ResolveDeviceStorePath(opt.NodeKeyPath)
+	}
+	checks = append(checks,
+		checkDevices(devPath),
+		checkAudit(devPath),
+		checkSyncIndexes(devPath),
+	)
 
 	// 注册中心:全部基址逐一探测。全通 ok;部分通 warn(failover 仍可用);
 	// 全断 fail(公告/解析/信道全断,传输必败)。relay_pool 取主基址——与生产
@@ -119,6 +128,85 @@ func Diagnose(opt Options, timeout time.Duration) []Check {
 		})
 	}
 	return checks
+}
+
+// checkDevices 设备表自检：损坏/高版本 fail-closed；不存在视为尚未初始化（ok）。
+func checkDevices(devPath string) Check {
+	start := time.Now()
+	ms := func() int64 { return time.Since(start).Milliseconds() }
+	st, err := OpenDeviceStore(devPath)
+	if err != nil {
+		return Check{Name: "devices", Status: CheckFail, MS: ms(),
+			Detail: fmt.Sprintf("设备表不可用（%s）: %v", devPath, err)}
+	}
+	var trusted, revoked int
+	for _, rec := range st.Snapshot() {
+		switch rec.State {
+		case DeviceStateTrusted:
+			trusted++
+		case DeviceStateRevoked:
+			revoked++
+		}
+	}
+	detail := fmt.Sprintf("设备表可用（%s）: trusted=%d revoked=%d", devPath, trusted, revoked)
+	if trusted == 0 && revoked == 0 {
+		detail = fmt.Sprintf("设备表尚未登记设备（%s）", devPath)
+	}
+	return Check{Name: "devices", Status: CheckOK, MS: ms(), Detail: detail}
+}
+
+// checkAudit 审计哈希链自检：缺失/空（无事件）ok；篡改/删行/断链/损坏 fail。
+func checkAudit(devPath string) Check {
+	start := time.Now()
+	ms := func() int64 { return time.Since(start).Milliseconds() }
+	auditPath := DefaultAuditLogPath(devPath)
+	vr, err := VerifyAuditFile(auditPath)
+	if err != nil {
+		return Check{Name: "audit", Status: CheckFail, MS: ms(),
+			Detail: fmt.Sprintf("审计日志校验失败（%s）: %v", auditPath, err)}
+	}
+	if !vr.OK {
+		return Check{Name: "audit", Status: CheckFail, MS: ms(),
+			Detail: fmt.Sprintf("审计哈希链破损（%s）: %s（断点 %s）", auditPath, vr.Reason, vr.FirstBrokenID)}
+	}
+	if vr.Checked == 0 && vr.Legacy == 0 {
+		return Check{Name: "audit", Status: CheckOK, MS: ms(),
+			Detail: fmt.Sprintf("审计日志尚未产生事件（%s）", auditPath)}
+	}
+	return Check{Name: "audit", Status: CheckOK, MS: ms(),
+		Detail: fmt.Sprintf("审计哈希链完整（%s）: checked=%d legacy=%d", auditPath, vr.Checked, vr.Legacy)}
+}
+
+// checkSyncIndexes 同步计划/索引自检：计划或索引损坏 fail-closed；缺失/空 ok。
+func checkSyncIndexes(devPath string) Check {
+	start := time.Now()
+	ms := func() int64 { return time.Since(start).Milliseconds() }
+	pst, err := OpenSyncPlanStore(devPath)
+	if err != nil {
+		return Check{Name: "sync", Status: CheckFail, MS: ms(),
+			Detail: fmt.Sprintf("同步计划不可用（%s）: %v", SyncPlanPath(devPath), err)}
+	}
+	plans := pst.List()
+	if len(plans) == 0 {
+		return Check{Name: "sync", Status: CheckOK, MS: ms(), Detail: "未配置同步计划"}
+	}
+	totalEntries, conflicts := 0, 0
+	for _, p := range plans {
+		idx, ierr := OpenFolderIndex(devPath, p.FolderID)
+		if ierr != nil {
+			return Check{Name: "sync", Status: CheckFail, MS: ms(),
+				Detail: fmt.Sprintf("同步计划 %s 索引不可用: %v", p.FolderID[:8], ierr)}
+		}
+		entries := idx.Snapshot()
+		totalEntries += len(entries)
+		for _, e := range entries {
+			if strings.Contains(e.Name, ".sync-conflict-") {
+				conflicts++
+			}
+		}
+	}
+	return Check{Name: "sync", Status: CheckOK, MS: ms(),
+		Detail: fmt.Sprintf("同步计划 %d 个 · 索引条目 %d · 冲突副本 %d", len(plans), totalEntries, conflicts)}
 }
 
 // checkKey 节点密钥三态:存在且格式正确(ok)/缺失但目录可写(ok,首用自建)/

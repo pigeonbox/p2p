@@ -53,6 +53,9 @@ type SyncHello struct {
 	// 相同即跳过该 folder 的索引快照交换（P3 块修复仍执行）；旧端忽略/不发送
 	// 该字段时自然回退完整合并交换（sv2 内向后兼容增量）。
 	FolderDigests map[string]string `json:"folder_digests,omitempty"`
+	// BlockCompress 可选：本端支持 zstd 压缩块帧（MsgSyncResponse.Compressed）。
+	// 旧端忽略/不发送该字段时块帧保持原始明文（sv2 内向后兼容增量）。
+	BlockCompress bool `json:"block_compress,omitempty"`
 }
 
 // SyncConfig 合并结果确认/索引状态（MsgSyncConfig 21）。
@@ -129,6 +132,8 @@ type SyncSessionResult struct {
 	MaxFrameBytes int // 收发帧明文(含 type)最大字节数，用于分片上限断言
 	Folders       []SyncFolderStats
 	ConflictPlans map[string]*SyncFolderConflictPlan
+	// PeerBlockCompress 对端 hello 声明支持 zstd 压缩块帧（双方都声明才启用）。
+	PeerBlockCompress bool
 }
 
 type syncSession struct {
@@ -329,7 +334,7 @@ func (s *syncSession) handshake() ([]string, error) {
 	}
 	hello := SyncHello{
 		SV: SyncSubprotocolVersion, NodeID: s.selfID, Folders: selfFolders,
-		Client: s.opt.Client, FolderDigests: digests,
+		Client: s.opt.Client, FolderDigests: digests, BlockCompress: true,
 	}
 	var body []byte
 	var err error
@@ -357,6 +362,7 @@ func (s *syncSession) handshake() ([]string, error) {
 	if !IsValidNodeID(peer.NodeID) || strings.ToLower(strings.TrimSpace(peer.NodeID)) != s.peerID {
 		return nil, s.fail("", "peer_mismatch", "hello node_id 与预期可信设备不符")
 	}
+	s.res.PeerBlockCompress = peer.BlockCompress
 	out := make([]string, 0, len(peer.Folders))
 	seen := make(map[string]bool, len(peer.Folders))
 	for _, fid := range peer.Folders {

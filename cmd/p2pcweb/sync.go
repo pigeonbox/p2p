@@ -6,13 +6,16 @@ package main
 // 同步；长期周期同步仍由 CLI `p2pc sync-plan run` / supervisor 承载。
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/oekit/concurrency/async"
@@ -114,9 +117,14 @@ func (s *Server) handleSyncList(w http.ResponseWriter, _ *http.Request) {
 	s.syncMu.Lock()
 	running := s.syncRunning
 	s.syncMu.Unlock()
+	daemonEnabled := false
+	if s.cfg != nil {
+		daemonEnabled = s.cfg.get().SyncDaemon
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"path": pst.Path(), "plans": views, "peers": peers,
-		"running": running, "sync_subprotocol_version": client.SyncSubprotocolVersion,
+		"running": running, "daemon_enabled": daemonEnabled, "daemon_running": s.syncDaemonRunning(),
+		"sync_subprotocol_version": client.SyncSubprotocolVersion,
 	})
 }
 
@@ -180,6 +188,7 @@ func (s *Server) handleSyncPlanAdd(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	s.reloadSyncDaemonIfEnabled()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"plan": s.buildSyncPlanView(added, dst, devPath), "path": pst.Path(),
 	})
@@ -207,6 +216,7 @@ func (s *Server) handleSyncPlanRemove(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "同步计划不存在")
 		return
 	}
+	s.reloadSyncDaemonIfEnabled()
 	writeJSON(w, http.StatusOK, map[string]any{"removed": true, "plan": removed})
 }
 
@@ -276,10 +286,6 @@ func (s *Server) handleSyncRun(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "未配置直传注册中心：请先在「设备直传 → 连接设置」保存注册中心地址")
 		return
 	}
-	opt := client.Options{
-		Registry: reg, NodeKeyPath: s.nodeKeyPath, DevicesPath: devPath,
-		RelayAddr: s.relay, DisablePunch: s.noPunch, Quiet: true,
-	}
 	s.syncMu.Lock()
 	if s.syncRunning {
 		s.syncMu.Unlock()
@@ -301,34 +307,209 @@ func (s *Server) handleSyncRun(w http.ResponseWriter, r *http.Request) {
 			s.syncRunning = false
 			s.syncMu.Unlock()
 		}()
-		c, cerr := client.New(opt)
-		if cerr != nil {
-			s.publishSyncEvent(Event{Type: "sync_error", FolderID: selected[0].FolderID, Err: "初始化同步客户端: " + cerr.Error()})
-			return
-		}
-		for _, p := range selected {
-			idx, oerr := client.OpenFolderIndex(devPath, p.FolderID)
-			if oerr != nil {
-				s.publishSyncEvent(Event{Type: "sync_error", FolderID: p.FolderID, PeerShortID: client.ShortNodeID(p.PeerNodeID), Err: "打开索引: " + oerr.Error()})
-				continue
-			}
-			peerShort := client.ShortNodeID(p.PeerNodeID)
-			cyc, runErr := c.SyncFolderCycle(p.PeerNodeID, p.FolderID, idx, p.Root, func(scan client.SyncScanUpdateResult) {
-				s.publishSyncEvent(Event{
-					Type: "sync_scan", FolderID: p.FolderID, PeerShortID: peerShort,
-					Added: scan.Added, Updated: scan.Updated, Deleted: scan.Deleted, Unchanged: scan.Unchanged,
-				})
-			})
-			if runErr != nil {
-				s.publishSyncEvent(Event{Type: "sync_error", FolderID: p.FolderID, PeerShortID: peerShort, Err: runErr.Error()})
-				continue
-			}
-			s.publishSyncEvent(Event{
-				Type: "sync_done", FolderID: p.FolderID, PeerShortID: peerShort,
-				FilesUpdated: cyc.Stats.FilesUpdated, FilesSkipped: cyc.Stats.FilesSkipped,
-				Conflicts:     cyc.Stats.Conflicts,
-				BytesReceived: cyc.Stats.BytesReceived, BytesServed: cyc.Stats.BytesServed,
-			})
+		for i, p := range selected {
+			_ = s.syncPlanOnce(p, i+1, strings.TrimSpace(in.Registry))
 		}
 	})
+}
+
+// syncPlanOnce 执行单个计划的一轮同步并推送 SSE 事件（手动运行与后台守护共用）。
+func (s *Server) syncPlanOnce(p client.SyncPlan, cycle int, registryOverride string) error {
+	devPath := s.syncDevicesPath()
+	reg := strings.TrimSpace(registryOverride)
+	if reg == "" && s.cfg != nil {
+		reg = strings.TrimSpace(s.cfg.get().Registry)
+	}
+	if reg == "" {
+		err := fmt.Errorf("未配置直传注册中心：请先在「设备直传 → 连接设置」保存注册中心地址")
+		s.publishSyncEvent(Event{Type: "sync_error", FolderID: p.FolderID, PeerShortID: client.ShortNodeID(p.PeerNodeID), Err: err.Error()})
+		return err
+	}
+	opt := client.Options{
+		Registry: reg, NodeKeyPath: s.nodeKeyPath, DevicesPath: devPath,
+		RelayAddr: s.relay, DisablePunch: s.noPunch, Quiet: true,
+	}
+	c, err := client.New(opt)
+	if err != nil {
+		err = fmt.Errorf("初始化同步客户端: %w", err)
+		s.publishSyncEvent(Event{Type: "sync_error", FolderID: p.FolderID, PeerShortID: client.ShortNodeID(p.PeerNodeID), Err: err.Error()})
+		return err
+	}
+	idx, err := client.OpenFolderIndex(devPath, p.FolderID)
+	if err != nil {
+		err = fmt.Errorf("打开索引: %w", err)
+		s.publishSyncEvent(Event{Type: "sync_error", FolderID: p.FolderID, PeerShortID: client.ShortNodeID(p.PeerNodeID), Err: err.Error()})
+		return err
+	}
+	peerShort := client.ShortNodeID(p.PeerNodeID)
+	cyc, err := c.SyncFolderCycle(p.PeerNodeID, p.FolderID, idx, p.Root, func(scan client.SyncScanUpdateResult) {
+		s.publishSyncEvent(Event{
+			Type: "sync_scan", FolderID: p.FolderID, PeerShortID: peerShort,
+			Added: scan.Added, Updated: scan.Updated, Deleted: scan.Deleted, Unchanged: scan.Unchanged,
+		})
+	})
+	if err != nil {
+		s.publishSyncEvent(Event{Type: "sync_error", FolderID: p.FolderID, PeerShortID: peerShort, Err: err.Error()})
+		return err
+	}
+	s.publishSyncEvent(Event{
+		Type: "sync_done", FolderID: p.FolderID, PeerShortID: peerShort,
+		FilesUpdated: cyc.Stats.FilesUpdated, FilesSkipped: cyc.Stats.FilesSkipped,
+		Conflicts:     cyc.Stats.Conflicts,
+		BytesReceived: cyc.Stats.BytesReceived, BytesServed: cyc.Stats.BytesServed,
+		WireBytesReceived: cyc.Stats.WireBytesReceived, WireBytesServed: cyc.Stats.WireBytesServed,
+	})
+	return nil
+}
+
+func (s *Server) syncDaemonRunning() bool {
+	s.daemonMu.Lock()
+	defer s.daemonMu.Unlock()
+	return s.daemonRunning
+}
+
+// startSyncDaemon 启动后台计划守护（按 plans.json 每条计划周期/watch 循环）。
+// ctx 取消后各计划 goroutine 在当前周期结束后退出并推 sync_stopped。
+func (s *Server) startSyncDaemon() error {
+	s.daemonMu.Lock()
+	defer s.daemonMu.Unlock()
+	if s.daemonRunning {
+		return nil
+	}
+	if s.cfg == nil {
+		return errors.New("配置不可用")
+	}
+	if strings.TrimSpace(s.cfg.get().Registry) == "" {
+		return errors.New("未配置直传注册中心：请先在「设备直传 → 连接设置」保存注册中心地址")
+	}
+	devPath := s.syncDevicesPath()
+	pst, err := client.OpenSyncPlanStore(devPath)
+	if err != nil {
+		return fmt.Errorf("同步计划读取失败: %w", err)
+	}
+	plans := pst.List()
+	ctx, cancel := context.WithCancel(context.Background())
+	s.daemonCancel = cancel
+	s.daemonRunning = true
+	if len(plans) == 0 {
+		return nil
+	}
+	var locksMu sync.Mutex
+	peerLocks := map[string]*sync.Mutex{}
+	lockFor := func(peer string) *sync.Mutex {
+		locksMu.Lock()
+		defer locksMu.Unlock()
+		l := peerLocks[peer]
+		if l == nil {
+			l = &sync.Mutex{}
+			peerLocks[peer] = l
+		}
+		return l
+	}
+	for _, p := range plans {
+		p := p
+		async.GoSafeLabeled("p2pcweb-sync-daemon-"+p.FolderID[:8], func() {
+			interval, ierr := p.IntervalDuration()
+			if ierr != nil {
+				s.publishSyncEvent(Event{Type: "sync_error", FolderID: p.FolderID, PeerShortID: client.ShortNodeID(p.PeerNodeID), Err: ierr.Error()})
+				return
+			}
+			peerShort := client.ShortNodeID(p.PeerNodeID)
+			var triggers <-chan struct{}
+			if p.Watch {
+				fw, werr := client.WatchFolder(p.Root, 300*time.Millisecond)
+				if werr != nil {
+					s.publishSyncEvent(Event{Type: "sync_error", FolderID: p.FolderID, PeerShortID: peerShort, Err: "监听目录: " + werr.Error()})
+				} else {
+					defer func() { _ = fw.Close() }()
+					triggers = fw.Changes
+				}
+			}
+			lock := lockFor(p.PeerNodeID)
+			n := 0
+			for {
+				n++
+				lock.Lock()
+				_ = s.syncPlanOnce(p, n, "")
+				lock.Unlock()
+				timer := time.NewTimer(interval)
+				if triggers != nil {
+					select {
+					case <-ctx.Done():
+						timer.Stop()
+						s.publishSyncEvent(Event{Type: "sync_stopped", FolderID: p.FolderID, PeerShortID: peerShort})
+						return
+					case <-triggers:
+						timer.Stop()
+					case <-timer.C:
+					}
+				} else {
+					select {
+					case <-ctx.Done():
+						timer.Stop()
+						s.publishSyncEvent(Event{Type: "sync_stopped", FolderID: p.FolderID, PeerShortID: peerShort})
+						return
+					case <-timer.C:
+					}
+				}
+			}
+		})
+	}
+	return nil
+}
+
+func (s *Server) stopSyncDaemon() {
+	s.daemonMu.Lock()
+	cancel := s.daemonCancel
+	s.daemonCancel = nil
+	s.daemonRunning = false
+	s.daemonMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+}
+
+func (s *Server) reloadSyncDaemonIfEnabled() {
+	if s.cfg == nil || !s.cfg.get().SyncDaemon {
+		return
+	}
+	s.stopSyncDaemon()
+	if err := s.startSyncDaemon(); err != nil {
+		logf("⚠ 后台同步守护重载失败: %v", err)
+	}
+}
+
+func (s *Server) handleSyncDaemon(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Enabled bool `json:"enabled"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 4<<10)).Decode(&in); err != nil {
+		writeErr(w, http.StatusBadRequest, "请求体非法")
+		return
+	}
+	if s.cfg == nil {
+		writeErr(w, http.StatusInternalServerError, "配置不可用")
+		return
+	}
+	cfg := s.cfg.get()
+	if in.Enabled {
+		if err := s.startSyncDaemon(); err != nil {
+			writeErr(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		cfg.SyncDaemon = true
+		if err := s.cfg.set(cfg); err != nil {
+			s.stopSyncDaemon()
+			writeErr(w, http.StatusInternalServerError, "保存配置失败: "+err.Error())
+			return
+		}
+	} else {
+		s.stopSyncDaemon()
+		cfg.SyncDaemon = false
+		if err := s.cfg.set(cfg); err != nil {
+			writeErr(w, http.StatusInternalServerError, "保存配置失败: "+err.Error())
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"enabled": in.Enabled, "running": s.syncDaemonRunning()})
 }

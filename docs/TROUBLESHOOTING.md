@@ -20,6 +20,9 @@ p2pc doctor --registry http://r:12346 --json   # 机读(退出码 1=有阻断项
 | `reflector` | 同端口 UDP 反射器单发查询（打洞前提） | UDP 套接字不可用 |
 | `relay` | 中继 TCP 连通（地址推导与传输路径逐字同式） | —（单项只是 warn） |
 | `crossnet` | 合成判定：反射器与中继**同时**失效 | 跨网传输必败（同网段仍可 LAN 直连） |
+| `devices` | 本地设备表 `devices.json`（缺失/未登记=OK；损坏/高版本=fail） | 设备表损坏/高版本：备份并修复或移走（`PB_P2P_DEVICES_FILE` 可定位） |
+| `audit` | 本地 `audit.log` 哈希链校验（缺失/空=OK；篡改/断链/未入链=fail） | 审计日志破损：按 `devices audit --verify --json` 定位断点并保全证据 |
+| `sync` | 本地 `sync/plans.json` 与各计划索引（无计划=OK；损坏/高版本=fail） | 同步索引/计划损坏：备份后移走损坏文件并重建计划/索引 |
 
 自检只读：不创建密钥、不注册节点、不发公告。`warn` 不改退出码（降级仍可传）。
 
@@ -57,6 +60,8 @@ p2pc doctor --registry http://r:12346 --json   # 机读(退出码 1=有阻断项
 | registry 全挂、但同网段想配对（p2p#88 本地发现） | 两端 `--log-level debug` | 发送侧 `registry 公告失败,转本地发现（beacon）兜底`；接收侧 `注册中心均不可达,转本地发现（beacon）兜底`。卡住看：`LAN 未发现对端（beacon 窗口内无匹配盲值）` = 两端口令不一致 / beacon 端口被挡（`PB_P2P_BEACON_PORT`，缺省 41027/udp）；`LAN 拨入 … 拒绝` = 对方临时 TCP 端口不可达（主机防火墙）；`LAN 配对门连败` = 有人反复占位。**注意**：registry 可达但口令敲错仍走原快速报错（`解析: 全部注册中心均无该口令`），不会进兜底 |
 | 传输卡住不动（双方都没报错） | 两端 debug，看双方走的承载路径 | 控制面等待（manifest / meta / fileAck / final）**现在有 180s 上限**，超时即报 `manifest 接收: … i/o timeout` 这类明确错误，不会再无限期挂着。仍挂 ⇒ 读「传输挂死：承载路径不一致」一节 |
 | 配置不生效 | p2pd 启动日志 | 未识别键 → `未识别的配置键(将忽略,检查拼写): …`；`log.level` 非法**启动即拒**；启动 JSON 行 `log_level=…` 确认生效值。配置四方对账测试（setDefaults↔knownKeys↔结构体↔Load 实读）守「死配置」回归 |
+| 同步漏文件 / 被排除 | 查看同步根目录 `.p2pignore` | 规则语法：无 `/` 按 basename 任意深度、含 `/` 或前导 `/` 按根相对路径、尾随 `/` 仅目录、`#` 注释；`.p2pignore` 自身不同步；被新忽略的既有文件会墓碑化（两端删除传播） |
+| 同步流量未压缩 | 两端 `p2pc version --json` 与 `done` 字段 | 双方均须支持 `block_compress` 协商（v0.41+）；旧端自动原始帧回退不报错；`wire_bytes_received/wire_bytes_served` < `bytes_*` 即压缩生效（小文件/不可压缩数据不压缩） |
 
 
 ## 传输挂死：承载路径不一致

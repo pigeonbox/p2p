@@ -55,6 +55,7 @@ func syncPlanUsage() {
   - run    运行全部计划直到 SIGINT/SIGTERM：每计划独立周期循环（同对端多目录
            串行、不同对端并行）；单周期失败输出 sync_error 不终止；--watch
            计划额外用 fsnotify 监听本地文件变更并尽快触发（防抖，周期全扫兜底）；
+           扫描遵循根目录 .p2pignore 本地排除规则（见 sync-folder 用法）；
            优雅停止每个计划输出 sync_stopped（退出码 0）。
 --json：add/list/remove 输出单个 JSON 对象；run 输出 NDJSON 事件流
 （sync_scan/peer/done/sync_error/sync_stopped/error）。
@@ -352,8 +353,8 @@ func syncPlanCmd(args []string) {
 					"peer_node_id": p.PeerNodeID, "peer_short_id": peerShort,
 					"files_updated": stats.FilesUpdated, "files_skipped": stats.FilesSkipped,
 					"blocks_requested": stats.BlocksRequested, "blocks_received": stats.BlocksReceived,
-					"bytes_received": stats.BytesReceived,
-					"blocks_served":  stats.BlocksServed, "bytes_served": stats.BytesServed,
+					"bytes_received": stats.BytesReceived, "wire_bytes_received": stats.WireBytesReceived,
+					"blocks_served": stats.BlocksServed, "bytes_served": stats.BytesServed, "wire_bytes_served": stats.WireBytesServed,
 					"conflicts": stats.Conflicts,
 				})
 				return nil

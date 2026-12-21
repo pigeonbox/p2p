@@ -25,6 +25,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/klauspost/compress/zstd"
 	"github.com/pigeonbox/p2p/internal/wire"
 )
 
@@ -102,16 +103,21 @@ type SyncBlockRequest struct {
 	SHA256   string `json:"sha256"`
 }
 
-// SyncBlockResponse 块响应头（MsgSyncResponse 27；OK 后随 MsgSyncBlock 原始数据帧）。
+// SyncBlockResponse 块响应头（MsgSyncResponse 27；OK 后随 MsgSyncBlock 数据帧）。
+// 默认负载为原始块（Size 字节）；双方 hello 均声明 block_compress 且压缩收益
+// 为正时，Compressed=true、WireSize=压缩后字节数，帧负载为 zstd(原始块)，
+// Size/SHA256 始终描述原始块。
 type SyncBlockResponse struct {
-	FolderID string `json:"folder_id"`
-	Name     string `json:"name"`
-	Offset   int64  `json:"offset"`
-	Size     int64  `json:"size"`
-	SHA256   string `json:"sha256"`
-	OK       bool   `json:"ok"`
-	Code     string `json:"code,omitempty"`
-	Message  string `json:"message,omitempty"`
+	FolderID   string `json:"folder_id"`
+	Name       string `json:"name"`
+	Offset     int64  `json:"offset"`
+	Size       int64  `json:"size"`
+	SHA256     string `json:"sha256"`
+	OK         bool   `json:"ok"`
+	Compressed bool   `json:"compressed,omitempty"`
+	WireSize   int64  `json:"wire_size,omitempty"`
+	Code       string `json:"code,omitempty"`
+	Message    string `json:"message,omitempty"`
 }
 
 // SyncPullDone 一轮拉取结束哨兵（MsgSyncPullDone 29）；OK=false 表示请求方中止。
@@ -123,16 +129,28 @@ type SyncPullDone struct {
 
 // SyncFolderTransferStats 单文件夹块交换统计（拉取 + 提供两侧）。
 type SyncFolderTransferStats struct {
-	FolderID        string
-	FilesUpdated    int
-	FilesSkipped    int
-	BlocksRequested int
-	BlocksReceived  int
-	BytesReceived   int64
-	BlocksServed    int
-	BytesServed     int64
-	Conflicts       int // 合并阶段产生的并发冲突副本数（见 SyncFolderStats.Conflicts）
+	FolderID          string
+	FilesUpdated      int
+	FilesSkipped      int
+	BlocksRequested   int
+	BlocksReceived    int
+	BytesReceived     int64
+	BlocksServed      int
+	BytesServed       int64
+	WireBytesReceived int64 // 块线上负载字节（压缩时 < BytesReceived；不含响应头）
+	WireBytesServed   int64 // 块线上负载字节（压缩时 < BytesServed）
+	Conflicts         int   // 合并阶段产生的并发冲突副本数（见 SyncFolderStats.Conflicts）
 }
+
+// 同步块专用 zstd 编解码器：DecodeAll 明文上限为 maxSyncBlockBytes（16MiB），
+// 高于传输层 maxZstdDecodeBytes（2MiB）；CRC 关（外层 wire AEAD + 块 sha256 已覆盖）。
+var (
+	syncZEnc, _ = zstd.NewWriter(nil,
+		zstd.WithEncoderConcurrency(1), zstd.WithEncoderLevel(zstd.SpeedFastest),
+		zstd.WithEncoderCRC(false))
+	syncZDec, _ = zstd.NewReader(nil,
+		zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxMemory(maxSyncBlockBytes))
+)
 
 // SyncFileSessionResult 同步索引 + 块交换会话结果。
 type SyncFileSessionResult struct {
@@ -358,6 +376,7 @@ func RunSyncFileSession(ctrl *wire.Conn, opt SyncSessionOptions, roots map[strin
 		return res, err
 	}
 	initiator := selfID < peerID
+	compress := indexRes.PeerBlockCompress
 	indexStats := make(map[string]SyncFolderStats, len(indexRes.Folders))
 	for _, fs := range indexRes.Folders {
 		indexStats[fs.FolderID] = fs
@@ -371,20 +390,20 @@ func RunSyncFileSession(ctrl *wire.Conn, opt SyncSessionOptions, roots map[strin
 		root := normRoots[fid]
 		st := SyncFolderTransferStats{FolderID: fid, Conflicts: indexStats[fid].Conflicts}
 		if initiator {
-			if err := pullFolderBlocks(ctrl, fid, idx, root, opt.CheckPeer, &st); err != nil {
+			if err := pullFolderBlocks(ctrl, fid, idx, root, opt.CheckPeer, &st, compress); err != nil {
 				res.Folders = append(res.Folders, st)
 				return res, err
 			}
-			if err := serveFolderBlocks(ctrl, fid, idx, root, opt.CheckPeer, &st); err != nil {
+			if err := serveFolderBlocks(ctrl, fid, idx, root, opt.CheckPeer, &st, compress); err != nil {
 				res.Folders = append(res.Folders, st)
 				return res, err
 			}
 		} else {
-			if err := serveFolderBlocks(ctrl, fid, idx, root, opt.CheckPeer, &st); err != nil {
+			if err := serveFolderBlocks(ctrl, fid, idx, root, opt.CheckPeer, &st, compress); err != nil {
 				res.Folders = append(res.Folders, st)
 				return res, err
 			}
-			if err := pullFolderBlocks(ctrl, fid, idx, root, opt.CheckPeer, &st); err != nil {
+			if err := pullFolderBlocks(ctrl, fid, idx, root, opt.CheckPeer, &st, compress); err != nil {
 				res.Folders = append(res.Folders, st)
 				return res, err
 			}
@@ -394,7 +413,7 @@ func RunSyncFileSession(ctrl *wire.Conn, opt SyncSessionOptions, roots map[strin
 	return res, nil
 }
 
-func pullFolderBlocks(ctrl *wire.Conn, fid string, idx *FolderIndex, root string, checkPeer func() error, stats *SyncFolderTransferStats) (retErr error) {
+func pullFolderBlocks(ctrl *wire.Conn, fid string, idx *FolderIndex, root string, checkPeer func() error, stats *SyncFolderTransferStats, compress bool) (retErr error) {
 	if err := syncCheckPeer(checkPeer, ctrl, fid); err != nil {
 		return err
 	}
@@ -413,7 +432,7 @@ func pullFolderBlocks(ctrl *wire.Conn, fid string, idx *FolderIndex, root string
 		if len(e.Blocks) == 0 {
 			continue // 条目未带块表：本阶段不搬运（扫描器写入块表后可同步）
 		}
-		if err := pullOneFileBlocks(ctrl, fid, e, root, checkPeer, stats); err != nil {
+		if err := pullOneFileBlocks(ctrl, fid, e, root, checkPeer, stats, compress); err != nil {
 			var le *syncLocalError
 			if errors.As(err, &le) {
 				_ = sendSyncBlockError(ctrl, fid, "pull_failed", le.Error())
@@ -458,7 +477,7 @@ func ensureEmptySyncedFile(root, name string, stats *SyncFolderTransferStats) er
 	return nil
 }
 
-func pullOneFileBlocks(ctrl *wire.Conn, fid string, e SyncEntry, root string, checkPeer func() error, stats *SyncFolderTransferStats) error {
+func pullOneFileBlocks(ctrl *wire.Conn, fid string, e SyncEntry, root string, checkPeer func() error, stats *SyncFolderTransferStats, compress bool) error {
 	target, err := syncTargetPath(root, e.Name)
 	if err != nil {
 		return localSyncErr(err)
@@ -537,7 +556,7 @@ func pullOneFileBlocks(ctrl *wire.Conn, fid string, e SyncEntry, root string, ch
 			return err // syncCheckPeer 已向对端发 SyncError（*syncPeerError）
 		}
 		stats.BlocksRequested++
-		data, rerr := requestBlockFromPeer(ctrl, fid, e.Name, blk)
+		data, rerr := requestBlockFromPeer(ctrl, fid, e.Name, blk, compress, stats)
 		if rerr != nil {
 			_ = f.Close()
 			var le *syncLocalError
@@ -579,7 +598,7 @@ func pullOneFileBlocks(ctrl *wire.Conn, fid string, e SyncEntry, root string, ch
 	return nil
 }
 
-func requestBlockFromPeer(ctrl *wire.Conn, fid, name string, blk SyncBlock) ([]byte, error) {
+func requestBlockFromPeer(ctrl *wire.Conn, fid, name string, blk SyncBlock, compress bool, stats *SyncFolderTransferStats) ([]byte, error) {
 	req := SyncBlockRequest{FolderID: fid, Name: name, Offset: blk.Offset, Size: blk.Size, SHA256: blk.SHA256}
 	body, err := json.Marshal(req)
 	if err != nil {
@@ -616,8 +635,20 @@ func requestBlockFromPeer(ctrl *wire.Conn, fid, name string, blk SyncBlock) ([]b
 	if resp.Size <= 0 || resp.Size > maxSyncBlockBytes {
 		return nil, localSyncErr(fmt.Errorf("块响应大小非法: %d", resp.Size))
 	}
-	data := make([]byte, 0, resp.Size)
-	for int64(len(data)) < resp.Size {
+	wireLen := resp.Size
+	if resp.Compressed {
+		if !compress {
+			return nil, localSyncErr(fmt.Errorf("块响应压缩未协商"))
+		}
+		if resp.WireSize <= 0 || resp.WireSize > resp.Size {
+			return nil, localSyncErr(fmt.Errorf("块压缩大小非法: wire=%d raw=%d", resp.WireSize, resp.Size))
+		}
+		wireLen = resp.WireSize
+	} else if resp.WireSize != 0 {
+		return nil, localSyncErr(fmt.Errorf("未压缩块响应携带 wire_size=%d", resp.WireSize))
+	}
+	data := make([]byte, 0, wireLen)
+	for int64(len(data)) < wireLen {
 		typ, chunk, derr := ctrl.ReadMsgWithDeadline(ctrlWaitBudget)
 		if derr != nil {
 			return nil, fmt.Errorf("块数据接收: %w", derr)
@@ -628,10 +659,21 @@ func requestBlockFromPeer(ctrl *wire.Conn, fid, name string, blk SyncBlock) ([]b
 		if typ != wire.MsgSyncBlock {
 			return nil, localSyncErr(fmt.Errorf("期望 sync_block 帧, 得到 type=%d", typ))
 		}
-		if len(chunk) == 0 || int64(len(chunk)) > syncBlockChunkSize || int64(len(data))+int64(len(chunk)) > resp.Size {
-			return nil, localSyncErr(fmt.Errorf("块数据分片非法: len=%d 已收=%d/%d", len(chunk), len(data), resp.Size))
+		if len(chunk) == 0 || int64(len(chunk)) > syncBlockChunkSize || int64(len(data))+int64(len(chunk)) > wireLen {
+			return nil, localSyncErr(fmt.Errorf("块数据分片非法: len=%d 已收=%d/%d", len(chunk), len(data), wireLen))
 		}
 		data = append(data, chunk...)
+	}
+	stats.WireBytesReceived += wireLen
+	if resp.Compressed {
+		plain, derr := syncZDec.DecodeAll(data, nil)
+		if derr != nil {
+			return nil, localSyncErr(fmt.Errorf("块 zstd 解压失败: %w", derr))
+		}
+		if int64(len(plain)) != resp.Size {
+			return nil, localSyncErr(fmt.Errorf("块解压长度不符: %d != %d", len(plain), resp.Size))
+		}
+		data = plain
 	}
 	sum := sha256.Sum256(data)
 	if hex.EncodeToString(sum[:]) != blk.SHA256 {
@@ -640,7 +682,7 @@ func requestBlockFromPeer(ctrl *wire.Conn, fid, name string, blk SyncBlock) ([]b
 	return data, nil
 }
 
-func serveFolderBlocks(ctrl *wire.Conn, fid string, idx *FolderIndex, root string, checkPeer func() error, stats *SyncFolderTransferStats) error {
+func serveFolderBlocks(ctrl *wire.Conn, fid string, idx *FolderIndex, root string, checkPeer func() error, stats *SyncFolderTransferStats, compress bool) error {
 	for {
 		typ, body, err := ctrl.ReadMsgWithDeadline(ctrlWaitBudget)
 		if err != nil {
@@ -667,7 +709,7 @@ func serveFolderBlocks(ctrl *wire.Conn, fid string, idx *FolderIndex, root strin
 			if jerr := json.Unmarshal(body, &req); jerr != nil {
 				return sendSyncBlockError(ctrl, fid, "bad_request", "块请求 JSON 非法")
 			}
-			if err := serveOneBlock(ctrl, fid, idx, root, req, checkPeer, stats); err != nil {
+			if err := serveOneBlock(ctrl, fid, idx, root, req, checkPeer, stats, compress); err != nil {
 				return err
 			}
 		default:
@@ -676,7 +718,7 @@ func serveFolderBlocks(ctrl *wire.Conn, fid string, idx *FolderIndex, root strin
 	}
 }
 
-func serveOneBlock(ctrl *wire.Conn, fid string, idx *FolderIndex, root string, req SyncBlockRequest, checkPeer func() error, stats *SyncFolderTransferStats) error {
+func serveOneBlock(ctrl *wire.Conn, fid string, idx *FolderIndex, root string, req SyncBlockRequest, checkPeer func() error, stats *SyncFolderTransferStats, compress bool) error {
 	if err := syncCheckPeer(checkPeer, ctrl, fid); err != nil {
 		return err
 	}
@@ -735,22 +777,32 @@ func serveOneBlock(ctrl *wire.Conn, fid string, idx *FolderIndex, root string, r
 	if hex.EncodeToString(sum[:]) != req.SHA256 {
 		return sendSyncBlockError(ctrl, fid, "hash_mismatch", "提供方文件块 sha256 与索引不符")
 	}
-	resp, _ := json.Marshal(SyncBlockResponse{
+	hdr := SyncBlockResponse{
 		FolderID: fid, Name: req.Name, Offset: req.Offset, Size: req.Size, SHA256: req.SHA256, OK: true,
-	})
+	}
+	payload := data
+	if compress && len(data) > 0 {
+		if comp := syncZEnc.EncodeAll(data, nil); len(comp) > 0 && len(comp) < len(data) {
+			payload = comp
+			hdr.Compressed = true
+			hdr.WireSize = int64(len(comp))
+		}
+	}
+	resp, _ := json.Marshal(hdr)
 	if err := ctrl.WriteMsg(wire.MsgSyncResponse, resp); err != nil {
 		return fmt.Errorf("块响应头发送: %w", err)
 	}
-	for off := 0; off < len(data); off += syncBlockChunkSize {
+	for off := 0; off < len(payload); off += syncBlockChunkSize {
 		end := off + syncBlockChunkSize
-		if end > len(data) {
-			end = len(data)
+		if end > len(payload) {
+			end = len(payload)
 		}
-		if err := ctrl.WriteMsg(wire.MsgSyncBlock, data[off:end]); err != nil {
+		if err := ctrl.WriteMsg(wire.MsgSyncBlock, payload[off:end]); err != nil {
 			return fmt.Errorf("块数据帧发送: %w", err)
 		}
 	}
 	stats.BlocksServed++
 	stats.BytesServed += req.Size
+	stats.WireBytesServed += int64(len(payload))
 	return nil
 }
