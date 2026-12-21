@@ -68,3 +68,36 @@ func TestWatchFolderTriggersOnChangeAndSubdir(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// TestWatchFolderMovedDirIntoRoot 从外部 rename 移入根目录的子目录应自动补递归
+// watch（Create|Rename），随后该子目录内新建文件也能触发变更通知。
+func TestWatchFolderMovedDirIntoRoot(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "root")
+	outside := filepath.Join(base, "outside")
+	for _, d := range []string{root, outside} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(outside, "pre.txt"), []byte("pre"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	w, err := WatchFolder(root, 50*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = w.Close() }()
+	if err := os.Rename(outside, filepath.Join(root, "moved")); err != nil {
+		t.Fatal(err)
+	}
+	waitWatchTrigger(t, w.Changes, 3*time.Second)
+	// 清空残留通知，再在移入目录内写新文件：只有补上递归 watch 才会触发。
+	for len(w.Changes) > 0 {
+		<-w.Changes
+	}
+	if err := os.WriteFile(filepath.Join(root, "moved", "new.txt"), []byte("new"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	waitWatchTrigger(t, w.Changes, 3*time.Second)
+}

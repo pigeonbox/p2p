@@ -118,6 +118,12 @@
 - 轮 5 **`.p2pignore` 本地排除**：ScanFolder gitignore-lite 规则（basename 任意深度 / 根相对路径 / 目录剪枝 / `#` 注释；`.p2pignore` 自身不同步；符号链接/超大/非法 glob fail-closed），被新忽略的既有文件下次扫描转墓碑；
 - 全量测试/vet/lint/CI 绿；README/AI-USAGE/TROUBLESHOOTING/COMPAT-MATRIX 同步更新；**v0.41.0 已发**。**仍待流程项**：外部安全评审签核、soak 到期后经列车抬 NAS `P2PC_REF`。
 
+**2026-12-21 续自改进轮次 6–8（用户「继续 你来弄吧」授权，PR #157 / v0.42.0）**：
+- 轮 6 **watcher 可靠性**：`Create|Rename` 后目标为目录（新建/从外部移入）均补递归 watch；监听错误（如 inotify 溢出）在无待触发防抖定时器时安排一次尽快全扫（防错误风暴饿死；周期全扫兜底）；新增移入目录递归触发测试；
+- 轮 7 **同步状态可观测**：新增 `client.SummarizeSyncFolderIndex` 只读摘要（索引缺失返回零值不生成随机 index_id，损坏在 Error 返回原因；p2pc-web 与 CLI 共用）；`sync-plan list --json/human` 增 peer_name/peer_state 与索引摘要（条目/墓碑/冲突/seq/更新时间），列表逐行展示；p2pc-web 同步面板展示守护运行态与索引更新时间、`sync_done` 日志展示块压缩节省；CLI 人读完成行显示冲突副本与压缩节省字节；
+- 轮 8 **扫描并发与缓冲复用**：`ScanFolder` 文件块哈希按 Workers 并发（默认 min(NumCPU,4)、上限 32、负值拒绝；输出排序确定性一致）；`ComputeSyncBlocks`/`inspectMissingBlocks` 复用单缓冲减少分配；新增并发确定性测试；
+- 全量测试/vet/lint/CI 绿；README/AI-USAGE/COMPAT-MATRIX/WIRE-V6 更新；**v0.42.0 已发**。**仍待流程项**：外部安全评审签核、soak 到期后经列车抬 NAS `P2PC_REF`。
+
 联邦（名录/信箱/口令联邦路由）**不在冻结范围内**，继续随 PigeonBox 产品迭代。
 
 ## 三阶段拆分路线

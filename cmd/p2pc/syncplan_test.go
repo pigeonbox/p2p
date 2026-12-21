@@ -59,7 +59,8 @@ func TestSyncPlanCLIAddListRemove(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &listDoc); err != nil {
 		t.Fatalf("list --json 非 JSON: %v\n%s", err, out)
 	}
-	if len(listDoc.Plans) != 1 || listDoc.Plans[0].FolderID != folderID {
+	if len(listDoc.Plans) != 1 || listDoc.Plans[0].FolderID != folderID ||
+		listDoc.Plans[0].PeerState != client.DeviceStateTrusted || listDoc.Plans[0].Index.Entries != 0 {
 		t.Fatalf("list 输出异常: %+v", listDoc)
 	}
 

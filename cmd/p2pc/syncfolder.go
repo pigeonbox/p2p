@@ -216,8 +216,7 @@ func syncFolderCmd(args []string) {
 		}
 		fmt.Printf("%s✓ 同步完成: 对端 %s（%s…）· 文件夹 %s\n",
 			label, peerShort, rec.NodeID[:12], fid)
-		fmt.Printf("  拉取: %d 文件 / %d 字节 · 提供: %d 字节\n",
-			stats.FilesUpdated, stats.BytesReceived, stats.BytesServed)
+		fmt.Println(formatSyncHumanStats(stats))
 		return nil
 	}
 
@@ -240,4 +239,24 @@ func syncFolderCmd(args []string) {
 			fmt.Printf("同步循环已停止（完成 %d 个周期）\n", cycles)
 		},
 	)
+}
+
+// formatSyncHumanStats 人读同步统计行：含冲突副本数与块压缩节省字节。
+func formatSyncHumanStats(stats client.SyncFolderTransferStats) string {
+	line := fmt.Sprintf("  拉取: %d 文件 / %d 字节 · 提供: %d 字节",
+		stats.FilesUpdated, stats.BytesReceived, stats.BytesServed)
+	if stats.Conflicts > 0 {
+		line += fmt.Sprintf(" · 冲突副本: %d", stats.Conflicts)
+	}
+	var saved int64
+	if stats.WireBytesReceived > 0 && stats.WireBytesReceived < stats.BytesReceived {
+		saved += stats.BytesReceived - stats.WireBytesReceived
+	}
+	if stats.WireBytesServed > 0 && stats.WireBytesServed < stats.BytesServed {
+		saved += stats.BytesServed - stats.WireBytesServed
+	}
+	if saved > 0 {
+		line += fmt.Sprintf(" · 块压缩节省: %d 字节", saved)
+	}
+	return line
 }

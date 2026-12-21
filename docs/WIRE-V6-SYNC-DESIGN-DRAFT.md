@@ -293,6 +293,10 @@
   - 模糊/性质测试：`FuzzValidateSyncEntryName`/`FuzzParseSyncConfig`/`FuzzMergeSyncFolderSymmetric`/`FuzzAuditVerifyArbitrary`/`FuzzFolderDigestStable`；
   - 块 zstd 压缩：`SyncHello.block_compress` 双方声明协商，旧端自动原始帧回退；`SyncBlockResponse.Compressed/WireSize`，专用 16MiB 上限解码器 + 长度/sha256 复验；`WireBytesReceived/WireBytesServed` 透出 CLI/web 事件；
   - `.p2pignore` 本地排除：`ScanFolder` gitignore-lite 规则（basename/根相对路径/目录剪枝/注释；自身不同步；非法/符号链接/超大 fail-closed），新忽略既有文件转墓碑。
+- **已完成（续自改进轮次 6–8，2026-12-21，v0.42.0）**：
+  - watch：目录 `Create|Rename` 移入自动补递归 watch；监听错误触发尽快全扫（周期兜底）；
+  - 只读索引摘要 `SummarizeSyncFolderIndex`（缺失零值/损坏 Error）接 CLI `sync-plan list`（peer_state/index）与 p2pc-web 面板（守护运行态/更新时间/压缩节省）；
+  - `ScanFolder` 并发块哈希（Workers 默认 ≤4，输出确定性排序）+ 块读写缓冲复用；CLI 人读完成行冲突/压缩节省。
 - **未完成（流程/后续）**：外部安全评审签核（owner）、§7 v6 车队随包实际发车（hub#559/#517，待 soak 与 owner 拍板）、
   直连 QUIC 多流块级并行与吞吐压测；F4–F6 残留项后续版本评估。
 - **已知边界**：文本目前仅走普通口令会话（`--pair --text` 暂不支持，配对接收链路已具备
