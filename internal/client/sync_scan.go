@@ -12,15 +12,22 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
+
+	"github.com/oekit/concurrency/async"
 )
 
 // SyncScanOptions 扫描参数。
 type SyncScanOptions struct {
 	DevicePrefix string // 16 hex（DevicePrefixFromNodeID）
 	BlockSize    int    // 0=按 ChooseSyncBlockSize 每文件选档；测试可固定小档
+	// Workers 文件块哈希并发度：0=自动（min(NumCPU,4)）；1=串行；上限 32。
+	Workers int
 }
 
 // DevicePrefixFromNodeID 取 node_id 前 8 字节（16 hex）作为 64-bit 设备前缀。
@@ -143,6 +150,7 @@ func (m *syncIgnoreMatcher) ignored(rel string, isDir bool) bool {
 }
 
 // ScanFolder 扫描本地共享目录并返回条目（按相对路径排序；不含墓碑/符号链接/.sync-part）。
+// 文件块哈希按 Workers 并发执行，输出顺序按路径排序确定性一致。
 // Version 初始值为 {DevicePrefix, 1}；实际版本递增由 UpdateFromScan 基于旧条目完成。
 func ScanFolder(root string, opt SyncScanOptions) ([]SyncEntry, error) {
 	prefix, err := normalizeDevicePrefix(opt.DevicePrefix)
@@ -151,6 +159,9 @@ func ScanFolder(root string, opt SyncScanOptions) ([]SyncEntry, error) {
 	}
 	if opt.BlockSize < 0 || opt.BlockSize > maxSyncBlockBytes {
 		return nil, fmt.Errorf("块大小非法: %d", opt.BlockSize)
+	}
+	if opt.Workers < 0 {
+		return nil, fmt.Errorf("扫描并发度非法: %d", opt.Workers)
 	}
 	fi, err := os.Lstat(root)
 	if err != nil {
@@ -170,7 +181,13 @@ func ScanFolder(root string, opt SyncScanOptions) ([]SyncEntry, error) {
 	if err != nil {
 		return nil, fmt.Errorf("扫描 %s: %w", absRoot, err)
 	}
-	var entries []SyncEntry
+	type scanCandidate struct {
+		path, name string
+		size       int64
+		mtimeMS    int64
+		blockSize  int
+	}
+	var candidates []scanCandidate
 	err = filepath.WalkDir(absRoot, func(p string, d os.DirEntry, werr error) error {
 		if werr != nil {
 			return werr
@@ -215,18 +232,63 @@ func ScanFolder(root string, opt SyncScanOptions) ([]SyncEntry, error) {
 		if bs <= 0 {
 			bs = ChooseSyncBlockSize(info.Size())
 		}
-		blocks, cerr := ComputeSyncBlocks(p, bs)
-		if cerr != nil {
-			return cerr
-		}
-		entries = append(entries, SyncEntry{
-			Name: name, Size: info.Size(), MtimeMS: info.ModTime().UnixMilli(),
-			Blocks: blocks, Version: []SyncVersion{{DevicePrefix: prefix, Count: 1}},
+		candidates = append(candidates, scanCandidate{
+			path: p, name: name, size: info.Size(), mtimeMS: info.ModTime().UnixMilli(), blockSize: bs,
 		})
 		return nil
 	})
 	if err != nil {
 		return nil, fmt.Errorf("扫描 %s: %w", absRoot, err)
+	}
+	if len(candidates) == 0 {
+		return nil, nil
+	}
+	workers := opt.Workers
+	if workers == 0 {
+		workers = runtime.NumCPU()
+		if workers > 4 {
+			workers = 4
+		}
+	}
+	if workers > 32 {
+		workers = 32
+	}
+	if workers > len(candidates) {
+		workers = len(candidates)
+	}
+	entries := make([]SyncEntry, len(candidates))
+	errs := make([]error, len(candidates))
+	var next atomic.Int64
+	var failed atomic.Bool
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		async.GoSafeLabeled("p2p-scan-hash", func() {
+			defer wg.Done()
+			for {
+				i := int(next.Add(1) - 1)
+				if i >= len(candidates) || failed.Load() {
+					return
+				}
+				c := candidates[i]
+				blocks, cerr := ComputeSyncBlocks(c.path, c.blockSize)
+				if cerr != nil {
+					errs[i] = cerr
+					failed.Store(true)
+					return
+				}
+				entries[i] = SyncEntry{
+					Name: c.name, Size: c.size, MtimeMS: c.mtimeMS,
+					Blocks: blocks, Version: []SyncVersion{{DevicePrefix: prefix, Count: 1}},
+				}
+			}
+		})
+	}
+	wg.Wait()
+	for _, e := range errs {
+		if e != nil {
+			return nil, fmt.Errorf("扫描 %s: %w", absRoot, e)
+		}
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name < entries[j].Name })
 	return entries, nil

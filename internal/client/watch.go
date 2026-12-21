@@ -113,7 +113,8 @@ func WatchFolder(root string, debounce time.Duration) (*FolderWatch, error) {
 				if strings.HasSuffix(ev.Name, ".sync-part") {
 					continue
 				}
-				if ev.Op&fsnotify.Create != 0 {
+				// Create 或 Rename 后目标若是目录（新建子目录 / 从外部移入）补递归 watch。
+				if ev.Op&(fsnotify.Create|fsnotify.Rename) != 0 {
 					if fi, serr := os.Lstat(ev.Name); serr == nil && fi.IsDir() && fi.Mode()&os.ModeSymlink == 0 {
 						_ = addWatchTree(fw, ev.Name)
 					}
@@ -123,7 +124,12 @@ func WatchFolder(root string, debounce time.Duration) (*FolderWatch, error) {
 				if !ok {
 					return
 				}
-				// 监听错误不终止：周期全扫仍兜底。
+				// 监听错误（如 inotify 队列溢出/事件丢失）不终止：若当前没有
+				// 待触发防抖定时器则安排一次尽快全扫；周期全扫仍兜底。用
+				// timerC==nil 守卫防错误风暴反复重置饿死触发。
+				if timerC == nil {
+					reset()
+				}
 			case <-timerC:
 				select {
 				case changes <- struct{}{}:

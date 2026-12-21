@@ -22,19 +22,45 @@ import (
 )
 
 type syncPlanJSON struct {
-	FolderID    string `json:"folder_id"`
-	PeerNodeID  string `json:"peer_node_id"`
-	PeerShortID string `json:"peer_short_id"`
-	Root        string `json:"root"`
-	Interval    string `json:"interval"`
-	Watch       bool   `json:"watch"`
+	FolderID    string                        `json:"folder_id"`
+	PeerNodeID  string                        `json:"peer_node_id"`
+	PeerShortID string                        `json:"peer_short_id"`
+	PeerName    string                        `json:"peer_name,omitempty"`
+	PeerState   string                        `json:"peer_state,omitempty"` // trusted | revoked | missing
+	Root        string                        `json:"root"`
+	Interval    string                        `json:"interval"`
+	Watch       bool                          `json:"watch"`
+	Index       client.SyncFolderIndexSummary `json:"index"`
 }
 
-func toSyncPlanJSON(p client.SyncPlan) syncPlanJSON {
-	return syncPlanJSON{
+func toSyncPlanJSON(p client.SyncPlan, dst *client.DeviceStore, devicesPath string) syncPlanJSON {
+	v := syncPlanJSON{
 		FolderID: p.FolderID, PeerNodeID: p.PeerNodeID,
 		PeerShortID: client.ShortNodeID(p.PeerNodeID),
 		Root:        p.Root, Interval: p.Interval, Watch: p.Watch,
+		Index: client.SummarizeSyncFolderIndex(devicesPath, p.FolderID),
+	}
+	if dst != nil {
+		v.PeerState = "missing"
+		if rec, ok := dst.Get(p.PeerNodeID); ok {
+			v.PeerName = rec.Name
+			v.PeerState = rec.State
+			if rec.State == client.DeviceStateTrusted && rec.LinkKey == "" {
+				v.PeerState = "missing"
+			}
+		}
+	}
+	return v
+}
+
+func peerStateLabel(state string) string {
+	switch state {
+	case client.DeviceStateTrusted:
+		return "trusted"
+	case client.DeviceStateRevoked:
+		return "revoked"
+	default:
+		return state
 	}
 }
 
@@ -42,7 +68,7 @@ func syncPlanUsage() {
 	fmt.Print(`用法:
   p2pc sync-plan add --peer <id|短ID|前缀> --folder-id <32位hex> --root <目录>
                      [--interval 30s] [--watch] [--devices PATH] [--key PATH] [--json]
-  p2pc sync-plan list [--devices PATH] [--key PATH] [--json]
+  p2pc sync-plan list [--devices PATH] [--key PATH] [--json]   (含对端状态/索引摘要)
   p2pc sync-plan remove <folder_id|前缀> [--devices PATH] [--key PATH] [--json]
   p2pc sync-plan run [--registry URL] [--key PATH] [--devices PATH] [--relay HOST:PORT]
                      [--no-punch] [--json] [--log-level 级别]
@@ -174,7 +200,7 @@ func syncPlanCmd(args []string) {
 			failJSON(err)
 		}
 		if jsonOut {
-			printPrettyJSON(map[string]any{"plan": toSyncPlanJSON(added), "path": store.Path()})
+			printPrettyJSON(map[string]any{"plan": toSyncPlanJSON(added, dst, devicesPath), "path": store.Path()})
 			return
 		}
 		fmt.Printf("已添加同步计划: folder=%s peer=%s（%s…） root=%s interval=%s watch=%v\n",
@@ -186,10 +212,14 @@ func syncPlanCmd(args []string) {
 			failJSON(fmt.Errorf("同步计划校验失败: %w", err))
 		}
 		plans := store.List()
+		dst, derr := client.OpenDeviceStore(devicesPath)
+		if derr != nil && jsonOut {
+			failJSON(fmt.Errorf("设备表校验失败: %w", derr))
+		}
 		if jsonOut {
 			out := make([]syncPlanJSON, 0, len(plans))
 			for _, p := range plans {
-				out = append(out, toSyncPlanJSON(p))
+				out = append(out, toSyncPlanJSON(p, dst, devicesPath))
 			}
 			printPrettyJSON(map[string]any{"path": store.Path(), "plans": out})
 			return
@@ -198,10 +228,25 @@ func syncPlanCmd(args []string) {
 			fmt.Println("（暂无同步计划）")
 			return
 		}
-		fmt.Printf("%-34s  %-10s  %-8s  %-8s  %s\n", "FOLDER_ID", "PEER", "INTERVAL", "WATCH", "ROOT")
+		fmt.Printf("%-34s  %-10s  %-8s  %-7s  %-9s  %s\n", "FOLDER_ID", "PEER", "INTERVAL", "WATCH", "PEER", "ROOT")
 		for _, p := range plans {
-			fmt.Printf("%-34s  %-10s  %-8s  %-8v  %s\n",
-				p.FolderID, client.ShortNodeID(p.PeerNodeID), p.Interval, p.Watch, p.Root)
+			v := toSyncPlanJSON(p, dst, devicesPath)
+			state := peerStateLabel(v.PeerState)
+			if state == "" {
+				state = "-"
+			}
+			fmt.Printf("%-34s  %-10s  %-8s  %-7v  %-9s  %s\n",
+				p.FolderID, client.ShortNodeID(p.PeerNodeID), p.Interval, p.Watch, state, p.Root)
+			if v.Index.Error != "" {
+				fmt.Printf("    索引错误: %s\n", v.Index.Error)
+			} else {
+				modified := v.Index.Modified
+				if modified == "" {
+					modified = "未创建"
+				}
+				fmt.Printf("    索引: 条目 %d · 墓碑 %d · 冲突 %d · seq %d · 更新 %s\n",
+					v.Index.Entries, v.Index.Tombstones, v.Index.Conflicts, v.Index.Seq, modified)
+			}
 		}
 
 	case "remove":
@@ -221,7 +266,7 @@ func syncPlanCmd(args []string) {
 			failJSON(fmt.Errorf("未找到同步计划: %s", fs.Arg(0)))
 		}
 		if jsonOut {
-			printPrettyJSON(map[string]any{"removed": true, "plan": toSyncPlanJSON(removed)})
+			printPrettyJSON(map[string]any{"removed": true, "plan": toSyncPlanJSON(removed, nil, devicesPath)})
 			return
 		}
 		fmt.Printf("已移除同步计划: folder=%s peer=%s\n", removed.FolderID, client.ShortNodeID(removed.PeerNodeID))
@@ -361,8 +406,7 @@ func syncPlanCmd(args []string) {
 			}
 			fmt.Printf("%s✓ 同步完成: 对端 %s（%s…）· 文件夹 %s\n",
 				label, peerShort, p.PeerNodeID[:12], p.FolderID)
-			fmt.Printf("  拉取: %d 文件 / %d 字节 · 提供: %d 字节\n",
-				stats.FilesUpdated, stats.BytesReceived, stats.BytesServed)
+			fmt.Println(formatSyncHumanStats(stats))
 			return nil
 		}
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

@@ -423,6 +423,7 @@
         <p class="mini" style="margin:8px 0 0;">可按计划周期自动同步（后台守护 / CLI <span class="mono">p2pc sync-plan run</span>），也可立即触发一轮（结果经 SSE 实时推送）。本地根目录须为已存在的普通目录。</p>
         <div class="hrow" style="margin-top:8px">
           <label class="chk grow"><input type="checkbox" id="sync-daemon" /><span>后台自动同步（按计划周期 / watch 运行；增删计划自动重载）</span></label>
+          <span class="mini" id="sync-daemon-st"></span>
         </div>
         <div class="err" id="sync-daemon-err"></div>
         <details class="settings" open>
@@ -780,8 +781,11 @@
         syncLogLine('扫描 ' + (p.folder_id || '').slice(0, 8) + ': 新增 ' + (p.added || 0) + ' · 更新 ' + (p.updated || 0) + ' · 删除 ' + (p.deleted || 0) + ' · 未变 ' + (p.unchanged || 0));
       }
       else if (p.type === 'sync_done') {
+        let saved = Math.max(0, (p.bytes_received || 0) - (p.wire_bytes_received || 0)) +
+          Math.max(0, (p.bytes_served || 0) - (p.wire_bytes_served || 0));
         syncLogLine('同步完成 ' + (p.folder_id || '').slice(0, 8) + ': 拉取 ' + (p.files_updated || 0) + ' 文件 / ' + fmtBytes(p.bytes_received || 0) +
-          ' · 提供 ' + fmtBytes(p.bytes_served || 0) + (p.conflicts ? ' · 冲突 ' + p.conflicts : ''));
+          ' · 提供 ' + fmtBytes(p.bytes_served || 0) + (p.conflicts ? ' · 冲突 ' + p.conflicts : '') +
+          (saved > 0 ? ' · 块压缩节省 ' + fmtBytes(saved) : ''));
         if (curTab === 'sync') refreshSync();
       }
       else if (p.type === 'sync_error') {
@@ -1559,6 +1563,11 @@
       if (sv) sv.textContent = data.sync_subprotocol_version || '?';
       const dm = $('sync-daemon');
       if (dm) dm.checked = !!data.daemon_enabled;
+      const dmst = $('sync-daemon-st');
+      if (dmst) {
+        if (data.daemon_enabled) dmst.textContent = data.daemon_running ? '● 后台守护运行中' : '● 已开启但未运行（检查注册中心配置）';
+        else dmst.textContent = '';
+      }
       const sel = $('sync-peer');
       const prev = sel.value;
       sel.textContent = '';
@@ -1620,7 +1629,8 @@
         const meta = ['folder ' + p.folder_id, p.root, '每 ' + p.interval];
         if (p.index) {
           if (p.index.error) meta.push('索引错误: ' + p.index.error);
-          else meta.push('条目 ' + (p.index.entries || 0) + ' · 墓碑 ' + (p.index.tombstones || 0) + ' · 冲突 ' + (p.index.conflicts || 0) + ' · seq ' + (p.index.seq || 0));
+          else meta.push('条目 ' + (p.index.entries || 0) + ' · 墓碑 ' + (p.index.tombstones || 0) + ' · 冲突 ' + (p.index.conflicts || 0) + ' · seq ' + (p.index.seq || 0) +
+            (p.index.modified ? ' · 更新 ' + p.index.modified : ' · 未创建'));
         }
         row.appendChild(devMetaLine(meta.join(' · ')));
         box.appendChild(row);

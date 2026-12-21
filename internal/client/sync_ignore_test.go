@@ -1,6 +1,8 @@
 package client
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -116,5 +118,43 @@ func TestScanFolderIgnoreTombstone(t *testing.T) {
 	}
 	if _, okt := idx.Get("keep.txt"); !okt {
 		t.Fatal("keep.txt 应保留")
+	}
+}
+
+// TestSummarizeSyncFolderIndex 只读摘要：缺失索引返回零值（不生成随机 index_id）；
+// 有效索引统计条目/墓碑/冲突副本/seq/modified；损坏索引在 Error 返回原因。
+func TestSummarizeSyncFolderIndex(t *testing.T) {
+	dir := t.TempDir()
+	devPath := filepath.Join(dir, "devices.json")
+	sum := SummarizeSyncFolderIndex(devPath, testSyncFolderID)
+	if sum.Error != "" || sum.IndexID != "" || sum.Entries != 0 || sum.Modified != "" {
+		t.Fatalf("缺失索引应返回零值摘要: %+v", sum)
+	}
+	bad := SummarizeSyncFolderIndex(devPath, "not-a-folder-id")
+	if bad.Error == "" {
+		t.Fatal("非法 folder_id 应返回 Error")
+	}
+	idx := openTestIndex(t, devPath, testSyncFolderID)
+	sumA := sha256.Sum256([]byte("abc"))
+	sumB := sha256.Sum256([]byte("conflict"))
+	if _, err := idx.UpsertWithBlocks("a.txt", 3, 1000, []SyncBlock{{Offset: 0, Size: 3, SHA256: hex.EncodeToString(sumA[:])}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := idx.UpsertWithBlocks("a.txt.sync-conflict-00000001-1", 8, 1000, []SyncBlock{{Offset: 0, Size: 8, SHA256: hex.EncodeToString(sumB[:])}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := idx.Delete("a.txt"); err != nil {
+		t.Fatal(err)
+	}
+	sum = SummarizeSyncFolderIndex(devPath, testSyncFolderID)
+	if sum.Error != "" || sum.IndexID != idx.IndexID() || sum.Seq != idx.Seq() || sum.Entries != 1 || sum.Tombstones != 1 || sum.Conflicts != 1 || sum.Modified == "" {
+		t.Fatalf("索引摘要不符: %+v", sum)
+	}
+	if err := os.WriteFile(SyncIndexPath(devPath, testSyncFolderID), []byte("{bad"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	badSum := SummarizeSyncFolderIndex(devPath, testSyncFolderID)
+	if badSum.Error == "" {
+		t.Fatalf("损坏索引应返回 Error: %+v", badSum)
 	}
 }

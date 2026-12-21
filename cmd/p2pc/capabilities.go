@@ -79,7 +79,7 @@ func currentCapabilities() capabilitiesInfo {
 			{Name: "devices", Summary: "持久设备表：list/show/revoke/remove/audit", MachineReadable: "json", Usage: "p2pc devices list|show|revoke|remove|audit [--verify] [...] [--json]"},
 			{Name: "sync", Summary: "常驻守护：租约续租 + 心跳重读设备表 + 断网指数退避重连（--json 输出 daemon_* 生命周期事件）", MachineReadable: "ndjson", Usage: "p2pc sync [--registry URL] [--heartbeat 30s] [--lease-ttl 1h] [--json]"},
 			{Name: "sync-folder", Summary: "与已信任对端同步共享目录（扫描索引 + 索引交换 + 块交换；块帧双方声明后 zstd 压缩；根目录 .p2pignore 本地排除；--interval >0 周期循环直到信号停止；--json 输出 sync_scan/peer/done/sync_error/sync_stopped 事件）", MachineReadable: "ndjson", Usage: "p2pc sync-folder --peer <id|短ID> --folder-id <32hex> --root <目录> [--interval 30s] [--json]"},
-			{Name: "sync-plan", Summary: "持久同步计划与多目录编排：add/list/remove/run；run 每计划周期循环、同对端串行、不同对端并行，--watch 监听本地变更提前触发", MachineReadable: "ndjson", Usage: "p2pc sync-plan add|list|remove|run [...] [--json]"},
+			{Name: "sync-plan", Summary: "持久同步计划与多目录编排：add/list/remove/run；list 显示对端信任态与只读索引摘要；run 每计划周期循环、同对端串行、不同对端并行，--watch 监听本地变更提前触发（含移入目录/错误兜底）", MachineReadable: "ndjson", Usage: "p2pc sync-plan add|list|remove|run [...] [--json]"},
 			{Name: "doctor", Summary: "只读环境自检（key/registry/reflector/relay/crossnet + 本地 devices/audit/sync 状态校验）", MachineReadable: "json", Usage: "p2pc doctor [--registry URL] [--json]"},
 			{Name: "directory", Summary: "列出在线名录节点（输出 JSON）", MachineReadable: "json", Usage: "p2pc directory [--registry URL]"},
 			{Name: "mailbox", Summary: "弹出/轮询密封邀请（输出 NDJSON）", MachineReadable: "ndjson", Usage: "p2pc mailbox [--registry URL] [--watch] [--discoverable] [--name 显示名]"},

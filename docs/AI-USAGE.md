@@ -206,7 +206,7 @@ p2pc sync-folder --peer <短ID|node_id> --folder-id <32位hex> --root ~/Sync/项
 p2pc sync-plan add --peer <短ID|node_id> --folder-id <32hex> --root ~/Sync/项目A \
   --interval 30s --watch --json
 # {"plan":{"folder_id":"...","peer_node_id":"...","peer_short_id":"...","root":"...","interval":"30s","watch":true},"path":".../sync/plans.json"}
-p2pc sync-plan list --json     # {"path":"...", "plans":[...]}
+p2pc sync-plan list --json     # {"path":"...", "plans":[{...,"peer_name?","peer_state","index":{index_id?,seq,entries,tombstones,conflicts,modified?,error?}}]}
 p2pc sync-plan remove <folder_id|唯一前缀> --json   # {"removed":true,"plan":{...}}
 
 # 运行全部计划直到 SIGINT/SIGTERM（双方设备各自运行）
@@ -219,8 +219,13 @@ p2pc sync-plan run --registry http://127.0.0.1:12346 --json
 
 - 计划只存配置（folder_id / peer_node_id / root / interval / watch），不存密钥/口令；运行前逐条校验
   对端设备表 trusted+link_key、根目录可用、索引可打开，任一失败即 fail-closed；
-- `--watch` 使用 `fsnotify`（依赖图中既有模块，转直接依赖）递归监听并自动补新子目录，忽略 `.sync-part`；
+- `--watch` 使用 `fsnotify`（依赖图中既有模块，转直接依赖）递归监听并自动补新子目录/从外部移入的目录，
+  忽略 `.sync-part`；监听错误（事件队列溢出等）会在无待触发时安排一次尽快全扫；
   文件变更经 300ms 防抖触发下一轮；即使监听失败/漏事件，interval 全周期扫描仍兜底；
+- `sync-plan list` 逐计划显示对端信任态（trusted/revoked/missing）与只读索引摘要（条目/墓碑/冲突副本/seq/更新时间；
+  索引缺失显示未创建且不生成随机 index_id）；`--json` 增 `peer_name`/`peer_state`/`index` 字段（兼容增量）；
+- 扫描按多个文件并发计算块哈希（默认 min(NumCPU,4)，输出按路径排序确定性一致）；`sync-folder`/`sync-plan`
+  人读完成行在有冲突副本或块压缩收益时附加显示；
 - 单周期失败（对端暂离/撤销/网络抖动）继续等待下一周期；撤销后持续 `sync_error` 直到恢复信任或停止；
 - p2pc-web「目录同步」页可开启「后台自动同步」（配置 `sync_daemon:true` 或 `POST /api/sync/daemon {"enabled":true|false}`，
   `GET /api/sync` 返回 `daemon_enabled`/`daemon_running`），由页面进程运行同一套计划循环；计划增删热重载、

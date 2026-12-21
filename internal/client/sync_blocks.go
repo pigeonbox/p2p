@@ -71,6 +71,12 @@ func ComputeSyncBlocks(filePath string, blockSize int) ([]SyncBlock, error) {
 	if size == 0 {
 		return nil, nil
 	}
+	// 单次分配复用缓冲（大小取 min(blockSize,size)），避免大文件逐块分配。
+	bufSize := int64(blockSize)
+	if size < bufSize {
+		bufSize = size
+	}
+	buf := make([]byte, bufSize)
 	var blocks []SyncBlock
 	var off int64
 	for off < size {
@@ -78,11 +84,11 @@ func ComputeSyncBlocks(filePath string, blockSize int) ([]SyncBlock, error) {
 		if remain := size - off; remain < want {
 			want = remain
 		}
-		buf := make([]byte, want)
-		if _, err := io.ReadFull(f, buf); err != nil {
+		chunk := buf[:want]
+		if _, err := io.ReadFull(f, chunk); err != nil {
 			return nil, fmt.Errorf("读取 %s @%d: %w", filePath, off, err)
 		}
-		sum := sha256.Sum256(buf)
+		sum := sha256.Sum256(chunk)
 		blocks = append(blocks, SyncBlock{Offset: off, Size: want, SHA256: hex.EncodeToString(sum[:])})
 		off += want
 	}
@@ -260,18 +266,32 @@ func inspectMissingBlocks(path string, blocks []SyncBlock) ([]SyncBlock, error) 
 	if !fi.Mode().IsRegular() {
 		return nil, fmt.Errorf("非普通文件: %s", path)
 	}
+	var maxSize int64
+	for _, b := range blocks {
+		if b.Size > maxSize {
+			maxSize = b.Size
+		}
+	}
+	var buf []byte
+	if maxSize > 0 {
+		buf = make([]byte, maxSize)
+	}
 	var missing []SyncBlock
 	for _, b := range blocks {
+		if b.Size <= 0 || b.Offset < 0 {
+			missing = append(missing, b)
+			continue
+		}
 		if fi.Size() < b.Offset+b.Size {
 			missing = append(missing, b)
 			continue
 		}
-		buf := make([]byte, b.Size)
-		if _, err := f.ReadAt(buf, b.Offset); err != nil {
+		chunk := buf[:b.Size]
+		if _, err := f.ReadAt(chunk, b.Offset); err != nil {
 			missing = append(missing, b)
 			continue
 		}
-		sum := sha256.Sum256(buf)
+		sum := sha256.Sum256(chunk)
 		if hex.EncodeToString(sum[:]) != b.SHA256 {
 			missing = append(missing, b)
 		}

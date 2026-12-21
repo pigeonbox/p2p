@@ -22,15 +22,7 @@ import (
 	"github.com/pigeonbox/p2p/internal/client"
 )
 
-type syncIndexView struct {
-	IndexID    string `json:"index_id,omitempty"`
-	Seq        uint64 `json:"seq"`
-	Entries    int    `json:"entries"`
-	Tombstones int    `json:"tombstones"`
-	Conflicts  int    `json:"conflicts"`
-	Modified   string `json:"modified,omitempty"`
-	Error      string `json:"error,omitempty"`
-}
+type syncIndexView = client.SyncFolderIndexSummary
 
 type syncPlanView struct {
 	FolderID    string        `json:"folder_id"`
@@ -66,26 +58,7 @@ func (s *Server) buildSyncPlanView(plan client.SyncPlan, dst *client.DeviceStore
 			v.PeerState = "missing"
 		}
 	}
-	idx, err := client.OpenFolderIndex(devPath, plan.FolderID)
-	if err != nil {
-		v.Index.Error = err.Error()
-		return v
-	}
-	entries := idx.Snapshot()
-	v.Index.IndexID = idx.IndexID()
-	v.Index.Seq = idx.Seq()
-	v.Index.Entries = len(entries)
-	for _, e := range entries {
-		if e.Deleted {
-			v.Index.Tombstones++
-		}
-		if strings.Contains(e.Name, ".sync-conflict-") {
-			v.Index.Conflicts++
-		}
-	}
-	if fi, serr := os.Stat(idx.Path()); serr == nil {
-		v.Index.Modified = fi.ModTime().UTC().Format(time.RFC3339)
-	}
+	v.Index = client.SummarizeSyncFolderIndex(devPath, plan.FolderID)
 	return v
 }
 
