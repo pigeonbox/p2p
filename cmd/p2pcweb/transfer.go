@@ -232,7 +232,7 @@ func (m *Manager) LastEventID() uint64 {
 // SSEResponder 基于 oekit/pkg/sse 的应答器：Hub 实时面 + 游标回放窗口 +
 // 15s 心跳注释帧；慢消费者被断流后由客户端带 Last-Event-ID 重连补漏。
 func (m *Manager) SSEResponder() *sse.Responder {
-	return sse.NewResponderCtx(m.ensureSSEHub(), m.replaySSEEvents,
+	return sse.NewResponder(m.ensureSSEHub(), m.replaySSEEvents,
 		sse.WithHeartbeat(sseHeartbeatPeriod),
 		sse.WithHeartbeatComment(": ping"),
 	)
