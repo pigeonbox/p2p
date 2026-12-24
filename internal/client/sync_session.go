@@ -298,8 +298,18 @@ func (c *Client) runSyncOnChannel(ch *channel, session []byte, isSender bool, re
 		return nil, err
 	}
 	sw.store(x)
+	// ⚠️ finish 的等待方向必须跟**同步协议的 final 帧**走，不能照搬 rendezvous 的
+	// isSender：同步会话最后一帧是**响应方**（node_id 大者）末个 PullDone、由发起方
+	// 读取，与 v4 文件传输（final 由发送方发）方向相反。若按 isSender（公告监听侧
+	// =「发送侧」）等待，则响应方（解析侧）写完 PullDone 立刻 CloseWithError(0)，
+	// CONNECTION_CLOSE 会赶在在途 PullDone 前头 ⇒ 发起方周期性误报「同步服务帧
+	// 接收: Application error 0x0 (remote)」（p2p#164，实验室 soak 实锤：发起方
+	// ~87% 周期假失败而数据仍收敛；与 transport.go「同一根因复发三轮」同族第四发）。
+	// 修法沿用 v4 纪律：**写 final 的一方（响应方）等对端先拆，读 final 的一方
+	// （发起方）读毕即拆**——发起方只有成功读到 PullDone 才会返回并拆链，
+	// 响应方等待因此必然在拆链前看到 PullDone 已被对端收妥。
 	defer func() {
-		sw.finish(isSender)
+		sw.finish(self > peer)
 		releaseSockets()
 	}()
 	c.log.Info("传输通道建立", "via", via)
