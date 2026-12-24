@@ -9,7 +9,6 @@ package main
 
 import (
 	"bytes"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -20,6 +19,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/oekit/pkg/httpjson"
 )
 
 // 投递分享有效期 v1 固定 1 天（expire_style 枚举：minute/hour/day/week/month/year/forever）。
@@ -96,9 +97,10 @@ func deliverToBox(baseURL, apiKey, path string) (*boxDeliverResult, error) {
 			PickupCode string `json:"pickup_code"`
 		} `json:"data"`
 	}
-	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err := json.Unmarshal(body, &br); err != nil {
-		return nil, fmt.Errorf("响应解析失败(HTTP %d)", resp.StatusCode)
+	// 收编 oekit/pkg/httpjson.DecodeJSON（v0.89.0 #832）：有界读体（1MiB，
+	// 超限显式 ErrBodyTooLarge 不拿半截 JSON 解码）+ 排空剩余 body 复用连接。
+	if err := httpjson.DecodeJSON(resp, &br, 1<<20); err != nil {
+		return nil, fmt.Errorf("响应解析失败(HTTP %d): %w", resp.StatusCode, err)
 	}
 	if resp.StatusCode != http.StatusOK || br.Code != 0 {
 		msg := br.Message

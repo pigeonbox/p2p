@@ -11,8 +11,8 @@ require (
 	github.com/oagentkit/runtime v0.15.0
 	github.com/oekit/concurrency v0.55.0
 	github.com/oekit/core v0.25.0
-	github.com/oekit/network v0.19.0
-	github.com/oekit/pkg v0.88.0
+	github.com/oekit/network v0.19.1
+	github.com/oekit/pkg v0.89.1
 	github.com/prometheus/client_golang v1.25.0
 	github.com/quic-go/quic-go v0.67.0
 	github.com/schollz/pake/v3 v3.2.2
@@ -30,10 +30,10 @@ require (
 	github.com/go-viper/mapstructure/v2 v2.6.0 // indirect
 	github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 // indirect
 	github.com/oekit/logx v0.19.0 // indirect
-	github.com/pandatix/go-abnf v0.5.5 // indirect
+	github.com/pandatix/go-abnf v0.6.0 // indirect
 	github.com/pelletier/go-toml/v2 v2.4.3 // indirect
 	github.com/prometheus/client_model v0.6.3 // indirect
-	github.com/prometheus/common v0.74.0 // indirect
+	github.com/prometheus/common v0.75.0 // indirect
 	github.com/prometheus/procfs v0.23.0 // indirect
 	github.com/rogpeppe/go-internal v1.16.0 // indirect
 	github.com/sagikazarmark/locafero v0.12.0 // indirect

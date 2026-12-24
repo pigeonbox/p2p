@@ -144,6 +144,11 @@
 - Windows 路径段校验补 255 字符上限；
 - 测试 `diskfree_test.go` 覆盖阈值/低空间 507/取消即清/收件失败归还；全量测试/vet/lint/CI 绿；README/COMPAT-MATRIX/TROUBLESHOOTING 更新；**v0.46.0 已发**。**仍待流程项**：外部安全评审签核、soak 到期后经列车抬 NAS `P2PC_REF`。
 
+**2026-12-25 依赖全量升级 + 吃进 httpjson 红利（用户「升级全部依赖 吃进改进红利」授权，PR #163 / v0.47.0）**：
+- `GOWORK=off go get -u ./...` + `go mod tidy`：全部可更新依赖升级至最新可解析版本——`oekit/pkg v0.88.0→v0.89.1`（v0.89.0 新 envx.Float/httpjson.ReadBounded+DecodeJSON/sse.WithMaxLineBytes/pii.SurfaceAudit，v0.89.1 procx 内部收编）、`oekit/network v0.19.0→v0.19.1`（sshx Close 错误归并）、`pandatix/go-abnf v0.5.5→v0.6.0`、`prometheus/common v0.74.0→v0.75.0`；零新增第三方模块、Go 1.27.5 不变；
+- 吃进改进红利：`cmd/p2pcweb/boxclient.go` 投递到柜与 `internal/client/client.go` `/health` 探测改用 `httpjson.DecodeJSON` 有界读体（1MiB、超限 `ErrBodyTooLarge` 不半截解码、自动排空剩余 body 复用连接）；
+- 测试：`TestDeliverToBoxBoundedResponse`、`TestFetchHealthRejectsOversizedBody`；全量测试/vet/lint/CI 绿；README/COMPAT-MATRIX 更新；**v0.47.0 已发**。**仍待流程项**：外部安全评审签核、soak 到期后经列车抬 NAS `P2PC_REF`。
+
 联邦（名录/信箱/口令联邦路由）**不在冻结范围内**，继续随 PigeonBox 产品迭代。
 
 ## 三阶段拆分路线

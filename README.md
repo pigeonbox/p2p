@@ -164,6 +164,7 @@ make smoke                          # 冒烟:注册/公告/解析/信令/直传�
 | **p2pc-web 上传暂存硬化（Aellus 学习）** | 上传/分享暂存改到接收目录隐藏子目录 `.p2pcweb-tmp`（同盘、不占 `/tmp`、拒符号链接、启动清理 24h 陈旧暂存）；同名多文件自动 `_N` 序号不再静默覆盖；单次上传文件数上限 1000；`packaging/` 增 systemd/OpenWrt 服务模板与部署说明 | ✅ v0.44.0 |
 | **p2pc-web 浏览器收件链接（Aellus 学习）** | 主机在「浏览器直下」页生成一次性收件链接（`/u/<id>?t=…`，15 分钟有效、投递成功即失效、失败归还可重试）；手机/其他设备浏览器打开即可多选/拖拽/拍照录像上传，文件经隐藏暂存校验后落本机接收目录（`sanitizeName` + 同名 `_N` 去重，只写不读、不开放本机浏览/删除）；API `/api/inbox` create/list/cancel + SSE `inbox_saved`；POST 需 `X-P2PC-Inbox` 头并拒 `Sec-Fetch-Site: cross-site` | ✅ v0.45.0 |
 | **p2pc-web 上传资源保护** | 上传/分享/收件写盘前按 `Content-Length` 检查接收目录所在卷剩余空间（预留 64MiB，不足返回 507 且收件链接不消耗；未知 Content-Length/Windows 不阻断）；取消分享立即删除暂存目录（不等 TTL 时间轮兜底）；Windows 文件名段补充 255 字符上限 | ✅ v0.46.0 |
+| **依赖全量升级 + httpjson 有界读体（吃进红利）** | `go get -u ./...` 升级全部可更新依赖：`oekit/pkg v0.88.0→v0.89.1`、`oekit/network v0.19.0→v0.19.1`、`pandatix/go-abnf v0.5.5→v0.6.0`、`prometheus/common v0.74.0→v0.75.0`（零新增模块）；吃进 `oekit/pkg v0.89` 新 `httpjson.DecodeJSON`：投递到柜与 `/health` 探测改为有界读体（1MiB、超限 `ErrBodyTooLarge` 不半截解码、排空复用连接） | ✅ v0.47.0 |
 | **投递到柜（PigeonBox 桥）** | p2pc-web 接收完成后经 Box 公开 API（`/share/file/` + X-API-Key）转存为快递柜分享换取 6 位取件码；配置文件柜地址+API Key 即用，Box 侧零改动（Wave A1，见 docs/PRODUCT.md） | ✅ v0.8.0 |
 
 **豁免四 R1 体验小包（2026-12-16 拍板）**：p2pc-web 二维码（口令/配对码/浏览器直下链接，前端本地生成）；p2pc-web LAN 轻接入（`--addr` 非回环 + 手机扫码一次性登录）；p2pc CLI `--exclude`/`--exclude-file`、`--stdin`/`--name`、`--rename`/`--overwrite`、`--stdout`（仅单文件）；详见 [docs/PRODUCT.md](./docs/PRODUCT.md)。以上均不改 wire。
