@@ -138,6 +138,12 @@
 - 主界面「浏览器直下」页增收件链接生成/列表/复制/二维码/取消接线；测试覆盖链接生命周期/越界名/同名去重/一次性/失败归还/超限/UI 接线；
 - 全量测试/vet/lint/CI 绿；README/COMPAT-MATRIX/TROUBLESHOOTING 更新；**v0.45.0 已发**。**仍待流程项**：外部安全评审签核、soak 到期后经列车抬 NAS `P2PC_REF`。
 
+**2026-12-24 上传资源保护（用户「继续你来弄吧」授权，PR #162 / v0.46.0）**：
+- `diskfree.go`（Unix Statfs / Windows 桩）：`stageUpload`、`handleShare`、`handleInboxUpload` 在写盘前按 `Content-Length` 检查接收目录所在卷剩余空间（预留 64MiB；不足 507 且收件链接不消耗；未知长度/Windows 不阻断）；
+- 分享取消立即清理：`shareTable.dropWithCleanup` 锁外执行 cleanup，`POST /api/share/cancel` 不再等 TTL+1min 时间轮才删暂存目录；
+- Windows 路径段校验补 255 字符上限；
+- 测试 `diskfree_test.go` 覆盖阈值/低空间 507/取消即清/收件失败归还；全量测试/vet/lint/CI 绿；README/COMPAT-MATRIX/TROUBLESHOOTING 更新；**v0.46.0 已发**。**仍待流程项**：外部安全评审签核、soak 到期后经列车抬 NAS `P2PC_REF`。
+
 联邦（名录/信箱/口令联邦路由）**不在冻结范围内**，继续随 PigeonBox 产品迭代。
 
 ## 三阶段拆分路线

@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 var windowsReservedNames = map[string]bool{
@@ -37,6 +38,9 @@ func validateWindowsRelPath(rel string) error {
 func validateWindowsSegment(seg string) error {
 	if seg == "" || seg == "." || seg == ".." {
 		return fmt.Errorf("非法路径段 %q", seg)
+	}
+	if utf8.RuneCountInString(seg) > 255 {
+		return fmt.Errorf("文件名段超过 255 字符")
 	}
 	for _, r := range seg {
 		if r < 0x20 || r == 0x7f || unicode.IsControl(r) {

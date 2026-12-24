@@ -46,9 +46,10 @@ type Server struct {
 	cfg       *cfgStore
 	mgr       *Manager
 	shares    *shareTable
-	inbox     *inboxTable   // 浏览器收件链接（一次性投递到接收目录）
-	pairs     *pairStore    // 一次性配对码（p2p#58；可多次铸造供 LAN 登录二维码）
-	sessions  *sessionStore // 配对/令牌换来的会话 Cookie（p2p#58）
+	inbox     *inboxTable                 // 浏览器收件链接（一次性投递到接收目录）
+	diskFree  func(string) (int64, error) // 可选注入：上传前剩余空间探测（测试）
+	pairs     *pairStore                  // 一次性配对码（p2p#58；可多次铸造供 LAN 登录二维码）
+	sessions  *sessionStore               // 配对/令牌换来的会话 Cookie（p2p#58）
 
 	// R2 呈现面（Layer B P1）：设备表路径/本机密钥路径（空=走 client 缺省；
 	// 测试注入 temp 路径）/ 可选近场 presence 服务。
@@ -221,6 +222,7 @@ type share struct {
 	path    string // 单文件路径或组目录
 	isDir   bool
 	expires time.Time
+	cleanup func() // 可选：取消分享时清理临时目录
 }
 
 const (
@@ -282,13 +284,35 @@ func (t *shareTable) get(id, token string) *share {
 }
 
 func (t *shareTable) drop(id string) bool {
+	_, ok := t.dropWithCleanup(id)
+	return ok
+}
+
+// setCleanup 为分享绑定取消/过期时的临时目录清理回调（handleShare 用）。
+func (t *shareTable) setCleanup(id string, fn func()) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if _, ok := t.items[id]; !ok {
-		return false
+	if sh := t.items[id]; sh != nil {
+		sh.cleanup = fn
 	}
-	delete(t.items, id)
-	return true
+}
+
+// dropWithCleanup 删除分享并在锁外执行其清理回调（取消时立即删临时目录，
+// 不等 TTL+1min 时间轮）。
+func (t *shareTable) dropWithCleanup(id string) (*share, bool) {
+	t.mu.Lock()
+	sh, ok := t.items[id]
+	if ok {
+		delete(t.items, id)
+	}
+	t.mu.Unlock()
+	if !ok {
+		return nil, false
+	}
+	if sh.cleanup != nil {
+		sh.cleanup()
+	}
+	return sh, true
 }
 
 func (t *shareTable) list() []share {
@@ -735,6 +759,10 @@ func (s *Server) stageUpload(w http.ResponseWriter, r *http.Request) (string, fu
 		writeErr(w, http.StatusBadRequest, "需要 multipart 文件表单")
 		return "", nil, false
 	}
+	if err := s.ensureUploadSpace(s.uploadSpaceDir(), r.ContentLength); err != nil {
+		writeErr(w, http.StatusInsufficientStorage, err.Error())
+		return "", nil, false
+	}
 	tmpDir, err := s.newUploadTempDir("p2pcweb-upload-")
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "临时目录创建失败: "+err.Error())
@@ -971,6 +999,10 @@ func (s *Server) handleShare(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "需要 multipart 文件表单")
 		return
 	}
+	if serr := s.ensureUploadSpace(s.uploadSpaceDir(), r.ContentLength); serr != nil {
+		writeErr(w, http.StatusInsufficientStorage, serr.Error())
+		return
+	}
 	tmpDir, err := s.newUploadTempDir("p2pcweb-share-")
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "临时目录创建失败: "+err.Error())
@@ -1048,7 +1080,8 @@ func (s *Server) handleShare(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusConflict, err.Error())
 		return
 	}
-	// 过期后清理临时目录(shares 表过期惰性清扫;临时目录按 TTL+1min 兜底)
+	// 取消时立即清理临时目录；TTL+1min 时间轮兜底过期清理。
+	s.shares.setCleanup(sh.id, func() { _ = os.RemoveAll(tmpDir) })
 	tmpCleanupWheel.SetTimer(tmpDir, func() { _ = os.RemoveAll(tmpDir) }, shareTTL+time.Minute)
 	writeJSON(w, http.StatusOK, map[string]string{
 		"id": sh.id, "url": "/d/" + sh.id + "?t=" + sh.token,
@@ -1071,7 +1104,8 @@ func (s *Server) handleShareCancel(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "请求体非法")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": s.shares.drop(in.ID)})
+	_, ok := s.shares.dropWithCleanup(in.ID)
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": ok})
 }
 
 // handleDownload 浏览器直下端点:share 令牌门禁(恒时比较),单文件

@@ -9,7 +9,7 @@ import (
 // 结尾点空格/保留设备名（含带扩展名）；POSIX 目标不受影响；正常名保留。
 func TestWindowsNameValidation(t *testing.T) {
 	reject := []string{
-		"ab:c.txt", "dir/a:b", "CON", "con.txt", "dir/NUL", "LPT9.log", "COM1",
+		"ab:c.txt", "dir/a:b", "CON", "con.txt", "dir/NUL", "LPT9.log", "COM1", strings.Repeat("长", 256),
 		"COM¹", "CONIN$", "trail.", "dir /x.txt", "dir./x.txt", "dir/file.", `bad<name`, `bad"name`,
 		"bad|name", "bad?name", "bad*name", "a\x01b",
 	}
