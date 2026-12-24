@@ -59,6 +59,7 @@ type Event struct {
 	TTL   int64    `json:"ttl,omitempty"`   // pair_code：配对码剩余秒数
 	From  string   `json:"from,omitempty"`  // pair_request：敲门方 node_id；trusted：已信任对端 node_id
 	Name  string   `json:"name,omitempty"`  // pair_request：敲门方显示名
+	Files []string `json:"files,omitempty"` // inbox_saved：投递落盘文件名清单
 	// ShortID pair_request/trusted：短 ID+校验位（p2p#90；client.ShortNodeID 下发，
 	// 与敲门方 CLI 自显同串——JS 只展示不重算，保证两端逐字一致）。
 	ShortID string `json:"short_id,omitempty"`

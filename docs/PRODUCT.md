@@ -132,6 +132,12 @@
 - 分发/体检：`packaging/` 增 systemd unit、OpenWrt procd init/config 与服务部署说明（正式 fNOS/OpenWrt/FnDepot 包仍归 hub 列车）；`TestEmbeddedWebAssetsMatchSource` 校准内嵌资源与源树一致；
 - 全量测试/vet/lint/CI 绿；README/COMPAT-MATRIX/TROUBLESHOOTING 更新；**v0.44.0 已发**。**仍待流程项**：外部安全评审签核、soak 到期后经列车抬 NAS `P2PC_REF`。
 
+**2026-12-24 收件链接（用户「继续弄吧」授权，PR #161 / v0.45.0）**：
+- 学 Aellus「手机浏览器上传到主机」核心场景的安全版：`cmd/p2pcweb/inbox.go` 一次性收件链接（`/u/<id>?t=…`，15 分钟、成功即消费、失败归还、上限 4 在席、常量时间 token 校验）；`/api/inbox` 生成/列表/取消（登录门禁）；独立上传页 `web/inbox.html`（移动优先、多选/拖拽/拍照录像、进度与错误提示，CSP 继承全局安全头）；
+- 投递上传只写不读：先落 `outDir/.p2pcweb-tmp` 暂存校验（单文件 `maxUpload`、非空、文件数上限 1000、body 上限），再 `sanitizeName` + 同名 `_N` 去重移入 `outDir`；POST 要求 `X-P2PC-Inbox` 自定义头且拒绝 `Sec-Fetch-Site: cross-site`；成功广播 SSE `inbox_saved`（主机页面 toast + 刷新链接列表）；不开放主机浏览/删除；
+- 主界面「浏览器直下」页增收件链接生成/列表/复制/二维码/取消接线；测试覆盖链接生命周期/越界名/同名去重/一次性/失败归还/超限/UI 接线；
+- 全量测试/vet/lint/CI 绿；README/COMPAT-MATRIX/TROUBLESHOOTING 更新；**v0.45.0 已发**。**仍待流程项**：外部安全评审签核、soak 到期后经列车抬 NAS `P2PC_REF`。
+
 联邦（名录/信箱/口令联邦路由）**不在冻结范围内**，继续随 PigeonBox 产品迭代。
 
 ## 三阶段拆分路线

@@ -324,7 +324,7 @@ func TestIndexWiresMediaPreviewAndCapture(t *testing.T) {
 // TestEmbeddedWebAssetsMatchSource 发布体检（学 Aellus embed_check）：确认
 // 二进制内嵌的页面/二维码脚本与源树当前内容一致，防改源未重编产物。
 func TestEmbeddedWebAssetsMatchSource(t *testing.T) {
-	for _, name := range []string{"web/index.html", "web/qrcode.js"} {
+	for _, name := range []string{"web/index.html", "web/qrcode.js", "web/inbox.html"} {
 		emb, err := webFS.ReadFile(name)
 		if err != nil {
 			t.Fatalf("嵌入资源缺失 %s: %v", name, err)

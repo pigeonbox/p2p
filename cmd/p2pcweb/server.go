@@ -30,7 +30,7 @@ import (
 	"github.com/pigeonbox/p2p/internal/client"
 )
 
-//go:embed web/index.html web/qrcode.js
+//go:embed web/index.html web/qrcode.js web/inbox.html
 var webFS embed.FS
 
 // Server 网页模式服务。
@@ -46,6 +46,7 @@ type Server struct {
 	cfg       *cfgStore
 	mgr       *Manager
 	shares    *shareTable
+	inbox     *inboxTable   // 浏览器收件链接（一次性投递到接收目录）
 	pairs     *pairStore    // 一次性配对码（p2p#58；可多次铸造供 LAN 登录二维码）
 	sessions  *sessionStore // 配对/令牌换来的会话 Cookie（p2p#58）
 
@@ -474,6 +475,11 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /api/share/cancel", s.guard(s.handleShareCancel))
 	mux.HandleFunc("POST /api/deliver", s.guard(s.handleDeliver))
 	mux.HandleFunc("GET /d/{id}", s.handleDownload) // 独立令牌门禁(对端浏览器无主令牌)
+	mux.HandleFunc("POST /api/inbox", s.guard(s.handleInboxCreate))
+	mux.HandleFunc("GET /api/inbox", s.guard(s.handleInboxList))
+	mux.HandleFunc("POST /api/inbox/cancel", s.guard(s.handleInboxCancel))
+	mux.HandleFunc("GET /u/{id}", s.serveInboxPage) // 独立令牌门禁（收件链接）
+	mux.HandleFunc("POST /u/{id}", s.handleInboxUpload)
 	return withWebSecurityHeaders(mux)
 }
 
