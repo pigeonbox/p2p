@@ -243,6 +243,28 @@
     .qr-actions { display: flex; justify-content: center; }
     .qr-actions > * + * { margin-left: 8px; }
 
+    /* ── 分享预览/缩略图（Aellus 学习：安全白名单媒体 + 灯箱）── */
+    .share-thumb {
+      width: 44px; height: 44px; object-fit: cover; border-radius: 6px;
+      border: 1px solid var(--border); flex: none; cursor: pointer; background: var(--log-bg);
+    }
+    .preview-card {
+      width: min(920px, 94vw); max-height: 92vh; display: flex; flex-direction: column;
+      background: var(--card); color: var(--text); border: 1px solid var(--border);
+      border-radius: 14px; padding: 12px 14px 14px; box-shadow: 0 14px 44px rgba(0, 0, 0, .3);
+    }
+    .preview-body {
+      flex: 1; min-height: 140px; max-height: 76vh; overflow: auto; display: flex;
+      align-items: center; justify-content: center; background: #0c0d10;
+      border-radius: 10px; padding: 4px;
+    }
+    .preview-body img, .preview-body video { max-width: 100%; max-height: 74vh; border-radius: 8px; display: block; }
+    .preview-body audio { width: min(520px, 90%); }
+    .preview-body iframe { width: 100%; height: 74vh; border: 0; border-radius: 8px; background: #fff; }
+    .preview-actions { display: flex; justify-content: flex-end; margin-top: 10px; }
+    .cam-row { display: none; gap: 8px; justify-content: center; margin-top: 8px; }
+    @media (max-width: 640px) { .cam-row { display: flex; } }
+
     #toast {
       position: fixed; left: 50%; bottom: 34px; transform: translateX(-50%);
       background: var(--text); color: var(--card); font-size: 13px; padding: 9px 18px;
@@ -291,6 +313,10 @@
           </div>
           <div class="mini center" style="margin-top:8px">
             <a href="#" id="pair-toggle">改用 4 位配对码（对方输码即连，免抄口令）</a>
+          </div>
+          <div class="cam-row">
+            <button type="button" class="btn sm ghost" data-cam="photo" data-target="send">拍照</button>
+            <button type="button" class="btn sm ghost" data-cam="video" data-target="send">录像</button>
           </div>
         </div>
 
@@ -351,7 +377,11 @@
         <div class="drop sm" id="drop-share" tabindex="0" role="button" aria-label="选择要生成链接的文件">
           <div class="drop-ic">⇗</div>
           <div class="drop-t">选择文件，生成可直接下载的链接</div>
-          <div class="drop-s">对方用浏览器打开链接即下载 · 链接 15 分钟有效 · 至多 4 条在席</div>
+          <div class="drop-s">对方用浏览器打开链接即下载 · 支持媒体预览 · 链接 15 分钟有效 · 至多 4 条在席</div>
+        </div>
+        <div class="cam-row">
+          <button type="button" class="btn sm ghost" data-cam="photo" data-target="share">拍照</button>
+          <button type="button" class="btn sm ghost" data-cam="video" data-target="share">录像</button>
         </div>
         <div class="up-line hide" id="share-up">
           <div class="bar sm" id="share-bar"><div class="fill" id="share-fill"></div></div>
@@ -470,8 +500,22 @@
       </div>
     </div>
   </div>
+  <div id="preview-modal" class="qr-modal hide" role="dialog" aria-modal="true" aria-labelledby="preview-title">
+    <div class="preview-card">
+      <div class="qr-head">
+        <strong id="preview-title">预览</strong>
+        <button class="btn sm ghost" id="preview-close" aria-label="关闭预览">关闭</button>
+      </div>
+      <div id="preview-body" class="preview-body"></div>
+      <div class="preview-actions">
+        <a id="preview-download" class="btn sm ghost" target="_blank" rel="noopener">下载原文件</a>
+      </div>
+    </div>
+  </div>
   <input type="file" id="file" multiple style="display:none" />
   <input type="file" id="file-share" multiple style="display:none" />
+  <input type="file" id="cam-photo" accept="image/*" capture="environment" style="display:none" />
+  <input type="file" id="cam-video" accept="video/*" capture="environment" style="display:none" />
 
   <script src="/qrcode.js"></script>
   <script>
@@ -605,8 +649,51 @@
     $('qr-close').onclick = hideQR;
     $('qr-modal').onclick = e => { if (e.target === $('qr-modal')) hideQR(); };
     document.addEventListener('keydown', e => {
-      if (e.key === 'Escape' && !$('qr-modal').classList.contains('hide')) { e.preventDefault(); hideQR(); }
+      if (e.key !== 'Escape') return;
+      if (!$('qr-modal')?.classList.contains('hide')) { e.preventDefault(); hideQR(); return; }
+      if (!$('preview-modal')?.classList.contains('hide')) { e.preventDefault(); hidePreview(); }
     });
+    // ── 分享媒体预览（白名单 MIME + Range；HTML/SVG 服务端强制附件下载）──
+    function isImgName(n) { return /\.(jpe?g|jfif|png|gif|webp|bmp|ico|heic|heif|avif|tiff?)$/i.test(n || ''); }
+    function isVidName(n) { return /\.(mp4|m4v|mov|webm|avi|mkv)$/i.test(n || ''); }
+    function isAudName(n) { return /\.(mp3|wav|ogg|flac|aac|m4a)$/i.test(n || ''); }
+    function isPdfName(n) { return /\.pdf$/i.test(n || ''); }
+    function openPreview(name, url) {
+      const body = $('preview-body');
+      if (!body) return;
+      body.textContent = '';
+      $('preview-title').textContent = name || '预览';
+      const inlineURL = url + (url.includes('?') ? '&' : '?') + 'inline=1';
+      $('preview-download').href = url;
+      if (isImgName(name)) {
+        const img = document.createElement('img'); img.src = inlineURL; img.alt = name || '';
+        body.appendChild(img);
+      } else if (isVidName(name)) {
+        const v = document.createElement('video'); v.src = inlineURL; v.controls = true; v.autoplay = true; v.playsInline = true;
+        body.appendChild(v);
+      } else if (isAudName(name)) {
+        const a = document.createElement('audio'); a.src = inlineURL; a.controls = true; a.autoplay = true;
+        body.appendChild(a);
+      } else if (isPdfName(name)) {
+        const f = document.createElement('iframe'); f.src = inlineURL; f.title = name || 'PDF';
+        body.appendChild(f);
+      } else {
+        window.open(inlineURL, '_blank', 'noopener');
+        return;
+      }
+      $('preview-modal').classList.remove('hide');
+      $('preview-close').focus();
+    }
+    function hidePreview() {
+      $('preview-modal').classList.add('hide');
+      const body = $('preview-body');
+      if (body) {
+        body.querySelectorAll('video,audio').forEach(m => { try { m.pause(); } catch (_) {} });
+        body.textContent = '';
+      }
+    }
+    if ($('preview-close')) $('preview-close').onclick = hidePreview;
+    if ($('preview-modal')) $('preview-modal').onclick = e => { if (e.target === $('preview-modal')) hidePreview(); };
     // R2 设备配对二维码：勾选「信任此设备」时 payload 含口令 + 本机短 ID + trust=1；
     // 对端扫码/粘贴进「我要接收」即自动识别口令并勾选信任（双方完成后互为可信设备）。
     function selfShortID() { return (st.short_id || '').toUpperCase(); }
@@ -1012,6 +1099,17 @@
     bindDrop($('drop-share'), 'share', () => { pickTarget = 'share'; $('file-share').click(); }, shareUploading);
     $('file').onchange = () => { pickTarget = 'send'; handleFiles($('file').files); $('file').value = ''; };
     $('file-share').onchange = () => { pickTarget = 'share'; handleFiles($('file-share').files); $('file-share').value = ''; };
+    document.querySelectorAll('[data-cam]').forEach(btn => {
+      btn.onclick = () => {
+        const kind = btn.dataset.target === 'share' ? 'share' : 'send';
+        if (kind === 'send' && active()) { toast('已有直传任务进行中，请等它完成或先取消'); return; }
+        if (kind === 'share' && shareUploading()) return;
+        pickTarget = kind;
+        $(btn.dataset.cam === 'video' ? 'cam-video' : 'cam-photo').click();
+      };
+    });
+    $('cam-photo').onchange = () => { handleFiles($('cam-photo').files); $('cam-photo').value = ''; };
+    $('cam-video').onchange = () => { handleFiles($('cam-video').files); $('cam-video').value = ''; };
 
     function handleFiles(fileList) {
       const files = Array.from(fileList);
@@ -1285,10 +1383,22 @@
           const row = document.createElement('div');
           row.className = 'share-item';
 
+          const url = shareOrigin() + sh.url;
+          if (!sh.is_dir && isImgName(sh.name)) {
+            const thumb = document.createElement('img');
+            thumb.className = 'share-thumb';
+            thumb.loading = 'lazy';
+            thumb.alt = '';
+            thumb.src = url + '&thumb=1&w=96';
+            thumb.title = '点击预览';
+            thumb.onclick = () => openPreview(sh.name, url);
+            thumb.onerror = () => { thumb.style.display = 'none'; };
+            row.appendChild(thumb);
+          }
+
           const name = document.createElement('div');
           name.className = 'share-name';
           const a = document.createElement('a');
-          const url = shareOrigin() + sh.url;
           a.href = url; a.textContent = sh.name; a.target = '_blank';
           a.title = '点击直接下载';
           name.appendChild(a);
@@ -1296,6 +1406,17 @@
           const ttl = document.createElement('span');
           ttl.className = 'share-ttl';
           ttl.dataset.exp = String(new Date(sh.expires).getTime());
+
+          if (!sh.is_dir && (isImgName(sh.name) || isVidName(sh.name) || isAudName(sh.name) || isPdfName(sh.name))) {
+            const pv = document.createElement('button');
+            pv.className = 'btn sm ghost';
+            pv.textContent = '预览';
+            pv.onclick = () => openPreview(sh.name, url);
+            row.appendChild(name);
+            row.appendChild(pv);
+          } else {
+            row.appendChild(name);
+          }
 
           const copy = document.createElement('button');
           copy.className = 'btn sm ghost';
@@ -1319,7 +1440,6 @@
             refreshShares();
           };
 
-          row.appendChild(name);
           row.appendChild(ttl);
           row.appendChild(copy);
           row.appendChild(qr);

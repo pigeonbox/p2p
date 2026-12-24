@@ -12,6 +12,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -348,6 +349,12 @@ func collectFiles(paths []string) ([]manifestEntry, []string, int64, error) {
 // sanitizeRel 接收方路径消毒:拒绝绝对路径/父目录段/盘符/反斜杠,输出恒为
 // dir 之下的相对路径。
 func sanitizeRel(name string) (string, error) {
+	return sanitizeRelForGOOS(name, runtime.GOOS)
+}
+
+// sanitizeRelForGOOS 可按目标平台测试的路径消毒实现：Windows 额外拒绝
+// ADS 冒号/非法字符/结尾点空格/保留设备名。
+func sanitizeRelForGOOS(name, goos string) (string, error) {
 	n := filepath.ToSlash(strings.TrimSpace(name))
 	if n == "" || strings.HasPrefix(n, "/") || strings.Contains(n, "\\") {
 		return "", fmt.Errorf("非法文件名: %q", name)
@@ -362,6 +369,11 @@ func sanitizeRel(name string) (string, error) {
 	clean := path.Clean(n)
 	if clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
 		return "", fmt.Errorf("非法文件名(越界): %q", name)
+	}
+	if goos == "windows" {
+		if err := validateWindowsRelPath(clean); err != nil {
+			return "", fmt.Errorf("非法文件名(Windows 兼容): %q: %w", name, err)
+		}
 	}
 	return clean, nil
 }
