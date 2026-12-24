@@ -1,0 +1,111 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>PigeonBeam 信鸽直传 · 投递文件</title>
+<style>
+  :root { color-scheme: light dark; --pri:#5e6ad2; --bg:#f7f8fa; --card:#fff; --text:#24262e; --muted:#7a7f8e; --border:#dfe2ec; --ok:#1a9c5c; --err:#d64545; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#0f1013; --card:#1d2026; --text:#e8eaf0; --muted:#8a8f9c; --border:#33363f; } }
+  * { box-sizing: border-box; }
+  body { margin:0; min-height:100vh; padding:22px 14px; font-family:-apple-system,"PingFang SC","Microsoft YaHei","Noto Sans CJK SC",sans-serif; background:var(--bg); color:var(--text); }
+  .wrap { max-width: 560px; margin: 0 auto; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:16px; padding:18px; box-shadow:0 8px 28px rgba(0,0,0,.06); }
+  h1 { font-size:18px; margin:0 0 4px; }
+  .sub { color:var(--muted); font-size:12px; line-height:1.65; margin:0 0 14px; }
+  .drop { border:1.5px dashed var(--border); border-radius:12px; padding:22px 14px; text-align:center; cursor:pointer; background:var(--pri-bg,#eef1ff55); }
+  .drop:hover, .drop.over { border-color:var(--pri); }
+  .drop-ic { font-size:24px; color:var(--pri); }
+  .drop-t { font-weight:600; margin-top:6px; }
+  .drop-s { color:var(--muted); font-size:12px; margin-top:4px; }
+  .row { display:flex; gap:8px; margin-top:12px; flex-wrap:wrap; }
+  .btn { flex:1; border:0; border-radius:10px; padding:11px 14px; font-size:14px; font-weight:600; background:var(--pri); color:#fff; cursor:pointer; }
+  .btn:disabled { opacity:.55; cursor:default; }
+  .btn.ghost { background:transparent; color:var(--text); border:1px solid var(--border); }
+  .files { margin-top:12px; font-size:12px; color:var(--muted); line-height:1.7; word-break:break-all; }
+  .bar { height:8px; border-radius:99px; background:var(--border); overflow:hidden; margin-top:12px; display:none; }
+  .bar.show { display:block; }
+  .fill { height:100%; width:0; background:var(--pri); transition:width .15s; }
+  .msg { margin-top:12px; font-size:13px; line-height:1.6; word-break:break-all; }
+  .msg.ok { color:var(--ok); }
+  .msg.err { color:var(--err); }
+  .cam { display:none; gap:8px; margin-top:10px; }
+  @media (max-width: 640px) { .cam { display:flex; } }
+</style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <h1>信鸽直传 · 投递文件</h1>
+      <p class="sub">选择文件上传到对方设备（直接保存到对方接收目录）。链接 15 分钟内有效，投递成功后自动失效。</p>
+      <div class="drop" id="drop" tabindex="0" role="button">
+        <div class="drop-ic">⇧</div>
+        <div class="drop-t">点击选择文件，或拖到这里</div>
+        <div class="drop-s">可一次选择多个文件</div>
+      </div>
+      <div class="cam">
+        <button type="button" class="btn ghost" id="cam-photo">拍照</button>
+        <button type="button" class="btn ghost" id="cam-video">录像</button>
+      </div>
+      <div class="files" id="picked">尚未选择文件</div>
+      <div class="bar" id="bar"><div class="fill" id="fill"></div></div>
+      <div class="row">
+        <button type="button" class="btn" id="send" disabled>上传投递</button>
+      </div>
+      <div class="msg" id="msg"></div>
+    </div>
+  </div>
+  <input type="file" id="file" multiple style="display:none" />
+  <input type="file" id="cam-photo-in" accept="image/*" capture="environment" style="display:none" />
+  <input type="file" id="cam-video-in" accept="video/*" capture="environment" style="display:none" />
+  <script>
+    let files = [];
+    const $ = id => document.getElementById(id);
+    function fmtBytes(n) { if (n < 1024) return n + ' B'; if (n < 1048576) return (n/1024).toFixed(1) + ' KB'; if (n < 1073741824) return (n/1048576).toFixed(1) + ' MB'; return (n/1073741824).toFixed(2) + ' GB'; }
+    function setFiles(list) {
+      files = Array.from(list || []);
+      $('picked').textContent = files.length ? files.map(f => f.name + '（' + fmtBytes(f.size) + '）').join('、') : '尚未选择文件';
+      $('send').disabled = !files.length;
+      $('msg').textContent = ''; $('msg').className = 'msg';
+    }
+    $('drop').onclick = () => $('file').click();
+    $('drop').onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); $('file').click(); } };
+    $('drop').ondragover = e => { e.preventDefault(); $('drop').classList.add('over'); };
+    $('drop').ondragleave = () => $('drop').classList.remove('over');
+    $('drop').ondrop = e => { e.preventDefault(); $('drop').classList.remove('over'); setFiles(e.dataTransfer.files); };
+    $('file').onchange = () => { setFiles($('file').files); $('file').value = ''; };
+    $('cam-photo').onclick = () => $('cam-photo-in').click();
+    $('cam-video').onclick = () => $('cam-video-in').click();
+    $('cam-photo-in').onchange = () => { setFiles($('cam-photo-in').files); $('cam-photo-in').value = ''; };
+    $('cam-video-in').onchange = () => { setFiles($('cam-video-in').files); $('cam-video-in').value = ''; };
+    $('send').onclick = () => {
+      if (!files.length) return;
+      const fd = new FormData();
+      for (const f of files) fd.append('file', f, f.name);
+      const xhr = new XMLHttpRequest();
+      xhr.open('POST', location.pathname + location.search);
+      xhr.setRequestHeader('X-P2PC-Inbox', '1');
+      $('send').disabled = true; $('bar').classList.add('show'); $('fill').style.width = '0%';
+      $('msg').textContent = '上传中…'; $('msg').className = 'msg';
+      xhr.upload.onprogress = e => { if (e.lengthComputable && e.total > 0) $('fill').style.width = (e.loaded / e.total * 100).toFixed(1) + '%'; };
+      xhr.onload = () => {
+        $('bar').classList.remove('show');
+        let data = {};
+        try { data = JSON.parse(xhr.responseText || '{}'); } catch (_) {}
+        if (xhr.status === 200 && data.ok) {
+          const names = (data.files || []).map(f => f.name).join('、');
+          $('msg').textContent = '投递成功：' + names + '。链接已失效，可关闭本页。';
+          $('msg').className = 'msg ok';
+          files = []; $('picked').textContent = '已完成投递'; $('send').disabled = true;
+        } else {
+          $('msg').textContent = data.error || ('上传失败（HTTP ' + xhr.status + '）');
+          $('msg').className = 'msg err';
+          $('send').disabled = false;
+        }
+      };
+      xhr.onerror = () => { $('bar').classList.remove('show'); $('msg').textContent = '网络错误，请重试'; $('msg').className = 'msg err'; $('send').disabled = false; };
+      xhr.send(fd);
+    };
+  </script>
+</body>
+</html>

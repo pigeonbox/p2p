@@ -389,6 +389,13 @@
         </div>
         <div class="err" id="share-err"></div>
         <div id="share-list"></div>
+        <div class="sec-title" style="margin-top:14px">收件链接 · 其他设备上传到本机</div>
+        <p class="mini" style="margin:0 2px 8px;">生成一次性上传链接（15 分钟有效、投递成功即失效）：手机/其他设备浏览器打开即可选文件上传，直接保存到本机接收目录；不开放本机文件浏览/删除。</p>
+        <div class="hrow">
+          <button class="btn sm" id="inbox-create">生成收件链接</button>
+        </div>
+        <div class="err" id="inbox-err"></div>
+        <div id="inbox-list"></div>
       </div>
 
       <!-- ══════ 文件柜 ══════ -->
@@ -774,7 +781,7 @@
       for (const n of ['p2p', 'share', 'cab', 'devices', 'sync']) {
         $('tab-' + n).classList.toggle('hide', n !== name);
       }
-      if (name === 'share') refreshShares();
+      if (name === 'share') { refreshShares(); refreshInbox(); }
       if (name === 'devices') refreshDevices();
       if (name === 'sync') refreshSync();
     }
@@ -878,6 +885,10 @@
       else if (p.type === 'sync_error') {
         syncLogLine('同步失败 ' + (p.folder_id || '').slice(0, 8) + ': ' + (p.err || '未知错误'));
         if (curTab === 'sync') refreshSync();
+      }
+      else if (p.type === 'inbox_saved') {
+        toast('收到投递: ' + (p.name || ''));
+        if (curTab === 'share') refreshInbox();
       }
       else if (p.type === 'state') { if (!p.busy && active()) resetAll(); }
     }
@@ -1465,11 +1476,71 @@
         t.textContent = '剩 ' + m + ':' + (s < 10 ? '0' + s : s);
         t.classList.toggle('hot', left < 60000);
       });
-      if (expired) refreshShares();
+      if (expired) { refreshShares(); refreshInbox(); }
     }
     setInterval(tickTTL, 1000);
     refreshShares();
-    setInterval(() => { if (curTab === 'share') refreshShares(); }, 15000);
+    refreshInbox();
+    setInterval(() => { if (curTab === 'share') { refreshShares(); refreshInbox(); } }, 15000);
+
+    // ── 收件链接（手机/其他设备浏览器投递到本机接收目录）──
+    async function refreshInbox() {
+      const el = $('inbox-list');
+      if (!el) return;
+      try {
+        const r = await fetch(api('inbox'), { headers: auth() });
+        const data = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(data.error || ('HTTP ' + r.status));
+        const links = data.links || [];
+        el.textContent = '';
+        if (!links.length) {
+          const empty = document.createElement('div');
+          empty.className = 'share-empty';
+          empty.textContent = '暂无在席收件链接';
+          el.appendChild(empty);
+          return;
+        }
+        for (const lk of links) {
+          const row = document.createElement('div');
+          row.className = 'share-item';
+          const name = document.createElement('div');
+          name.className = 'share-name';
+          name.textContent = lk.name || '收件链接';
+          const ttl = document.createElement('span');
+          ttl.className = 'share-ttl';
+          ttl.dataset.exp = String(new Date(lk.expires).getTime());
+          const url = shareOrigin() + lk.url;
+          const copy = document.createElement('button');
+          copy.className = 'btn sm ghost'; copy.textContent = '复制链接';
+          copy.onclick = () => copyText(url, '收件链接已复制');
+          const qr = document.createElement('button');
+          qr.className = 'btn sm ghost'; qr.textContent = '二维码';
+          qr.onclick = () => showQR('收件链接二维码', url, '手机扫码打开上传页（15 分钟内有效，投递成功即失效）');
+          const del = document.createElement('button');
+          del.className = 'btn sm ghost'; del.textContent = '取消';
+          del.onclick = async () => {
+            try { await postJSON('inbox/cancel', { id: lk.id }); refreshInbox(); }
+            catch (e) { $('inbox-err').textContent = e.message || '取消失败'; }
+          };
+          row.appendChild(name); row.appendChild(ttl); row.appendChild(copy); row.appendChild(qr); row.appendChild(del);
+          el.appendChild(row);
+        }
+        tickTTL();
+      } catch (e) {
+        $('inbox-err').textContent = '收件链接读取失败: ' + (e.message || e);
+      }
+    }
+    if ($('inbox-create')) {
+      $('inbox-create').onclick = async () => {
+        $('inbox-err').textContent = '';
+        try {
+          const data = await postJSON('inbox', {});
+          toast('已生成收件链接');
+          await refreshInbox();
+          if (data && data.url) showQR('收件链接二维码', shareOrigin() + data.url, '手机扫码打开上传页（15 分钟内有效，投递成功即失效）');
+        } catch (e) { $('inbox-err').textContent = e.message || '生成收件链接失败'; }
+      };
+    }
 
     // ── 我的设备（R2：设备表 / 撤销 / 审计 / opt-in 近场 presence）──
     function fmtShortTime(iso) {

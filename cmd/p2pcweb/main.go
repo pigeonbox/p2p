@@ -142,6 +142,7 @@ func runServer(o *options) error {
 		cfg:       newCfgStoreAt(o.configFile), // 空路径=回退系统配置目录(与缺省行为一致)
 		mgr:       NewManager(),
 		shares:    newShareTable(),
+		inbox:     newInboxTable(),
 		pairs:     pairs,
 		sessions:  newSessionStore(),
 	}
