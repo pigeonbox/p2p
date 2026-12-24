@@ -121,3 +121,18 @@
 首小时发现 p2p#164（发起方周期性误报 `sync_error`「Application error 0x0 (remote)」，数据仍收敛，
 audit 链双端 verify 绿）——P2 可靠性/可观测项，不构成数据面风险；是否随包前修复（发新版本重启
 soak 窗口）由 owner 结合随包时间表拍板（见 `docs/V6-FLEET-ROLLOUT.md` §4）。
+
+## 9. v0.47.0/v0.47.1 与 soak 实证补充（2026-12-25）
+
+- **v0.47.0**（#163，2026-12-24）：依赖全量升级，无新攻击面；§8 口径不变。
+- **v0.47.1**（#166，2026-12-24T17:19Z）：修复 #164——同步会话终止时 `xport.finish` 等待方向与 final 帧
+  方向相反（响应方写完末个 PullDone 即 `CloseWithError(0)`），发起方周期性误报
+  「同步服务帧接收: Application error 0x0 (remote)」。修法 `sw.finish(self > peer)`（写 final 方等对端
+  先拆）。回归 `TestSyncWithPeerRepeatedRoundsNoTerminationRace`（真 QUIC 直连 12 轮）修复前第 1 轮即红、
+  修复后全绿；**实验室 soak 换血后同环境对照验证通过**（v0.46.0 发起方 ~87% 周期假失败 → v0.47.1 双端
+  20/20 done、0 错误）。属可靠性修复，不改变信任边界/密码学/wire。
+- **soak 新发现 #167**（P2，产品侧待拍板）：node.key 缺省 cache 目录（易失）与同步状态（持久）生命周期
+  错配 ⇒ 任一侧身份轮换后 rendezvous code 分叉，连续同步**静默失联**（resolve 持续 404/双侧挂等待）。
+  soak 侧已缓解（`--key` 上 PVC + 全命令统一，见 `docs/lab/soak/README.md` 红线注释）；产品侧修法
+  （状态同址缺省/doctor 自检/可读失败文案）见 #167，未改变已发布版本的信任边界。
+- 内部评审覆盖延展至 **v0.47.1**；soak 窗口自 v0.47.1 发布重算（**2027-01-07 后**，`docs/lab/soak/` 判读）。

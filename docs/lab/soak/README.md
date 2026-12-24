@@ -1,6 +1,6 @@
 # p2pc-soak：wire v6/sv2 随包切换实验室 soak（rpi-k3s）
 
-> 对应编排：[../../V6-FLEET-ROLLOUT.md](../../V6-FLEET-ROLLOUT.md) + hub#559。硬闸门之一是「目标版本发布后 2 周 soak、
+> 对应编排：`docs/V6-FLEET-ROLLOUT.md` + hub#559。硬闸门之一是「目标版本发布后 2 周 soak、
 > 期间无 P0/P1」。本脚手架把 soak 从「等日历」变成**真实长跑取证**：两台互信对端在实验室集群
 > 持续 `sync-plan run`，churn 发生器周期写/改/删文件，证据每小时落盘。
 >
@@ -33,22 +33,24 @@ kubectl apply -f 10-registry.yaml -f 20-churn-evidence-scripts.yaml -f 30-client
 kubectl -n p2pc-soak rollout status deploy/p2pd
 
 REG=http://p2pd.p2pc-soak.svc.cluster.local:12346   # ⚠️ 客户端必须显式 --registry（缺省 127.0.0.1）
+KEY=/data/node.key                                  # ⚠️ 全部命令必须统一 --key：不带 --key 的每次调用
+                                                    #    都在铸造新身份，rendezvous code 身份绑定 ⇒ 静默失联（#167）
 FID=$(openssl rand -hex 16)
 
 # 1) 配对（互 trust 共享链路密钥）：A 发、B 收
 kubectl -n p2pc-soak exec deploy/p2pc-a -c sync -- sh -c \
   "(umask 077; printf 'soak hello\n' > /data/hello-a.txt; \
-    nohup ./p2pc send /data/hello-a.txt --trust --json --registry $REG > /data/logs/pair-a.jsonl 2>&1 &); sleep 4; head -1 /data/logs/pair-a.jsonl"
+    nohup ./p2pc send /data/hello-a.txt --trust --json --key $KEY --registry $REG > /data/logs/pair-a.jsonl 2>&1 &); sleep 4; head -1 /data/logs/pair-a.jsonl"
 # ↑ 取 {"code":"XXXX-XXXX-XXXX","event":"code"}
 kubectl -n p2pc-soak exec deploy/p2pc-b -c sync -- sh -c \
-  "umask 077; PB_P2P_CODE=<上一步 code> ./p2pc recv - --trust --yes --json --out /data/inbox --registry $REG"
+  "umask 077; PB_P2P_CODE=<上一步 code> ./p2pc recv - --trust --yes --json --out /data/inbox --key $KEY --registry $REG"
 
 # 2) 取双方 self id，互加同步计划（同一 FID）
-kubectl -n p2pc-soak exec deploy/p2pc-a -c sync -- ./p2pc devices list --json | jq .self_node_id
+kubectl -n p2pc-soak exec deploy/p2pc-a -c sync -- ./p2pc devices list --json --key $KEY | jq .self_node_id
 kubectl -n p2pc-soak exec deploy/p2pc-a -c sync -- \
-  ./p2pc sync-plan add --peer <B_id> --folder-id $FID --root /data/root --interval 60s --watch --json
+  ./p2pc sync-plan add --peer <B_id> --folder-id $FID --root /data/root --interval 60s --watch --json --key $KEY
 kubectl -n p2pc-soak exec deploy/p2pc-b -c sync -- \
-  ./p2pc sync-plan add --peer <A_id> --folder-id $FID --root /data/root --interval 60s --watch --json
+  ./p2pc sync-plan add --peer <A_id> --folder-id $FID --root /data/root --interval 60s --watch --json --key $KEY
 
 # 3) 放行 sync runner
 kubectl -n p2pc-soak exec deploy/p2pc-a -c sync -- touch /data/plans-ready
@@ -78,7 +80,7 @@ kubectl -n p2pc-soak exec deploy/p2pc-b -c sync -- touch /data/plans-ready
 - 换 soak 目标版本：改三个 YAML 里的镜像 tag → `kubectl apply`（设备表/索引/审计随 PVC 保留，跨版本升级本身也是 soak 观察项）。
 - 全部清理：`kubectl delete ns p2pc-soak`（含 PVC/PV）。
 
-## 当前部署事实（2026-12-25 部署时快照；演进以 hub#559 评论为准）
+## 当前部署事实（2026-12-25）
 
 - 版本 v0.46.0；folder_id `b082a57c1c1f8baf685cdcc2875958f5`；双端互信（`9c924ad0…` ↔ `f57a9669…`）。
 - 首小时发现 p2p#164；其余判读口径全绿。
