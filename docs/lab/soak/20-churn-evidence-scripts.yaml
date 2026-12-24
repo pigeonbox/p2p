@@ -1,0 +1,58 @@
+# churn：周期写/改/删同步根目录文件（唯一文件、单向追加、共享桶文件、低频真冲突、墓碑演练）。
+# evidence：每小时快照审计链校验 + 同步计划/索引摘要到 /data/logs/evidence.log（持久证据）。
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: soak-scripts
+  namespace: p2pc-soak
+  labels:
+    app.kubernetes.io/part-of: p2pc-soak
+data:
+  churn.sh: |
+    #!/bin/sh
+    # 同步扰动发生器：模拟真实多端编辑（15s 一拍）。
+    # CHURN_APPEND=1 的一侧额外单向追加（干净的传播路径）；两侧都有低频真冲突与墓碑演练。
+    HOST_TAG=$(hostname)
+    i=0
+    until [ -d /data/root ]; do sleep 5; done
+    mkdir -p /data/root/churn 2>/dev/null
+    while true; do
+      i=$((i+1))
+      ts=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
+      # 1) 本侧唯一文件循环重写（mtime 扰动，干净收敛，不增长）
+      echo "soak ${HOST_TAG} cycle $i @ $ts" > "/data/root/churn/unique-${HOST_TAG}-$((i % 40)).txt"
+      # 2) 单向追加日志（仅 CHURN_APPEND=1 一侧写，验证单向修改传播）
+      if [ "${CHURN_APPEND:-0}" = "1" ] && [ $((i % 3)) -eq 0 ]; then
+        echo "append $i @ $ts" >> /data/root/churn/appended-log.txt
+      fi
+      # 3) 共享桶文件：同 10 分钟桶内两侧写入相同内容（同内容合并不冲突）
+      if [ $((i % 4)) -eq 0 ]; then
+        bucket="bucket-$(( $(date +%s) / 600 ))"
+        echo "$bucket ${ts}" > /data/root/churn/bucket.txt
+      fi
+      # 4) 低频真冲突：同一小时桶路径、两侧各写本机独有内容 → 冲突副本物化
+      if [ $((i % 60)) -eq 47 ]; then
+        echo "conflict ${HOST_TAG} @ $ts" > "/data/root/churn/conflict-$(date -u '+%Y%m%d%H').txt"
+      fi
+      # 5) 墓碑演练：本侧创建 delme 文件，两拍前创建的删除（墓碑传播）
+      if [ $((i % 30)) -eq 0 ]; then
+        echo "delme $i $ts" > "/data/root/churn/delme-${HOST_TAG}-$i.txt"
+        old="/data/root/churn/delme-${HOST_TAG}-$((i - 60)).txt"
+        [ -f "$old" ] && rm -f "$old"
+      fi
+      echo "$ts cycle=$i" >> /data/logs/churn.log
+      sleep 15
+    done
+  evidence.sh: |
+    #!/bin/sh
+    # 每小时证据快照（只读）：审计哈希链校验 + 同步计划/索引摘要。
+    while true; do
+      sleep 3600
+      {
+        echo "== $(date -u '+%Y-%m-%dT%H:%M:%SZ') =="
+        echo '-- audit --'
+        ./p2pc devices audit --verify --json 2>&1 || echo "audit-verify-exit=$?"
+        echo '-- plans --'
+        ./p2pc sync-plan list --json 2>&1 || echo "plan-list-exit=$?"
+      } >> /data/logs/evidence.log
+    done

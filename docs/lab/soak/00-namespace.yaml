@@ -1,0 +1,9 @@
+# p2pc-soak：wire v6/sv2 随包切换（hub#559）的实验室 soak 环境。
+# 目标版本随 soak 部署时的 p2p 最新已发布版（部署时为 v0.46.0，2026-12-24 发布）。
+# 独立 namespace，不影响集群内既有 pigeonbox 部署；清理：kubectl delete ns p2pc-soak。
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: p2pc-soak
+  labels:
+    app.kubernetes.io/part-of: p2pc-soak

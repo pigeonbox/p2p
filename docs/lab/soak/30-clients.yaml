@@ -1,0 +1,220 @@
+# 两台互信对端（p2pc-a / p2pc-b），各自 PVC 持久设备表/索引/审计/日志。
+# 主容器等 /data/plans-ready 标记出现后进入 sync-plan run --json（NDJSON 事件流）；
+# 标记由人工 bootstrap 写入（配对 + 双侧 sync-plan add 之后），见 README。
+# churn/evidence 与主容器共用同一镜像（busybox sh）与同一 PVC。
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: p2pc-a-data
+  namespace: p2pc-soak
+  labels:
+    app.kubernetes.io/name: p2pc-a
+    app.kubernetes.io/part-of: p2pc-soak
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 256Mi
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: p2pc-b-data
+  namespace: p2pc-soak
+  labels:
+    app.kubernetes.io/name: p2pc-b
+    app.kubernetes.io/part-of: p2pc-soak
+spec:
+  accessModes: ["ReadWriteOnce"]
+  resources:
+    requests:
+      storage: 256Mi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: p2pc-a
+  namespace: p2pc-soak
+  labels:
+    app.kubernetes.io/name: p2pc-a
+    app.kubernetes.io/part-of: p2pc-soak
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: p2pc-a
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: p2pc-a
+        app.kubernetes.io/part-of: p2pc-soak
+    spec:
+      securityContext:
+        fsGroup: 1000
+      initContainers:
+        - name: init-dirs
+          image: ghcr.io/pigeonbox/p2p:0.46.0
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "-c", "mkdir -p /data/logs /data/root /data/inbox"]
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      containers:
+        - name: sync
+          image: ghcr.io/pigeonbox/p2p:0.46.0
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "-c", "until [ -f /data/plans-ready ]; do sleep 5; done; exec ./p2pc sync-plan run --json --registry http://p2pd.p2pc-soak.svc.cluster.local:12346"]
+          env:
+            - name: PB_P2P_DEVICES_FILE
+              value: /data/devices.json
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          resources:
+            requests:
+              cpu: 5m
+              memory: 16Mi
+            limits:
+              cpu: 100m
+              memory: 96Mi
+        - name: churn
+          image: ghcr.io/pigeonbox/p2p:0.46.0
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "/scripts/churn.sh"]
+          env:
+            - name: CHURN_APPEND
+              value: "1"
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: scripts
+              mountPath: /scripts
+          resources:
+            requests:
+              cpu: 5m
+              memory: 16Mi
+            limits:
+              cpu: 50m
+              memory: 64Mi
+        - name: evidence
+          image: ghcr.io/pigeonbox/p2p:0.46.0
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "/scripts/evidence.sh"]
+          env:
+            - name: PB_P2P_DEVICES_FILE
+              value: /data/devices.json
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: scripts
+              mountPath: /scripts
+          resources:
+            requests:
+              cpu: 5m
+              memory: 16Mi
+            limits:
+              cpu: 50m
+              memory: 64Mi
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: p2pc-a-data
+        - name: scripts
+          configMap:
+            name: soak-scripts
+            defaultMode: 0444
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: p2pc-b
+  namespace: p2pc-soak
+  labels:
+    app.kubernetes.io/name: p2pc-b
+    app.kubernetes.io/part-of: p2pc-soak
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: p2pc-b
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: p2pc-b
+        app.kubernetes.io/part-of: p2pc-soak
+    spec:
+      securityContext:
+        fsGroup: 1000
+      initContainers:
+        - name: init-dirs
+          image: ghcr.io/pigeonbox/p2p:0.46.0
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "-c", "mkdir -p /data/logs /data/root /data/inbox"]
+          volumeMounts:
+            - name: data
+              mountPath: /data
+      containers:
+        - name: sync
+          image: ghcr.io/pigeonbox/p2p:0.46.0
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "-c", "until [ -f /data/plans-ready ]; do sleep 5; done; exec ./p2pc sync-plan run --json --registry http://p2pd.p2pc-soak.svc.cluster.local:12346"]
+          env:
+            - name: PB_P2P_DEVICES_FILE
+              value: /data/devices.json
+          volumeMounts:
+            - name: data
+              mountPath: /data
+          resources:
+            requests:
+              cpu: 5m
+              memory: 16Mi
+            limits:
+              cpu: 100m
+              memory: 96Mi
+        - name: churn
+          image: ghcr.io/pigeonbox/p2p:0.46.0
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "/scripts/churn.sh"]
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: scripts
+              mountPath: /scripts
+          resources:
+            requests:
+              cpu: 5m
+              memory: 16Mi
+            limits:
+              cpu: 50m
+              memory: 64Mi
+        - name: evidence
+          image: ghcr.io/pigeonbox/p2p:0.46.0
+          imagePullPolicy: IfNotPresent
+          command: ["sh", "/scripts/evidence.sh"]
+          env:
+            - name: PB_P2P_DEVICES_FILE
+              value: /data/devices.json
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: scripts
+              mountPath: /scripts
+          resources:
+            requests:
+              cpu: 5m
+              memory: 16Mi
+            limits:
+              cpu: 50m
+              memory: 64Mi
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: p2pc-b-data
+        - name: scripts
+          configMap:
+            name: soak-scripts
+            defaultMode: 0444
