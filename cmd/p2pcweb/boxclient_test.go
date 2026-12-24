@@ -207,3 +207,23 @@ func TestHandleConfigRoundTrip(t *testing.T) {
 		t.Fatalf("配置文件未写: %v", err)
 	}
 }
+
+// TestDeliverToBoxBoundedResponse 响应体超限（>1MiB）显式失败且不拿半截 JSON
+// 解码（吃进 oekit/pkg v0.89 httpjson.DecodeJSON #832 红利）。
+func TestDeliverToBoxBoundedResponse(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		// 合法 JSON 但远超 1MiB 上限
+		_, _ = io.Copy(w, io.LimitReader(strings.NewReader(`{"code":0,"message":"`+strings.Repeat("a", 2<<20)+`"}`), 2<<20))
+	}))
+	defer srv.Close()
+	dir := t.TempDir()
+	p := filepath.Join(dir, "big.txt")
+	if err := os.WriteFile(p, []byte("hello"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, err := deliverToBox(srv.URL, "k", p)
+	if err == nil || !strings.Contains(err.Error(), "响应解析失败") {
+		t.Fatalf("超限响应应报解析失败: %v", err)
+	}
+}

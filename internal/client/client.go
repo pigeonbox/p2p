@@ -271,8 +271,10 @@ func fetchHealth(base string, timeout time.Duration) (healthResp, error) {
 	if resp.StatusCode != http.StatusOK {
 		return h, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&h); err != nil {
-		return h, err
+	// 收编 oekit/pkg/httpjson.DecodeJSON（v0.89.0 #832）：有界读体（1MiB）+
+	// 排空剩余 body 复用连接；异常大响应显式 ErrBodyTooLarge。
+	if err := httpjson.DecodeJSON(resp, &h, 1<<20); err != nil {
+		return h, fmt.Errorf("health 响应解析: %w", err)
 	}
 	return h, nil
 }
