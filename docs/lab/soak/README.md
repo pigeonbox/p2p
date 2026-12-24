@@ -71,16 +71,17 @@ kubectl -n p2pc-soak exec deploy/p2pc-b -c sync -- touch /data/plans-ready
 判读口径（对齐 V6-FLEET-ROLLOUT soak 闸门）：
 
 - 双端 `audit --verify` 持续 `ok=true`；
-- 事件流无 P0/P1（崩溃/restart 循环/数据不一致）——P2 观察项按 issue 跟踪（当前：p2p#164）；
+- 事件流无 P0/P1（崩溃/restart 循环/数据不一致）——P2 观察项按 issue 跟踪（当前：p2p#170，审计尾部撕裂；#164/#167 已修复关闭）；
 - `sync_scan` 计数与 `churn.log` 节奏吻合、双端根目录收敛；
 - registry 或 pod 重启后下一周期自愈（重注册/重同步）。
 
 ## 换版本 / 清理
 
 - 换 soak 目标版本：改三个 YAML 里的镜像 tag → `kubectl apply`（设备表/索引/审计随 PVC 保留，跨版本升级本身也是 soak 观察项）。
+- **audit.log 尾部撕裂修复口径**（2026-12-24 实踩，见 p2p#170）：`verify.ok=false` 且 `reason=记录 JSON 非法、first_broken_id` 为最后一行时 = 尾部撕裂（存储层 NUL 尾）——先 `cp /data/audit.log /data/audit.log.torn-<ts>` 留证，再 `truncate -s $(tr -d '\0' < /data/audit.log | wc -c) /data/audit.log` 截到最后一完整行，verify 复 `ok=true` 后自动续链；链中破坏（非尾行）不得用此法。
 - 全部清理：`kubectl delete ns p2pc-soak`（含 PVC/PV）。
 
-## 当前部署事实（2026-12-25）
+## 当前部署事实（2026-12-25 换血后）
 
-- 版本 v0.46.0；folder_id `b082a57c1c1f8baf685cdcc2875958f5`；双端互信（`9c924ad0…` ↔ `f57a9669…`）。
-- 首小时发现 p2p#164；其余判读口径全绿。
+- 版本 **v0.48.0**（#167 身份生命周期修复；窗口自发布日重算 2 周）；folder_id `b082a57c1c1f8baf685cdcc2875958f5`；双端互信（`9c924ad0…` ↔ `f57a9669…`）跨版本保留、`wire_version=6`/`sv2` 不变。
+- 换血前 v0.47.1 基线：v0.46.0 的 ~87% 周期假失败已消失（#164 实证）；另发现 B 端 audit 尾部撕裂（#170，已修复续链）与 churn 并发写下偶发 `hash_mismatch`（提供方 TOCTOU 检出，协议正确 fail-closed、次周期自愈，属预期扰动检测）。
