@@ -69,3 +69,23 @@ func TestCfgStoreRoundtrip(t *testing.T) {
 		t.Fatal("空路径应报错")
 	}
 }
+
+func TestSanitizeNameWindowsReserved(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"CON", "_CON"},
+		{"con.txt", "_con.txt"},
+		{"dir/NUL", "_NUL"},
+		{"LPT1.log", "_LPT1.log"},
+		{"normal.txt", "normal.txt"},
+		{"CONSOLE.txt", "CONSOLE.txt"},
+	}
+	for _, c := range cases {
+		if got := sanitizeNameForGOOS(c.in, "windows"); got != c.want {
+			t.Errorf("sanitizeNameForGOOS(%q, windows)=%q want %q", c.in, got, c.want)
+		}
+	}
+	// POSIX 不改名
+	if got := sanitizeNameForGOOS("CON", "linux"); got != "CON" {
+		t.Errorf("linux 不应改保留名: %q", got)
+	}
+}

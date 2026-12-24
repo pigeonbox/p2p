@@ -159,6 +159,9 @@ make smoke                          # 冒烟:注册/公告/解析/信令/直传�
 | **watcher 可靠性加固** | `Create\|Rename` 目标为目录时（新建/从外部移入）均补递归 watch（移入子目录内改动可即时触发）；监听错误（如 inotify 溢出/事件丢失）在无待触发定时器时安排一次尽快全扫，防错误风暴饿死，周期全扫仍兜底；新增移入目录触发测试 | ✅ v0.42.0 |
 | **同步状态可观测（CLI/网页）** | 共用只读 `SummarizeSyncFolderIndex`（索引缺失返回零值不生成随机 index_id；损坏返回 Error）：`p2pc sync-plan list --json/human` 增 `peer_name/peer_state` 与 `index`（条目/墓碑/冲突/seq/更新时间），列表逐行显示对端信任态与索引摘要；p2pc-web 同步面板显示后台守护运行态、索引更新时间，`sync_done` 日志显示块压缩节省；`sync-folder`/`sync-plan` 人读统计行显示冲突副本与压缩节省字节 | ✅ v0.42.0 |
 | **扫描并发与缓冲复用** | `ScanFolder` 文件块哈希按 `Workers` 并发（默认 min(NumCPU,4)，上限 32，破坏性输入拒绝；输出按路径排序确定性一致）；`ComputeSyncBlocks`/`inspectMissingBlocks` 单次分配复用缓冲，降低大文件扫描 GC/分配开销 | ✅ v0.42.0 |
+| **Windows 文件名校验（Aellus 学习）** | 发送/接收/同步共用 `sanitizeRel`：目标为 Windows 时拒绝 `:`（NTFS 备用数据流）、`<>"\|?*`、结尾点/空格、保留设备名（`CON/PRN/AUX/NUL/COM1-9/LPT1-9/CONIN$/CONOUT$`，含带扩展名形式）；POSIX 保持原口径；p2pc-web `sanitizeName` 同步处理保留名 | ✅ v0.44.0 |
+| **p2pc-web 安全与媒体预览（Aellus 学习）** | 全局 CSP（`default-src 'self'` / `frame-ancestors 'none'` / `object-src 'none'` 等）+ nosniff/Referrer-Policy/X-Frame-Options；浏览器直下默认强制附件 `octet-stream`，`?inline=1` 仅白名单媒体（HTML/SVG/XML/JS 永不内联，支持 Range）；`?thumb=1&w=` 标准库 box 缩略图（只缩小、像素预算/压缩炸弹收紧、并发 2 路 5s 排队）；分享列表缩略图/预览灯箱/移动端拍照录像入口 | ✅ v0.44.0 |
+| **p2pc-web 上传暂存硬化（Aellus 学习）** | 上传/分享暂存改到接收目录隐藏子目录 `.p2pcweb-tmp`（同盘、不占 `/tmp`、拒符号链接、启动清理 24h 陈旧暂存）；同名多文件自动 `_N` 序号不再静默覆盖；单次上传文件数上限 1000；`packaging/` 增 systemd/OpenWrt 服务模板与部署说明 | ✅ v0.44.0 |
 | **投递到柜（PigeonBox 桥）** | p2pc-web 接收完成后经 Box 公开 API（`/share/file/` + X-API-Key）转存为快递柜分享换取 6 位取件码；配置文件柜地址+API Key 即用，Box 侧零改动（Wave A1，见 docs/PRODUCT.md） | ✅ v0.8.0 |
 
 **豁免四 R1 体验小包（2026-12-16 拍板）**：p2pc-web 二维码（口令/配对码/浏览器直下链接，前端本地生成）；p2pc-web LAN 轻接入（`--addr` 非回环 + 手机扫码一次性登录）；p2pc CLI `--exclude`/`--exclude-file`、`--stdin`/`--name`、`--rename`/`--overwrite`、`--stdout`（仅单文件）；详见 [docs/PRODUCT.md](./docs/PRODUCT.md)。以上均不改 wire。
@@ -166,6 +169,8 @@ make smoke                          # 冒烟:注册/公告/解析/信令/直传�
 **Layer B P1 呈现面 R2（2026-12-18）**：p2pc-web「我的设备」页（设备表可信/已撤销状态、撤销/移除、最近审计）；发送/接收勾选「传输成功后信任此设备」完成双方持久信任（PAKE 会话密钥 HKDF 派生链路密钥）；勾选后二维码携带设备配对 payload（口令 + 本机短 ID，对方粘贴/扫码进「我要接收」自动识别并勾选信任）；opt-in 近场发现（默认关，局域网 presence 广播/监听独立 UDP 41028，零口令/码材料、不自动连接）。详见 docs/LAYERB-P1-TRUST-PRESTUDY.md 实现注记；不改 wire。
 
 **Layer B P5 网页同步面板（2026-12-20）**：p2pc-web 新增「目录同步」页——展示/新增/移除持久同步计划（`sync/plans.json`，对端须已 trust、根目录须已存在普通目录）、计划索引摘要（条目/墓碑/冲突副本/seq）、一键「立即同步」（单计划或全部）与同步事件日志；同步结果经既有 SSE 事件流推送 `sync_scan`/`sync_done`/`sync_error`（含 folder_id/peer_short_id/字节/冲突计数，复用 sv2 版本向量合并与冲突副本物化）；长期周期同步可由网页勾选「后台自动同步」（配置 `sync_daemon: true` / `POST /api/sync/daemon`）在 p2pc-web 进程内运行，或由 `p2pc sync-plan run` 承载（同一计划请二选一；跨进程同对端文件锁会串行并可能报错重试）。
+
+**Aellus 学习落地（2026-12-24，v0.44.0）**：Windows 文件名安全校验（ADS/非法字符/结尾点空格/保留设备名）；p2pc-web CSP/安全头与直下文件输出白名单（HTML/SVG 强制附件、白名单媒体 inline+Range、缩略图/预览灯箱/移动端拍照录像）；上传暂存迁到接收目录隐藏 `.p2pcweb-tmp`（同盘、拒符号链接、陈旧清理、同名去重、文件数上限）；`packaging/` systemd/OpenWrt 服务模板；嵌入资源一致性测试；不引入新依赖、不改 wire。
 
 **watcher/可观测/扫描性能（2026-12-21，v0.42.0）**：watcher 支持从外部移入目录自动补递归 watch、监听错误触发尽快全扫；`p2pc sync-plan list` 增对端状态与索引摘要（与网页共用只读摘要，缺失索引不生成随机 index_id）；p2pc-web 显示守护运行态与压缩节省；人读统计行显示冲突副本/压缩节省；`ScanFolder` 并发块哈希（默认 ≤4 并发）+ 块读写缓冲复用。
 
@@ -180,6 +185,8 @@ make smoke                          # 冒烟:注册/公告/解析/信令/直传�
 安全：启动生成随机令牌，但**日志/URL 不打印长期令牌**——启动输出只有不含凭据的界面地址 + 60 秒有效、用后即焚的一次性配对码；浏览器用配对码换 HttpOnly/SameSite=Strict 会话 Cookie（长期令牌也可经 `--token-file` 在页面的登录表单中输入）。回环部署校验 Host 头防 DNS rebinding；上传流式落临时目录（保留原始文件名给对端），传输完即清理。六平台二进制随 Release 发布（资产名 `p2pc-web-<triple>`）。
 
 **LAN 轻接入（R1.2，豁免四）**：默认仍只监听 `127.0.0.1`。要让同局域网手机/平板用浏览器接入，显式以 `p2pc-web --addr 0.0.0.0:12348 --token-file ~/.p2pcweb-token`（或 `--addr <本机局域网IP>:12348`）启动；桌面页面右上角「手机接入」会铸造一枚 60 秒有效、用后即焚的一次性登录码并显示二维码，手机扫码即打开本页（换 12 小时 HttpOnly 会话 Cookie）。配合「浏览器直下」二维码，手机可直接下载分享文件。**非回环监听仅限可信局域网使用**：令牌/一次性登录码/会话仍是唯一门禁（服务端不校验 Host 的部署形态不变），页面响应带 `Referrer-Policy: no-referrer`；启动日志会列出可用的局域网基址（不含凭据）。
+
+**浏览器直下增强（v0.44.0）**：分享列表图片显示缩略图、点开灯箱预览（图片/视频/音频/PDF）；`?inline=1` 仅对白名单媒体内联（HTML/SVG/XML/JS 永不内联）且支持 Range 断点；`?thumb=1&w=` 服务端标准库缩略图（jpeg/png/gif，只缩小、像素预算+并发 2 路排队）；单文件下载默认 `application/octet-stream` + `attachment`。移动端页面显示「拍照/录像」入口（`capture` 调起系统相机），上传暂存落在接收目录 `.p2pcweb-tmp` 并启动清理陈旧项；同名多文件自动加序号不覆盖。部署模板见 [packaging/README.md](./packaging/README.md)（systemd / OpenWrt procd；正式 NAS/OpenWrt 包仍归 hub 发布列车）。
 
 **我的设备 / 设备配对 / 近场发现（R2，Layer B P1 呈现面）**：
 - **可信设备列表**：页面「我的设备」页读取设备表 `~/.fcb-p2p/devices.json`（与 `p2pc devices` 同一份；`PB_P2P_DEVICES_FILE` 可覆盖）：显示已信任/已撤销、短 ID+校验位、完整 node_id（可复制）、链接密钥标记、时间与撤销原因；支持撤销（落墓碑并清空链路密钥、写审计）与移除（撤销墓碑重新配对前置）；损坏设备表 fail-closed 并给可读错误。下方可展开最近 20 条 `audit.log` 审计事件。

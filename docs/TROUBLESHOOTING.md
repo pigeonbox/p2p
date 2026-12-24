@@ -62,6 +62,9 @@ p2pc doctor --registry http://r:12346 --json   # 机读(退出码 1=有阻断项
 | 配置不生效 | p2pd 启动日志 | 未识别键 → `未识别的配置键(将忽略,检查拼写): …`；`log.level` 非法**启动即拒**；启动 JSON 行 `log_level=…` 确认生效值。配置四方对账测试（setDefaults↔knownKeys↔结构体↔Load 实读）守「死配置」回归 |
 | 同步漏文件 / 被排除 | 查看同步根目录 `.p2pignore` | 规则语法：无 `/` 按 basename 任意深度、含 `/` 或前导 `/` 按根相对路径、尾随 `/` 仅目录、`#` 注释；`.p2pignore` 自身不同步；被新忽略的既有文件会墓碑化（两端删除传播） |
 | 同步流量未压缩 | 两端 `p2pc version --json` 与 `done` 字段 | 双方均须支持 `block_compress` 协商（v0.41+）；旧端自动原始帧回退不报错；`wire_bytes_received/wire_bytes_served` < `bytes_*` 即压缩生效（小文件/不可压缩数据不压缩） |
+| Windows 接收报「Windows 兼容」/文件名非法 | 源文件/同步条目名 | Windows 目标拒绝 `:`（NTFS ADS）、`<>"|?*`、结尾点/空格、保留设备名（CON/PRN/AUX/NUL/COM1-9/LPT1-9/CONIN$/CONOUT$ 含带扩展名）；改名后重传 |
+| p2pc-web 直下预览不显示/被下载 | 浏览器地址 `?inline=1` / `?thumb=1` | 仅白名单媒体（图片/音视频/PDF）可内联预览，HTML/SVG/XML/JS 永远强制附件下载；`?thumb=1&w=` 仅 jpeg/png/gif 服务端缩略，其它图片回退原图；检查 CSP/安全头是否被反代改写 |
+| p2pc-web 上传大文件失败/占满 `/tmp` | `--out` 目录权限与剩余空间 | v0.44+ 暂存落在 `out/.p2pcweb-tmp`（同盘）；旧行为写系统临时目录。确认 `--out` 所在卷可写且空间充足；陈旧暂存启动自动清理 24h 前项 |
 
 
 ## 传输挂死：承载路径不一致

@@ -161,6 +161,8 @@ func runServer(o *options) error {
 	defer s.stopSyncDaemon()
 	if err := os.MkdirAll(s.outDir, 0o755); err != nil {
 		logf("⚠ 接收目录不可创建 %s: %v（传输时会再报错）", s.outDir, err)
+	} else if n := cleanupStaleUploadTemps(s.outDir, uploadTmpStaleAge); n > 0 {
+		logf("  已清理陈旧上传暂存: %d 项", n)
 	}
 
 	baseURL := accessURL(host, port)

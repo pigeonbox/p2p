@@ -124,6 +124,14 @@
 - 轮 8 **扫描并发与缓冲复用**：`ScanFolder` 文件块哈希按 Workers 并发（默认 min(NumCPU,4)、上限 32、负值拒绝；输出排序确定性一致）；`ComputeSyncBlocks`/`inspectMissingBlocks` 复用单缓冲减少分配；新增并发确定性测试；
 - 全量测试/vet/lint/CI 绿；README/AI-USAGE/COMPAT-MATRIX/WIRE-V6 更新；**v0.42.0 已发**。**仍待流程项**：外部安全评审签核、soak 到期后经列车抬 NAS `P2PC_REF`。
 
+**2026-12-24 学习 Aellus 落地（用户「你来搞吧 全都弄」授权，PR #160 / v0.44.0）**：
+- 对比 `YGQ8988/Aellus`（LAN HTTP 收件箱）吸收安全/体验/分发经验，不照搬无登录开放读写与 cgo 托盘：
+- 安全/跨平台：`internal/client/winname.go` + `sanitizeRelForGOOS` 按目标平台校验，Windows 拒绝 ADS 冒号/`<>"|?*`/结尾点空格/保留设备名（含带扩展名、CONIN$/CONOUT$）；`sanitizeNameForGOOS` 同步处理保留名；POSIX 口径不变；
+- p2pc-web 安全头/文件输出：`security.go` 全局 CSP（default-src 'self'、frame-ancestors 'none'、object-src 'none' 等）+ nosniff/Referrer-Policy/X-Frame-Options；`fileout.go` 强制附件 octet-stream，`?inline=1` 仅白名单媒体（HTML/SVG/XML/JS 永不内联，Range 支持）；`thumb.go` 标准库 box 缩略图（只缩小、像素预算+文件大小收紧、并发 2 路、超时回退原图）；分享列表缩略图/灯箱预览（图片/视频/音频/PDF）与移动端拍照/录像入口；
+- 上传暂存/可靠性：`uploadtmp.go` 暂存迁至 `outDir/.p2pcweb-tmp`（0700、拒符号链接、启动清理 24h 陈旧项），同名多文件自动 `_N` 序号，单次上传文件数上限 1000；
+- 分发/体检：`packaging/` 增 systemd unit、OpenWrt procd init/config 与服务部署说明（正式 fNOS/OpenWrt/FnDepot 包仍归 hub 列车）；`TestEmbeddedWebAssetsMatchSource` 校准内嵌资源与源树一致；
+- 全量测试/vet/lint/CI 绿；README/COMPAT-MATRIX/TROUBLESHOOTING 更新；**v0.44.0 已发**。**仍待流程项**：外部安全评审签核、soak 到期后经列车抬 NAS `P2PC_REF`。
+
 联邦（名录/信箱/口令联邦路由）**不在冻结范围内**，继续随 PigeonBox 产品迭代。
 
 ## 三阶段拆分路线

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 
@@ -149,6 +150,12 @@ func parseXDGDownload(content, home string) string {
 // 限长（保后缀）。对端收到的文件名 = 该文件的 base（client SendFile 用
 // filepath.Base(path) 作 meta.Name），故必须落成原始文件名。
 func sanitizeName(name string) string {
+	return sanitizeNameForGOOS(name, runtime.GOOS)
+}
+
+// sanitizeNameForGOOS 可按目标平台测试：Windows 上保留设备名（CON/PRN/AUX/
+// NUL/COM1-9/LPT1-9，含带扩展名形式）前加 _，避免临时文件创建失败/ADS。
+func sanitizeNameForGOOS(name, goos string) string {
 	name = filepath.Base(strings.ReplaceAll(name, `\`, `/`))
 	var sb strings.Builder
 	for _, r := range name {
@@ -165,5 +172,25 @@ func sanitizeName(name string) string {
 	if out == "" {
 		out = "file"
 	}
+	if goos == "windows" && isWindowsReservedName(out) {
+		out = "_" + out
+	}
 	return out
+}
+
+func isWindowsReservedName(name string) bool {
+	base := name
+	if i := strings.IndexByte(base, '.'); i >= 0 {
+		base = base[:i]
+	}
+	base = strings.ToUpper(strings.TrimRight(base, " "))
+	switch base {
+	case "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$":
+		return true
+	}
+	if len(base) == 4 && (strings.HasPrefix(base, "COM") || strings.HasPrefix(base, "LPT")) {
+		c := base[3]
+		return c >= '1' && c <= '9'
+	}
+	return false
 }

@@ -474,7 +474,7 @@ func (s *Server) routes() http.Handler {
 	mux.HandleFunc("POST /api/share/cancel", s.guard(s.handleShareCancel))
 	mux.HandleFunc("POST /api/deliver", s.guard(s.handleDeliver))
 	mux.HandleFunc("GET /d/{id}", s.handleDownload) // 独立令牌门禁(对端浏览器无主令牌)
-	return mux
+	return withWebSecurityHeaders(mux)
 }
 
 func (s *Server) handleIndex(w http.ResponseWriter, _ *http.Request) {
@@ -729,7 +729,7 @@ func (s *Server) stageUpload(w http.ResponseWriter, r *http.Request) (string, fu
 		writeErr(w, http.StatusBadRequest, "需要 multipart 文件表单")
 		return "", nil, false
 	}
-	tmpDir, err := os.MkdirTemp("", "p2pcweb-upload-")
+	tmpDir, err := s.newUploadTempDir("p2pcweb-upload-")
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "临时目录创建失败: "+err.Error())
 		return "", nil, false
@@ -752,7 +752,13 @@ func (s *Server) stageUpload(w http.ResponseWriter, r *http.Request) (string, fu
 			_ = part.Close()
 			continue
 		}
-		dest := filepath.Join(tmpDir, sanitizeName(part.FileName()))
+		if saved >= maxUploadFiles {
+			_ = part.Close()
+			cleanup()
+			writeErr(w, http.StatusBadRequest, fmt.Sprintf("文件数超过上限 %d", maxUploadFiles))
+			return "", nil, false
+		}
+		dest := filepath.Join(tmpDir, uniqueUploadName(tmpDir, sanitizeName(part.FileName())))
 		f, ferr := os.OpenFile(dest, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 		if ferr != nil {
 			cleanup()
@@ -959,7 +965,7 @@ func (s *Server) handleShare(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusBadRequest, "需要 multipart 文件表单")
 		return
 	}
-	tmpDir, err := os.MkdirTemp("", "p2pcweb-share-")
+	tmpDir, err := s.newUploadTempDir("p2pcweb-share-")
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "临时目录创建失败: "+err.Error())
 		return
@@ -982,7 +988,13 @@ func (s *Server) handleShare(w http.ResponseWriter, r *http.Request) {
 			_ = part.Close()
 			continue
 		}
-		dest := filepath.Join(tmpDir, sanitizeName(part.FileName()))
+		if saved >= maxUploadFiles {
+			_ = part.Close()
+			cleanup()
+			writeErr(w, http.StatusBadRequest, fmt.Sprintf("文件数超过上限 %d", maxUploadFiles))
+			return
+		}
+		dest := filepath.Join(tmpDir, uniqueUploadName(tmpDir, sanitizeName(part.FileName())))
 		f, ferr := os.OpenFile(dest, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 		if ferr != nil {
 			cleanup()
@@ -1058,6 +1070,9 @@ func (s *Server) handleShareCancel(w http.ResponseWriter, r *http.Request) {
 
 // handleDownload 浏览器直下端点:share 令牌门禁(恒时比较),单文件
 // ServeContent(天然支持 Range 断点),目录 zip 流式(边压边发)。
+// 单文件默认强制附件下载；?inline=1 仅对白名单媒体内联预览（HTML/SVG/XML/JS
+// 永不内联）；?thumb=1&w= 对 jpeg/png/gif 输出标准库缩略图（其它白名单图片
+// 回退原图内联）。
 func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	sh := s.shares.get(id, r.URL.Query().Get("t"))
@@ -1072,10 +1087,24 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		defer func() { _ = f.Close() }()
-		w.Header().Set("Content-Disposition", pathx.ContentDisposition("attachment", sh.name))
+		if q := r.URL.Query().Get("thumb"); q == "1" || q == "true" {
+			if s.serveShareThumb(w, r, f, sh.name) {
+				return
+			}
+		}
+		if q := r.URL.Query().Get("inline"); q == "1" || q == "true" || q == "preview" {
+			if setInlineMediaHeaders(w, sh.name) {
+				_, _ = f.Seek(0, io.SeekStart)
+				http.ServeContent(w, r, sh.name, time.Now(), f)
+				return
+			}
+		}
+		setAttachmentHeaders(w, sh.name)
+		_, _ = f.Seek(0, io.SeekStart)
 		http.ServeContent(w, r, sh.name, time.Now(), f)
 		return
 	}
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Type", "application/zip")
 	w.Header().Set("Content-Disposition", pathx.ContentDisposition("attachment", sh.name))
 	zw := zip.NewWriter(w)

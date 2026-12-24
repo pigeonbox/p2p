@@ -1,0 +1,28 @@
+# PigeonBeam p2pc-web 持久化服务示例（systemd）
+# 安装前先创建运行用户/目录与持久化令牌：
+#   sudo useradd --system --home /var/lib/p2pc-web --shell /usr/sbin/nologin p2pc
+#   sudo install -d -o p2pc -g p2pc -m 0700 /var/lib/p2pc-web /etc/p2pc-web
+#   sudo -u p2pc /usr/local/bin/p2pc-web --addr 127.0.0.1:12348 --no-open --token-file /etc/p2pc-web/token --config-file /etc/p2pc-web/config.json --out /var/lib/p2pc-web/downloads &
+#   （首次启动会生成 0600 令牌文件；确认后停掉前台进程再交给 systemd 常驻）
+# 默认非回环监听仅限可信局域网；令牌/一次性配对码仍是唯一门禁。
+[Unit]
+Description=PigeonBeam p2pc-web 网页模式客户端（局域网接入）
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=p2pc
+Group=p2pc
+Environment=HOME=/var/lib/p2pc-web
+ExecStart=/usr/local/bin/p2pc-web --addr 0.0.0.0:12348 --out /var/lib/p2pc-web/downloads --token-file /etc/p2pc-web/token --config-file /etc/p2pc-web/config.json --no-open
+Restart=on-failure
+RestartSec=3
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/p2pc-web
+
+[Install]
+WantedBy=multi-user.target
