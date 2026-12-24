@@ -218,6 +218,10 @@ func (s *Server) handleInboxUpload(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusForbidden, "缺少客户端标识头或跨站请求被拒绝")
 		return
 	}
+	if serr := s.ensureUploadSpace(s.uploadSpaceDir(), r.ContentLength); serr != nil {
+		writeErr(w, http.StatusInsufficientStorage, serr.Error())
+		return
+	}
 	id := r.PathValue("id")
 	token := r.URL.Query().Get("t")
 	if !s.inbox.take(id, token) {

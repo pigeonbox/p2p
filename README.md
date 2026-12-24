@@ -163,6 +163,7 @@ make smoke                          # 冒烟:注册/公告/解析/信令/直传�
 | **p2pc-web 安全与媒体预览（Aellus 学习）** | 全局 CSP（`default-src 'self'` / `frame-ancestors 'none'` / `object-src 'none'` 等）+ nosniff/Referrer-Policy/X-Frame-Options；浏览器直下默认强制附件 `octet-stream`，`?inline=1` 仅白名单媒体（HTML/SVG/XML/JS 永不内联，支持 Range）；`?thumb=1&w=` 标准库 box 缩略图（只缩小、像素预算/压缩炸弹收紧、并发 2 路 5s 排队）；分享列表缩略图/预览灯箱/移动端拍照录像入口 | ✅ v0.44.0 |
 | **p2pc-web 上传暂存硬化（Aellus 学习）** | 上传/分享暂存改到接收目录隐藏子目录 `.p2pcweb-tmp`（同盘、不占 `/tmp`、拒符号链接、启动清理 24h 陈旧暂存）；同名多文件自动 `_N` 序号不再静默覆盖；单次上传文件数上限 1000；`packaging/` 增 systemd/OpenWrt 服务模板与部署说明 | ✅ v0.44.0 |
 | **p2pc-web 浏览器收件链接（Aellus 学习）** | 主机在「浏览器直下」页生成一次性收件链接（`/u/<id>?t=…`，15 分钟有效、投递成功即失效、失败归还可重试）；手机/其他设备浏览器打开即可多选/拖拽/拍照录像上传，文件经隐藏暂存校验后落本机接收目录（`sanitizeName` + 同名 `_N` 去重，只写不读、不开放本机浏览/删除）；API `/api/inbox` create/list/cancel + SSE `inbox_saved`；POST 需 `X-P2PC-Inbox` 头并拒 `Sec-Fetch-Site: cross-site` | ✅ v0.45.0 |
+| **p2pc-web 上传资源保护** | 上传/分享/收件写盘前按 `Content-Length` 检查接收目录所在卷剩余空间（预留 64MiB，不足返回 507 且收件链接不消耗；未知 Content-Length/Windows 不阻断）；取消分享立即删除暂存目录（不等 TTL 时间轮兜底）；Windows 文件名段补充 255 字符上限 | ✅ v0.46.0 |
 | **投递到柜（PigeonBox 桥）** | p2pc-web 接收完成后经 Box 公开 API（`/share/file/` + X-API-Key）转存为快递柜分享换取 6 位取件码；配置文件柜地址+API Key 即用，Box 侧零改动（Wave A1，见 docs/PRODUCT.md） | ✅ v0.8.0 |
 
 **豁免四 R1 体验小包（2026-12-16 拍板）**：p2pc-web 二维码（口令/配对码/浏览器直下链接，前端本地生成）；p2pc-web LAN 轻接入（`--addr` 非回环 + 手机扫码一次性登录）；p2pc CLI `--exclude`/`--exclude-file`、`--stdin`/`--name`、`--rename`/`--overwrite`、`--stdout`（仅单文件）；详见 [docs/PRODUCT.md](./docs/PRODUCT.md)。以上均不改 wire。
@@ -186,6 +187,8 @@ make smoke                          # 冒烟:注册/公告/解析/信令/直传�
 安全：启动生成随机令牌，但**日志/URL 不打印长期令牌**——启动输出只有不含凭据的界面地址 + 60 秒有效、用后即焚的一次性配对码；浏览器用配对码换 HttpOnly/SameSite=Strict 会话 Cookie（长期令牌也可经 `--token-file` 在页面的登录表单中输入）。回环部署校验 Host 头防 DNS rebinding；上传流式落临时目录（保留原始文件名给对端），传输完即清理。六平台二进制随 Release 发布（资产名 `p2pc-web-<triple>`）。
 
 **LAN 轻接入（R1.2，豁免四）**：默认仍只监听 `127.0.0.1`。要让同局域网手机/平板用浏览器接入，显式以 `p2pc-web --addr 0.0.0.0:12348 --token-file ~/.p2pcweb-token`（或 `--addr <本机局域网IP>:12348`）启动；桌面页面右上角「手机接入」会铸造一枚 60 秒有效、用后即焚的一次性登录码并显示二维码，手机扫码即打开本页（换 12 小时 HttpOnly 会话 Cookie）。配合「浏览器直下」二维码，手机可直接下载分享文件。**非回环监听仅限可信局域网使用**：令牌/一次性登录码/会话仍是唯一门禁（服务端不校验 Host 的部署形态不变），页面响应带 `Referrer-Policy: no-referrer`；启动日志会列出可用的局域网基址（不含凭据）。
+
+**上传资源保护（v0.46.0）**：浏览器上传（设备直传暂存/浏览器直下/收件链接）在写盘前按 `Content-Length` 检查接收目录所在卷剩余空间（预留 64MiB；不足返回 HTTP 507 可读错误，收件链接失败自动归还；拿不到 Content-Length 或 Windows 不阻断）；`POST /api/share/cancel` 立即清理对应暂存目录，不等 TTL 时间轮；Windows 路径段校验补充 255 字符上限。
 
 **收件链接（v0.45.0）**：在「浏览器直下」页点「生成收件链接」得到 15 分钟一次性上传链接/二维码；其他设备浏览器打开 `/u/<id>?t=…` 即可选择文件（或移动端拍照/录像）投递到本机接收目录。链接一次投递成功即失效、失败自动归还重试；上传文件先落 `.p2pcweb-tmp` 校验（大小/空文件/文件数上限）再唯一命名移入 `--out`，文件名走 `sanitizeName`（防穿越/Windows 非法字符）；收件端只写不读，不暴露主机文件列表。服务端仍保留默认回环+令牌门禁，收件链接只是受限写入凭据。
 
