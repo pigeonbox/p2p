@@ -1,0 +1,75 @@
+# 联邦注册中心 p2pd：HTTP/WS + UDP 地址反射器共用 12346，中继 TCP 12347。
+# 注册状态在内存（租约心跳自动重注册），registry 重启属 soak 观察项（下一同步周期自愈）。
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: p2pd
+  namespace: p2pc-soak
+  labels:
+    app.kubernetes.io/name: p2pd
+    app.kubernetes.io/part-of: p2pc-soak
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: p2pd
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: p2pd
+        app.kubernetes.io/part-of: p2pc-soak
+    spec:
+      containers:
+        - name: p2pd
+          image: ghcr.io/pigeonbox/p2p:0.46.0
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http-ws
+              containerPort: 12346
+            - name: reflector-udp
+              containerPort: 12346
+              protocol: UDP
+            - name: relay-tcp
+              containerPort: 12347
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http-ws
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http-ws
+            initialDelaySeconds: 10
+            periodSeconds: 30
+          resources:
+            requests:
+              cpu: 10m
+              memory: 24Mi
+            limits:
+              cpu: 200m
+              memory: 128Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: p2pd
+  namespace: p2pc-soak
+  labels:
+    app.kubernetes.io/name: p2pd
+    app.kubernetes.io/part-of: p2pc-soak
+spec:
+  selector:
+    app.kubernetes.io/name: p2pd
+  ports:
+    - name: http-ws
+      port: 12346
+      targetPort: http-ws
+    - name: reflector-udp
+      port: 12346
+      targetPort: reflector-udp
+      protocol: UDP
+    - name: relay-tcp
+      port: 12347
+      targetPort: relay-tcp

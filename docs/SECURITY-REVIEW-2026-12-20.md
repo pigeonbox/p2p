@@ -92,3 +92,32 @@
   `TestSSEReplayWindowBoundedByBytes`；`AppendAudit` 既有 2000 条链测试仍通过。
 - 全量 `go test ./...`、`go vet`、`gofmt`、`go mod tidy -diff`、`golangci-lint` 与 main CI 全绿。
 - 外部独立签核（F7）与撤销仅本机生效（F8）仍为流程/边界待办，未改变。
+
+## 8. v0.40.0–v0.46.0 增量安全评审（2026-12-25 补充）
+
+> 内部评审底稿随 v0.38.0 发布；车队随包候选已推进到 **v0.46.0**（2026-12-24 发布，wire v6 / sync sv2
+> 不变）。本节按版本对 v0.39.0 之后的安全相关增量逐项复核，口径与 §6/§7 相同：
+> **不冒充外部审计**；外部签核（F7）仍 OPEN。
+
+| 版本 | 增量 | 安全评估 |
+|---|---|---|
+| v0.40.0 (#155) | digest 无变化快路径：`SyncHello.folder_digests`（sv2 内向后兼容可选字段），双端摘要一致跳过索引交换 | 在既有可信会话内运行，不新增认证/信任面；摘要为确定性 SHA-256，比较先于索引交换（减少无谓数据面）；无新增解析放宽 |
+| v0.41.0 (#156) | doctor 本地自检（devices/audit/sync，只读、损坏 fail-closed）；p2pc-web 同步守护（进程内调度、计划热重载）；fuzz 套件 5 组；块 zstd 压缩（`block_compress` 双方声明协商，专用 16MiB 解压上限 + 长度/sha256 复验）；`.p2pignore`（gitignore-lite，非法 glob fail-closed，被忽略既有文件转墓碑） | 解压炸弹防线（专用 zstd 上限 + 复验）是关键新增控制 ✓；doctor/守护为本地只读/本地编排，无新网络面；fuzz 属加固；ignore 规则 fail-closed ✓ |
+| v0.42.0 (#157) | watcher 可靠性（移入目录补递归 watch、错误限频全扫）；`SummarizeSyncFolderIndex` 只读摘要；扫描并发（Workers 缺省 min(NumCPU,4)、上限 32、负值拒；输出排序确定性不变） | 扫描并发有界且输出确定 ✓；watcher 无新攻击面；摘要只读不落盘 |
+| v0.43.0 (#158) | 依赖全量升级（oekit 矩阵 v0.88、quic-go v0.67 等）；p2pcweb `sse.NewResponderCtx`→`sse.NewResponder` 等值迁移 | 红利吸收 quic 逐帧重传/ACK O(n²) 修复与 httpjson 有界读体（#163，未发布随下一版）；各模块 BREAKING 逐项核对不触及本仓用法 |
+| v0.44.0 (#160) | Windows 文件名校验（ADS 冒号/保留设备名/结尾点空格）；p2pc-web 全局 CSP + nosniff/Referrer-Policy/X-Frame-Options；直下 `?inline=1` 媒体白名单（HTML/SVG/XML/JS 永不内联）；上传暂存（同卷 `.p2pcweb-tmp` 0700、拒软链、启动清 24h 陈旧、单次 1000 文件上限） | 浏览器面纵深加强 ✓：CSP 全局化 + 内联白名单杜绝 stored XSS/内容嗅探路径；暂存目录消除软链/跨卷竞态 |
+| v0.45.0 (#161) | 浏览器收件链接：一次性 `/u/<id>?t=<token>`（15min、≤4 在席、成功即消费、常量时间 token 比较）；只写不读（暂存校验后 `sanitizeName`+`os.Link` 原子占名）；`X-P2PC-Inbox` 头必带 + 拒 `Sec-Fetch-Site: cross-site` | 无登录态下最小心暴露面：一次性 token + 只写 + 跨站防护三重防线 ✓；无目录遍历（commit 前消毒）与覆盖竞态（Link 原子占名）✓ |
+| v0.46.0 (#162) | 写盘前磁盘空间保护（Content-Length 预检、预留 64MiB、507；收件失败不消耗一次性链接）；取消分享立即清暂存；Windows 255 字符段上限 | 资源耗尽缓解（DoS 面收紧）✓；清理提前不改时间轮兜底语义 |
+| main @ #163 | 依赖升级（未发布，随下一版本） | 同 v0.43.0 口径，发布时复核 |
+
+**结论**：v0.39.0 之后未新增跨信任边界的原语；新增面（压缩/收件链接/内联白名单/ignore 规则）均带
+显式限额或 fail-closed 防线并有测试覆盖。内部评审覆盖延展至 **v0.46.0**。
+
+**外部签核包**（owner 交外部评审人时提供）：本文件 + `docs/WIRE-V6-SYNC-DESIGN-DRAFT.md`（wire v6/sv2
+设计）+ `docs/COMPAT-MATRIX.md`（断代矩阵）+ `docs/V6-FLEET-ROLLOUT.md`（随包编排/闸门）+
+`docs/lab/soak/`（实验室长跑脚手架与判读口径）。
+
+**soak（F7 关联）**：2026-12-25 起在实验室 rpi-k3s 以 v0.46.0 双端长驻同步取证（`docs/lab/soak/`）；
+首小时发现 p2p#164（发起方周期性误报 `sync_error`「Application error 0x0 (remote)」，数据仍收敛，
+audit 链双端 verify 绿）——P2 可靠性/可观测项，不构成数据面风险；是否随包前修复（发新版本重启
+soak 窗口）由 owner 结合随包时间表拍板（见 `docs/V6-FLEET-ROLLOUT.md` §4）。
