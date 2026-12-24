@@ -29,6 +29,7 @@ import (
 
 	"github.com/oekit/concurrency/async"
 	"github.com/oekit/core/version"
+	"github.com/pigeonbox/p2p/internal/client"
 	"github.com/pigeonbox/p2p/internal/logx"
 )
 
@@ -147,7 +148,10 @@ func runServer(o *options) error {
 		sessions:  newSessionStore(),
 	}
 	s.mgr.logLevel = o.logLevel // 透传 --log-level 给传输子进程
-	s.presence = newPresenceService("", 0, 0, 0)
+	// #167：生效 node.key 一次解析（显式 env PB_P2P_DEVICES_FILE 时随其同
+	// 目录），presence/展示/同步 in-process client 与传输子进程共用同一身份。
+	s.nodeKeyPath = client.ResolveNodeKeyPath("", s.devicesPathResolved())
+	s.presence = newPresenceService(s.nodeKeyPath, 0, 0, 0)
 	if s.cfg.get().Presence {
 		if err := s.presence.Start(); err != nil {
 			logf("⚠ 近场发现启动失败（保持关闭，可在「我的设备」页重试）: %v", err)

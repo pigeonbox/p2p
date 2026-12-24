@@ -33,7 +33,9 @@ type Options struct {
 	Registries []string
 	// RegistriesJoined CLI 旗标形态(逗号分隔),New 时拆入 Registries。
 	RegistriesJoined string
-	// NodeKeyPath 节点身份密钥（缺省 ~/.fcb-p2p/node.key）
+	// NodeKeyPath 节点身份密钥（缺省 ~/.fcb-p2p/node.key；显式最高优先，
+	// 空时若 DevicesPath/env PB_P2P_DEVICES_FILE 显式则随其同目录——#167
+	// 身份随状态走，避免持续同步因容器重启身份轮换而静默失联）
 	NodeKeyPath string
 	// RelayAddr 中继地址（缺省 registry host + :12347）
 	RelayAddr string
@@ -123,9 +125,10 @@ func New(opt Options) (*Client, error) {
 	if _, err := proxyFromEnv(); err != nil {
 		return nil, err
 	}
-	if opt.NodeKeyPath == "" {
-		opt.NodeKeyPath = DefaultNodeKeyPath()
-	}
+	// #167：key 与设备表的缺省联动——显式 key 优先；key 未给而设备表显式
+	// （flag 或 env PB_P2P_DEVICES_FILE）时 key 随设备表同目录（身份随状态
+	// 走，容器只持久化 devices 目录不再身份轮换）；都未给 = cache 缺省不变。
+	opt.NodeKeyPath = ResolveNodeKeyPath(opt.NodeKeyPath, opt.DevicesPath)
 	if opt.DevicesPath == "" {
 		opt.DevicesPath = ResolveDeviceStorePath(opt.NodeKeyPath)
 	}

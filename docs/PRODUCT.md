@@ -149,6 +149,13 @@
 - 吃进改进红利：`cmd/p2pcweb/boxclient.go` 投递到柜与 `internal/client/client.go` `/health` 探测改用 `httpjson.DecodeJSON` 有界读体（1MiB、超限 `ErrBodyTooLarge` 不半截解码、自动排空剩余 body 复用连接）；
 - 测试：`TestDeliverToBoxBoundedResponse`、`TestFetchHealthRejectsOversizedBody`；全量测试/vet/lint/CI 绿；README/COMPAT-MATRIX 更新；**v0.47.0 已发**。**仍待流程项**：外部安全评审签核、soak 到期后经列车抬 NAS `P2PC_REF`。
 
+**2026-12-25 节点身份与同步状态生命周期对齐（用户「拉最新代码 你来修复所有 issue」授权，修 #167 / v0.48.0）**：
+- soak 实锤的静默失联产品侧修复：显式 `--devices`/`PB_P2P_DEVICES_FILE` 而 `--key` 未给时，node.key 缺省随设备表同目录（`client.ResolveNodeKeyPath`，`client.New`/`NewDaemon`/doctor/invite 四入口同式；显式 `--key` 仍最高优先；两者都未给 = cache 缺省不变，直传无感）——容器只持久化 devices 目录即身份持久；
+- `p2pc doctor` 新增 `identity` 只读检查：已有可信设备/同步计划而生效 key 在易失 cache 位 → warn 并给修法（不阻断）；
+- 同步「解析 miss/公告等待超时」错误文案点名「对端身份已轮换、须重新配对」（`identityRotationHint`），替代只指「核对口令」的泛化指引；
+- p2pc-web 启动即按同规则解析生效身份：presence/「我的设备」展示/同步 in-process client/传输子进程共用同一 node_id；
+- 测试 `identity_lifecycle_test.go`（联动解析/New 与守护落盘/doctor/超时包装/端到端轮换 miss 文案）；全量测试/vet/lint/CI 绿；README/TROUBLESHOOTING/COMPAT-MATRIX/AI-USAGE/SECURITY-REVIEW §10/V6-FLEET-ROLLOUT 更新；**v0.48.0 已发**。**仍待流程项**：外部安全评审签核、soak 换血 v0.48.0 后经列车抬 NAS `P2PC_REF`。
+
 联邦（名录/信箱/口令联邦路由）**不在冻结范围内**，继续随 PigeonBox 产品迭代。
 
 ## 三阶段拆分路线

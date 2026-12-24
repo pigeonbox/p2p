@@ -35,6 +35,24 @@ func loadOrCreateNodeKey(path string) (ed25519.PrivateKey, error) {
 	return priv, nil
 }
 
+// ResolveNodeKeyPath 生效节点密钥路径（#167 身份与同步状态生命周期对齐）：
+// 显式 key 最高优先；key 未给而设备表显式（devicesPath 非空或 env
+// PB_P2P_DEVICES_FILE）时，key 缺省与设备表同目录——身份随状态走，
+// 只持久化 devices 目录（容器/NAS 最自然做法）不再发生身份轮换；
+// 两者都未给 = cache 缺省（DefaultNodeKeyPath，直传场景行为不变）。
+func ResolveNodeKeyPath(nodeKeyPath, devicesPath string) string {
+	if p := strings.TrimSpace(nodeKeyPath); p != "" {
+		return p
+	}
+	if p := strings.TrimSpace(devicesPath); p != "" {
+		return filepath.Join(filepath.Dir(p), "node.key")
+	}
+	if p := strings.TrimSpace(os.Getenv("PB_P2P_DEVICES_FILE")); p != "" {
+		return filepath.Join(filepath.Dir(p), "node.key")
+	}
+	return DefaultNodeKeyPath()
+}
+
 // defaultNodeKeyPathReadOnly 只读路径推导（不创建目录/密钥）：与
 // DefaultNodeKeyPath 的 cache 位置一致，供只读展示/状态查询用。
 func defaultNodeKeyPathReadOnly() string {

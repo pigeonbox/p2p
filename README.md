@@ -68,6 +68,9 @@ p2pc sync-folder ... --interval 30s                              # 周期同步�
 p2pc sync-plan add --peer <短ID> --folder-id <32hex> --root DIR --interval 30s --watch  # 持久计划（多目录）
 p2pc sync-plan run --registry http://r:12346                     # 运行全部持久计划（同对端串行/异对端并行）
 p2pc sync-plan list --json                                       # 查看计划（sync/plans.json）
+# ⚠ 持续同步必须持久化节点身份：显式 --devices（或 env PB_P2P_DEVICES_FILE）时
+#   node.key 缺省随其同目录（身份随状态走）；全部命令统一同一 --devices/--key；
+#   任一端身份轮换即 rendezvous 静默失联（doctor identity 项可检，两端须重新配对）
 
 # 文本/剪贴板小消息（wire v6；≤64KiB UTF-8；对端须 v6 同版）
 p2pc send --text "会议改到 15:00" --name "备注" --registry http://home.enjoye.top:56788
@@ -165,6 +168,7 @@ make smoke                          # 冒烟:注册/公告/解析/信令/直传�
 | **p2pc-web 浏览器收件链接（Aellus 学习）** | 主机在「浏览器直下」页生成一次性收件链接（`/u/<id>?t=…`，15 分钟有效、投递成功即失效、失败归还可重试）；手机/其他设备浏览器打开即可多选/拖拽/拍照录像上传，文件经隐藏暂存校验后落本机接收目录（`sanitizeName` + 同名 `_N` 去重，只写不读、不开放本机浏览/删除）；API `/api/inbox` create/list/cancel + SSE `inbox_saved`；POST 需 `X-P2PC-Inbox` 头并拒 `Sec-Fetch-Site: cross-site` | ✅ v0.45.0 |
 | **p2pc-web 上传资源保护** | 上传/分享/收件写盘前按 `Content-Length` 检查接收目录所在卷剩余空间（预留 64MiB，不足返回 507 且收件链接不消耗；未知 Content-Length/Windows 不阻断）；取消分享立即删除暂存目录（不等 TTL 时间轮兜底）；Windows 文件名段补充 255 字符上限 | ✅ v0.46.0 |
 | **依赖全量升级 + httpjson 有界读体（吃进红利）** | `go get -u ./...` 升级全部可更新依赖：`oekit/pkg v0.88.0→v0.89.1`、`oekit/network v0.19.0→v0.19.1`、`pandatix/go-abnf v0.5.5→v0.6.0`、`prometheus/common v0.74.0→v0.75.0`（零新增模块）；吃进 `oekit/pkg v0.89` 新 `httpjson.DecodeJSON`：投递到柜与 `/health` 探测改为有界读体（1MiB、超限 `ErrBodyTooLarge` 不半截解码、排空复用连接） | ✅ v0.47.0 |
+| **节点身份与同步状态生命周期对齐（#167）** | 显式 `--devices`/`PB_P2P_DEVICES_FILE` 而 `--key` 未给时，node.key 缺省随设备表同目录（身份随持久状态走，容器只挂载 devices 目录不再身份轮换）；`doctor` 新增 `identity` 检查（已有可信设备/同步计划而 key 在易失 cache 位 → warn + 修法指引）；同步「解析 miss/公告等待超时」错误文案点名「对端身份已轮换、须重新配对」；p2pc-web 启动即按同规则解析生效身份（presence/展示/同步/传输子进程同一身份） | ✅ v0.48.0 |
 | **投递到柜（PigeonBox 桥）** | p2pc-web 接收完成后经 Box 公开 API（`/share/file/` + X-API-Key）转存为快递柜分享换取 6 位取件码；配置文件柜地址+API Key 即用，Box 侧零改动（Wave A1，见 docs/PRODUCT.md） | ✅ v0.8.0 |
 
 **豁免四 R1 体验小包（2026-12-16 拍板）**：p2pc-web 二维码（口令/配对码/浏览器直下链接，前端本地生成）；p2pc-web LAN 轻接入（`--addr` 非回环 + 手机扫码一次性登录）；p2pc CLI `--exclude`/`--exclude-file`、`--stdin`/`--name`、`--rename`/`--overwrite`、`--stdout`（仅单文件）；详见 [docs/PRODUCT.md](./docs/PRODUCT.md)。以上均不改 wire。
@@ -239,7 +243,7 @@ make smoke                          # 冒烟:注册/公告/解析/信令/直传�
 | `PB_P2P_METRICS_STRICT` | `false` | true=未配置管理口令时 `/metrics` 直接 404（公共部署加固） |
 | `PB_P2P_LOG_LEVEL` | `info` | 日志级别 debug / info / warn / error（三端共用：p2pd `log.level`、p2pc/p2pc-web `--log-level` 缺省；非法值启动即拒） |
 | `PB_P2P_CODE` | — | p2pc 客户端(v0.6.2 起):`p2pc recv -` 从 env 读取口令,argv 不留码,防同机 ps 可见 |
-| `PB_P2P_DEVICES_FILE` | — | p2pc / p2pc-web 客户端(P1/R2):持久设备表路径（缺省随 `--key` 目录 `devices.json`；0600 原子写） |
+| `PB_P2P_DEVICES_FILE` | — | p2pc / p2pc-web 客户端(P1/R2):持久设备表路径（缺省随 `--key` 目录 `devices.json`；显式给出时 node.key 亦缺省同目录——#167 身份随状态走；0600 原子写） |
 | `PB_P2P_DIRECT_FAST_PUNCH_BUDGET` | `1.5s` | p2pc 直传:快打洞预算(直连尝试多久后回退中继) |
 | `PB_P2P_DIRECT_PUNCH_BUDGET` | `4s` | p2pc 直传:长打洞兜底预算(回退路径里「无中继可用」时的直连尝试时长) |
 | `PB_P2P_DIRECT_RELAY_PROBE_TIMEOUT` | `2s` | p2pc 直传:中继可达性探测超时(探测窗口多长算中继不可用) |

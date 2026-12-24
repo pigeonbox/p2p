@@ -185,7 +185,7 @@ func (c *Client) SyncWithPeer(peerID, folderID string, idx *FolderIndex, root st
 		defer dereg()
 		ch, err := joinChannel(c.log, c.opt.Registry, code, c.id, channelJoinWait)
 		if err != nil {
-			return nil, fmt.Errorf("可信同步信道: %w", err)
+			return nil, fmt.Errorf("可信同步信道: %w", wrapSyncIdentityHint(err))
 		}
 		defer ch.close()
 		if ch.peerID != peer {
@@ -211,7 +211,7 @@ func (c *Client) SyncWithPeer(peerID, folderID string, idx *FolderIndex, root st
 		}
 	}
 	if winner == nil {
-		return nil, fmt.Errorf("可信同步解析: 全部注册中心均未找到对端公告")
+		return nil, fmt.Errorf("可信同步解析: 全部注册中心均未找到对端公告（%s）", identityRotationHint)
 	}
 	dereg := c.setupNode(winner)
 	defer dereg()
@@ -238,6 +238,25 @@ func SyncPeerLockPath(devicesPath, peerNodeID string) string {
 		devicesPath = ResolveDeviceStorePath("")
 	}
 	return filepath.Join(filepath.Dir(devicesPath), "sync", "locks", strings.ToLower(peerNodeID)+".lock")
+}
+
+// identityRotationHint #167 可读失败信号：持续同步「解析持续 miss/公告侧等
+// 超时」的最常见根因是对端身份已轮换——rendezvous code 由链路密钥+双方
+// node_id 派生，任一侧 node.key 未持久化（容器重启/cache 语义、或多进程
+// --key 用法不一致）即分叉，双侧各挂在等待里且无可读错误。条件句式：对端
+// 只是尚未启动（最常见瞬态）时不误导。
+const identityRotationHint = "若对端曾重启（容器重建/换机）或两端 --key/--devices 用法不一致且未持久化 node.key，其节点身份已轮换、rendezvous 码已分叉：将两端 node.key 持久化（--devices 或 env PB_P2P_DEVICES_FILE 同目录即可）并统一全部命令的 --key/--devices 后重新配对"
+
+// wrapSyncIdentityHint 给等待类失败（公告侧等对端接入超时）追加身份轮换
+// 提示；其余错误（网络断/信道拒绝等）不污染。
+func wrapSyncIdentityHint(err error) error {
+	if err == nil {
+		return nil
+	}
+	if strings.Contains(strings.ToLower(err.Error()), "timeout") {
+		return fmt.Errorf("%w（%s）", err, identityRotationHint)
+	}
+	return err
 }
 
 // recordSyncAudit 写同步成功/失败审计事件（best-effort，失败仅告警）。

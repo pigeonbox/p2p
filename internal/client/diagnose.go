@@ -29,7 +29,7 @@ const (
 
 // Check 排障自检单项结果(doctor 的输出单元)。
 type Check struct {
-	Name   string `json:"name"`         // key|registry|reflector|relay|crossnet
+	Name   string `json:"name"`         // key|identity|devices|audit|sync|registry|reflector|relay|crossnet
 	Status string `json:"status"`       // ok|warn|fail
 	Detail string `json:"detail"`       // 人类可读结论(含排障指引)
 	MS     int64  `json:"ms,omitempty"` // 网络探测耗时(ms)
@@ -42,9 +42,9 @@ func Diagnose(opt Options, timeout time.Duration) []Check {
 	if timeout <= 0 {
 		timeout = 3 * time.Second
 	}
-	if opt.NodeKeyPath == "" {
-		opt.NodeKeyPath = DefaultNodeKeyPath()
-	}
+	// #167：与 client.New 同式推导生效 key/设备表路径（设备表显式时 key
+	// 随其同目录），保证「自检结论=此刻真实会用的路径」。
+	opt.NodeKeyPath = ResolveNodeKeyPath(opt.NodeKeyPath, opt.DevicesPath)
 	// CLI 旗标的逗号形态与 New 同式拆入 Registries(doctor 不走 New——
 	// 不创建密钥/不注册,但 --registries 的探测口径必须与传输一致)。
 	for _, r := range strings.Split(opt.RegistriesJoined, ",") {
@@ -58,6 +58,7 @@ func Diagnose(opt Options, timeout time.Duration) []Check {
 		devPath = ResolveDeviceStorePath(opt.NodeKeyPath)
 	}
 	checks = append(checks,
+		checkIdentityPersistence(opt.NodeKeyPath, devPath),
 		checkDevices(devPath),
 		checkAudit(devPath),
 		checkSyncIndexes(devPath),
@@ -243,6 +244,40 @@ func checkKey(path string) Check {
 	_ = os.Remove(tmp.Name())
 	return Check{Name: "key", Status: CheckOK, MS: ms(),
 		Detail: fmt.Sprintf("密钥 %s 尚未生成(首次使用自动创建),目录可写", path)}
+}
+
+// checkIdentityPersistence #167 身份生命周期自检：已存在会因身份轮换而失联的
+// 持久状态（可信设备/同步计划）而生效 node.key 仍位于易失的 cache 缺省位
+// → warn——容器/临时 HOME 重启即换身份，rendezvous code（身份绑定）分叉，
+// 持续同步静默失联。key 已显式指定或随设备表同目录（ResolveNodeKeyPath
+// 的联动缺省）→ 身份持久，ok。
+func checkIdentityPersistence(keyPath, devPath string) Check {
+	start := time.Now()
+	ms := func() int64 { return time.Since(start).Milliseconds() }
+	if keyPath != DefaultNodeKeyPath() {
+		return Check{Name: "identity", Status: CheckOK, MS: ms(),
+			Detail: fmt.Sprintf("节点密钥 %s 显式指定或与设备表同址（身份持久）", keyPath)}
+	}
+	trusted := 0
+	if st, err := OpenDeviceStore(devPath); err == nil {
+		for _, rec := range st.Snapshot() {
+			if rec.State == DeviceStateTrusted {
+				trusted++
+			}
+		}
+	}
+	plans := 0
+	if pst, err := OpenSyncPlanStore(devPath); err == nil {
+		plans = len(pst.List())
+	}
+	if trusted == 0 && plans == 0 {
+		return Check{Name: "identity", Status: CheckOK, MS: ms(),
+			Detail: fmt.Sprintf("节点密钥 %s 位于 cache 缺省位（直传场景可接受；尚未配置持续同步）", keyPath)}
+	}
+	return Check{Name: "identity", Status: CheckWarn, MS: ms(),
+		Detail: fmt.Sprintf(
+			"节点密钥 %s 位于易失的 cache 缺省位，但已有持久同步状态（可信设备 %d、同步计划 %d）——容器/临时 HOME 下重启即身份轮换，rendezvous 分叉致持续同步静默失联。改用 --devices（或 env PB_P2P_DEVICES_FILE）指向持久目录（node.key 将随其同目录），全部命令统一同一 --key/--devices，身份轮换过的两端需重新配对",
+			keyPath, trusted, plans)}
 }
 
 // checkReflector 单发反射查询——地址推导与生产 reflectOwn 一致(展开后
