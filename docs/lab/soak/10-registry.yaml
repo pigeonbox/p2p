@@ -21,7 +21,7 @@ spec:
     spec:
       containers:
         - name: p2pd
-          image: ghcr.io/pigeonbox/p2p:0.46.0
+          image: ghcr.io/pigeonbox/p2p:0.47.1
           imagePullPolicy: IfNotPresent
           ports:
             - name: http-ws

@@ -55,7 +55,7 @@ spec:
         fsGroup: 1000
       initContainers:
         - name: init-dirs
-          image: ghcr.io/pigeonbox/p2p:0.46.0
+          image: ghcr.io/pigeonbox/p2p:0.47.1
           imagePullPolicy: IfNotPresent
           command: ["sh", "-c", "mkdir -p /data/logs /data/root /data/inbox"]
           volumeMounts:
@@ -63,9 +63,9 @@ spec:
               mountPath: /data
       containers:
         - name: sync
-          image: ghcr.io/pigeonbox/p2p:0.46.0
+          image: ghcr.io/pigeonbox/p2p:0.47.1
           imagePullPolicy: IfNotPresent
-          command: ["sh", "-c", "until [ -f /data/plans-ready ]; do sleep 5; done; exec ./p2pc sync-plan run --json --registry http://p2pd.p2pc-soak.svc.cluster.local:12346"]
+          command: ["sh", "-c", "until [ -f /data/plans-ready ]; do sleep 5; done; exec ./p2pc sync-plan run --json --key /data/node.key --registry http://p2pd.p2pc-soak.svc.cluster.local:12346"]
           env:
             - name: PB_P2P_DEVICES_FILE
               value: /data/devices.json
@@ -80,7 +80,7 @@ spec:
               cpu: 100m
               memory: 96Mi
         - name: churn
-          image: ghcr.io/pigeonbox/p2p:0.46.0
+          image: ghcr.io/pigeonbox/p2p:0.47.1
           imagePullPolicy: IfNotPresent
           command: ["sh", "/scripts/churn.sh"]
           env:
@@ -99,7 +99,7 @@ spec:
               cpu: 50m
               memory: 64Mi
         - name: evidence
-          image: ghcr.io/pigeonbox/p2p:0.46.0
+          image: ghcr.io/pigeonbox/p2p:0.47.1
           imagePullPolicy: IfNotPresent
           command: ["sh", "/scripts/evidence.sh"]
           env:
@@ -151,7 +151,7 @@ spec:
         fsGroup: 1000
       initContainers:
         - name: init-dirs
-          image: ghcr.io/pigeonbox/p2p:0.46.0
+          image: ghcr.io/pigeonbox/p2p:0.47.1
           imagePullPolicy: IfNotPresent
           command: ["sh", "-c", "mkdir -p /data/logs /data/root /data/inbox"]
           volumeMounts:
@@ -159,9 +159,9 @@ spec:
               mountPath: /data
       containers:
         - name: sync
-          image: ghcr.io/pigeonbox/p2p:0.46.0
+          image: ghcr.io/pigeonbox/p2p:0.47.1
           imagePullPolicy: IfNotPresent
-          command: ["sh", "-c", "until [ -f /data/plans-ready ]; do sleep 5; done; exec ./p2pc sync-plan run --json --registry http://p2pd.p2pc-soak.svc.cluster.local:12346"]
+          command: ["sh", "-c", "until [ -f /data/plans-ready ]; do sleep 5; done; exec ./p2pc sync-plan run --json --key /data/node.key --registry http://p2pd.p2pc-soak.svc.cluster.local:12346"]
           env:
             - name: PB_P2P_DEVICES_FILE
               value: /data/devices.json
@@ -176,7 +176,7 @@ spec:
               cpu: 100m
               memory: 96Mi
         - name: churn
-          image: ghcr.io/pigeonbox/p2p:0.46.0
+          image: ghcr.io/pigeonbox/p2p:0.47.1
           imagePullPolicy: IfNotPresent
           command: ["sh", "/scripts/churn.sh"]
           volumeMounts:
@@ -192,7 +192,7 @@ spec:
               cpu: 50m
               memory: 64Mi
         - name: evidence
-          image: ghcr.io/pigeonbox/p2p:0.46.0
+          image: ghcr.io/pigeonbox/p2p:0.47.1
           imagePullPolicy: IfNotPresent
           command: ["sh", "/scripts/evidence.sh"]
           env:
