@@ -136,3 +136,20 @@ soak 窗口）由 owner 结合随包时间表拍板（见 `docs/V6-FLEET-ROLLOUT
   soak 侧已缓解（`--key` 上 PVC + 全命令统一，见 `docs/lab/soak/README.md` 红线注释）；产品侧修法
   （状态同址缺省/doctor 自检/可读失败文案）见 #167，未改变已发布版本的信任边界。
 - 内部评审覆盖延展至 **v0.47.1**；soak 窗口自 v0.47.1 发布重算（**2027-01-07 后**，`docs/lab/soak/` 判读）。
+
+## 10. v0.48.0（#167 身份生命周期对齐）安全复核（2026-12-25）
+
+- **改动**：`ResolveNodeKeyPath` 缺省联动——显式 `--key` 仍最高优先；key 未给而设备表显式
+  （`--devices`/env `PB_P2P_DEVICES_FILE`）时 node.key 缺省落设备表同目录（身份随持久状态走，
+  修 §9 #167 的静默失联根因）；两者都未给 = cache 缺省，直传场景行为不变。
+- **安全面复核**：不改 wire/密码学/信任边界——rendezvous code 派生、PAKE、链路密钥、设备表
+  fail-closed、审计哈希链全部不变；key 文件权限仍 0600（`loadOrCreateNodeKey` 同路径落盘）；
+  身份随设备表同目录不扩大暴露面（同目录本就存放更敏感的链路密钥材料）。多进程/容器场景身份
+  一致性**增强**（配对与长驻 runner 同一身份），降低「重配对」社会工程面。
+- **行为提示**：v0.47− 的「显式 `--devices` 持久 + key 在 cache」形态升级后首次运行身份会轮换
+  （一次性迁移成本），受影响的是持续同步（须重新 `--trust` 配对一次）；直传（口令制）无感。
+  已在 COMPAT-MATRIX/TROUBLESHOOTING/README 标注。
+- **新增面**：doctor `identity` 检查为只读 warn（不阻断、不落盘、无网络）；同步解析 miss/公告
+  等待超时错误文案新增身份轮换指引（不含密钥/口令材料）。回归测试
+  `internal/client/identity_lifecycle_test.go`（解析联动/落盘/守护/doctor/端到端轮换 miss 文案）。
+- 内部评审覆盖延展至 **v0.48.0**。

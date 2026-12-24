@@ -56,9 +56,8 @@ func NewDaemon(opt Options, dop DaemonOptions) (*Daemon, error) {
 	if opt.Registry == "" {
 		return nil, fmt.Errorf("registry 地址必填")
 	}
-	if opt.NodeKeyPath == "" {
-		opt.NodeKeyPath = DefaultNodeKeyPath()
-	}
+	// #167：与 client.New 同式——设备表显式时 key 随其同目录，身份随状态走。
+	opt.NodeKeyPath = ResolveNodeKeyPath(opt.NodeKeyPath, opt.DevicesPath)
 	if opt.DevicesPath == "" {
 		opt.DevicesPath = ResolveDeviceStorePath(opt.NodeKeyPath)
 	}

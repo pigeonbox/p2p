@@ -141,6 +141,9 @@ p2pc devices audit --verify --json             # 追加 "verify":{ok,checked,leg
 
 - 信任来源只能是成功会话后的 `--trust`（PAKE 会话密钥 HKDF 派生长期链路密钥）；不存在静默自动信任；
 - 设备表/审计缺省与 `node.key` 同目录（`PB_P2P_DEVICES_FILE` 可改）；损坏 fail-closed；
+  v0.48+ 反向联动：显式 `--devices`/`PB_P2P_DEVICES_FILE` 而 `--key` 未给时 node.key 缺省随设备表
+  同目录（身份随持久状态走，容器只挂载 devices 目录即身份持久；显式 `--key` 仍最高优先）；
+  持续同步两端须统一同一 `--key`/`--devices`，身份轮换过须重新 `--trust` 配对；
 - 审计日志 `audit.log` 为 append-only **哈希链**（`oekit/pkg/auditchain`：canonical 字段序
   `time|event|node_id|detail|prev_hash`、sha256 链、创世锚；时间归一 UTC+微秒）；
   `--verify` 从首个哈希行起校验前后链接与逐行哈希，链开始后的未入链/损坏/删行/篡改即破损；

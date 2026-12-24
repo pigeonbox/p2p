@@ -117,9 +117,8 @@ func SendInvite(opt Options, code, toNode, fromName, note string) error {
 		}
 	}
 	toNode = strings.ToLower(toNode)
-	if opt.NodeKeyPath == "" {
-		opt.NodeKeyPath = DefaultNodeKeyPath()
-	}
+	// #167：与 client.New 同式——设备表显式时 key 随其同目录。
+	opt.NodeKeyPath = ResolveNodeKeyPath(opt.NodeKeyPath, opt.DevicesPath)
 	id, err := newNodeIdentity(opt.NodeKeyPath)
 	if err != nil {
 		return err
@@ -193,9 +192,8 @@ func RunMailbox(opt MailboxOptions, emit InviteSink) error {
 	if opt.Registry == "" {
 		return fmt.Errorf("registry 地址必填")
 	}
-	if opt.NodeKeyPath == "" {
-		opt.NodeKeyPath = DefaultNodeKeyPath()
-	}
+	// #167：与 client.New 同式——设备表显式时 key 随其同目录。
+	opt.NodeKeyPath = ResolveNodeKeyPath(opt.NodeKeyPath, opt.DevicesPath)
 	if opt.Interval <= 0 {
 		opt.Interval = mailboxInterval
 	}

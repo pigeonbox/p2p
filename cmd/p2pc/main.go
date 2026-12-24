@@ -197,8 +197,11 @@ func commonFlags(fs *flagSet) *client.Options {
 	fs.StringVar(&opt.Registry, "registry", opt.Registry, "p2pd 基址(裸域名触发 DNS SRV 发现)")
 	fs.StringVar(&opt.RegistriesJoined, "registries", "", "额外注册中心(逗号分隔,多源 failover;亦可用 PB_P2P_REGISTRIES)")
 	fs.StringVar(&opt.RelayAddr, "relay", "", "中继地址(缺省经注册中心 /health 的 relay_pool 自动发现)")
-	fs.StringVar(&opt.NodeKeyPath, "key", client.DefaultNodeKeyPath(), "节点身份密钥路径")
-	fs.StringVar(&opt.DevicesPath, "devices", "", "设备表路径(缺省随 --key 目录 devices.json;env PB_P2P_DEVICES_FILE)")
+	// #167：--key 缺省空串，生效路径由 client.New 按「显式 --key > 随显式
+	// --devices/env PB_P2P_DEVICES_FILE 同目录 > cache 缺省」联动推导——
+	// 身份随持久状态走，容器只挂载 devices 目录不再身份轮换。
+	fs.StringVar(&opt.NodeKeyPath, "key", "", "节点身份密钥路径(缺省:显式 --devices/env PB_P2P_DEVICES_FILE 时随其同目录,否则用户缓存目录)")
+	fs.StringVar(&opt.DevicesPath, "devices", "", "设备表路径(显式时 node.key 亦缺省同目录;否则随 --key 目录/env PB_P2P_DEVICES_FILE)")
 	fs.BoolVar(&opt.DisablePunch, "no-punch", false, "跳过打洞直接走中继")
 	fs.BoolVar(&opt.NoRelay, "no-relay", false, "仅直连:跳过中继兜底,打洞失败即报错")
 	fs.BoolVar(&opt.Quiet, "quiet", false, "静默模式")

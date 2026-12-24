@@ -61,6 +61,7 @@ p2pc doctor --registry http://r:12346 --json   # 机读(退出码 1=有阻断项
 | 传输卡住不动（双方都没报错） | 两端 debug，看双方走的承载路径 | 控制面等待（manifest / meta / fileAck / final）**现在有 180s 上限**，超时即报 `manifest 接收: … i/o timeout` 这类明确错误，不会再无限期挂着。仍挂 ⇒ 读「传输挂死：承载路径不一致」一节 |
 | 配置不生效 | p2pd 启动日志 | 未识别键 → `未识别的配置键(将忽略,检查拼写): …`；`log.level` 非法**启动即拒**；启动 JSON 行 `log_level=…` 确认生效值。配置四方对账测试（setDefaults↔knownKeys↔结构体↔Load 实读）守「死配置」回归 |
 | 同步漏文件 / 被排除 | 查看同步根目录 `.p2pignore` | 规则语法：无 `/` 按 basename 任意深度、含 `/` 或前导 `/` 按根相对路径、尾随 `/` 仅目录、`#` 注释；`.p2pignore` 自身不同步；被新忽略的既有文件会墓碑化（两端删除传播） |
+| 持续同步静默失联（`sync_error`「全部注册中心均未找到对端公告」/ 公告侧等到超时，口令/网络都对，配对明明成功过） | 两端 `p2pc doctor` 看 `identity` | rendezvous code 绑定双方 node_id——任一端 node.key 未持久化（容器重启后 cache 层丢失；或配对进程与长驻 runner `--key` 用法不一致，**不带 `--key` 的每次调用都铸造新身份**）即分叉，双侧各挂在等待里。v0.48+ 错误文案自带「身份已轮换」提示；修法：两端持久化 node.key（显式 `--devices`/`PB_P2P_DEVICES_FILE` 时 key 缺省同目录，v0.48+）、全部命令统一同一 `--key`/`--devices`，身份已轮换的两端重新 `--trust` 配对 |
 | 同步流量未压缩 | 两端 `p2pc version --json` 与 `done` 字段 | 双方均须支持 `block_compress` 协商（v0.41+）；旧端自动原始帧回退不报错；`wire_bytes_received/wire_bytes_served` < `bytes_*` 即压缩生效（小文件/不可压缩数据不压缩） |
 | Windows 接收报「Windows 兼容」/文件名非法 | 源文件/同步条目名 | Windows 目标拒绝 `:`（NTFS ADS）、`<>"|?*`、结尾点/空格、保留设备名（CON/PRN/AUX/NUL/COM1-9/LPT1-9/CONIN$/CONOUT$ 含带扩展名）；改名后重传 |
 | p2pc-web 直下预览不显示/被下载 | 浏览器地址 `?inline=1` / `?thumb=1` | 仅白名单媒体（图片/音视频/PDF）可内联预览，HTML/SVG/XML/JS 永远强制附件下载；`?thumb=1&w=` 仅 jpeg/png/gif 服务端缩略，其它图片回退原图；检查 CSP/安全头是否被反代改写 |
@@ -188,5 +189,6 @@ deadline 会误杀正常传输。
 | `p2pd` `log.level` | 服务端日志级别（同上；非法启动拒） | `info` |
 | `PB_P2P_REGISTRIES` | 额外注册中心（逗号分隔，多源 failover） | — |
 | `PB_P2P_CODE` | `recv -` 读口令（argv 不留码） | — |
+| `PB_P2P_DEVICES_FILE` | 持久设备表路径；显式时 node.key 亦缺省同目录（身份随状态走） | 随 `--key` 目录 `devices.json` |
 
 相关：快速用法见 [README](../README.md)；自建节点运营见 [PUBLIC-NODES.md](./PUBLIC-NODES.md)。
