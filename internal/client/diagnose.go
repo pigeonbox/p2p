@@ -167,6 +167,11 @@ func checkAudit(devPath string) Check {
 			Detail: fmt.Sprintf("审计日志校验失败（%s）: %v", auditPath, err)}
 	}
 	if !vr.OK {
+		if vr.Status == AuditStatusTornTail {
+			// 尾部撕裂（#170）：未提交残段，AppendAudit 续链前自动移存截断——可自愈，降级 warn。
+			return Check{Name: "audit", Status: CheckWarn, MS: ms(),
+				Detail: fmt.Sprintf("审计日志尾部撕裂（%s）: %s（断点 %s）；下次审计写入将自动修复", auditPath, vr.Reason, vr.FirstBrokenID)}
+		}
 		return Check{Name: "audit", Status: CheckFail, MS: ms(),
 			Detail: fmt.Sprintf("审计哈希链破损（%s）: %s（断点 %s）", auditPath, vr.Reason, vr.FirstBrokenID)}
 	}

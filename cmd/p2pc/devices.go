@@ -219,6 +219,9 @@ func devicesCmd(args []string) {
 		if verifyRes != nil {
 			if verifyRes.OK {
 				fmt.Printf("✓ 审计链完整（已核 %d 条，旧无哈希前缀 %d 条）\n", verifyRes.Checked, verifyRes.Legacy)
+			} else if verifyRes.Status == client.AuditStatusTornTail {
+				// 尾部撕裂（#170）：未提交残段，AppendAudit 续链前自动移存截断——warn 不判红。
+				fmt.Printf("⚠ 审计日志尾部撕裂（可自愈）: %s（断点 %s）\n", verifyRes.Reason, verifyRes.FirstBrokenID)
 			} else {
 				fmt.Printf("✗ 审计链破损: %s（断点 %s）\n", verifyRes.Reason, verifyRes.FirstBrokenID)
 				os.Exit(1)

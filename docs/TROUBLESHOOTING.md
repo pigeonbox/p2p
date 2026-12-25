@@ -68,7 +68,20 @@ p2pc doctor --registry http://r:12346 --json   # 机读(退出码 1=有阻断项
 | p2pc-web 收件链接打开 404/上传被拒 | 链接是否已用/过期（15 分钟一次性）与 `--out` 权限 | 成功投递后链接立即失效；失败（空文件/超限/超文件数）会归还链接可重试，过期需回主机页重新生成；上传页 POST 需带 `X-P2PC-Inbox` 头（页面自动带）且拒绝跨站请求 |
 | p2pc-web 上传/分享/收件报「磁盘剩余空间不足」(HTTP 507) | 接收目录所在卷剩余空间 | 上传前按 Content-Length 预留 64MiB；清理 `--out` 所在卷或换目录；收件链接失败不消耗可重试；未知 Content-Length 不阻断 |
 | p2pc-web 上传大文件失败/占满 `/tmp` | `--out` 目录权限与剩余空间 | v0.44+ 暂存落在 `out/.p2pcweb-tmp`（同盘）；旧行为写系统临时目录。确认 `--out` 所在卷可写且空间充足；陈旧暂存启动自动清理 24h 前项 |
+| `devices audit --verify` 判 torn_tail / doctor `audit` 项 warn（审计事件曾停止落盘） | 见下方「audit verify fail 处置表」 | 尾部撕裂（存储层尾部数据页丢失，NUL/半行残段）可自愈；broken_chain 必须人工介入 |
 
+
+## audit verify fail 处置表（#170）
+
+`p2pc devices audit --verify --json` 的 `status` 字段分三级处置：
+
+| status | 含义 | 处置 |
+|---|---|---|
+| `ok` | 哈希链完整 | 无需动作 |
+| `torn_tail` | **尾部撕裂**：最后一条完整行之后有无结尾换行的未提交残段（实测形态：存储层「大小已延展、数据页未落」，残段多为 NUL；rpi+local-path 等延迟分配存储可复现）。残段从未提交哈希，不在链内 | **v0.48.1+ 自动自愈**：下次 `AppendAudit` 续链前把撕裂字节原样移存 `audit.log.torn-<UTC时间戳>`（0600 留证）并截断到最后一完整行，Warn 一条后正常续链。旧版本可手工照做（soak 实操：备份原文件 → `truncate -s <最后完整行末>` → `--verify` 应 `ok`）。doctor `audit` 项对该状态降级为 warn（可自愈），`devices audit --verify` 人读输出为 `⚠`（不判红） |
+| `broken_chain` | **链中破坏**：完整行之间 JSON 非法/未入链行/哈希断链（篡改或删行） | **绝不自愈**（防掩盖篡改）：备份原文件后人工核查（对比 `.torn-*`/备份、核对事件时间线）；确认非篡改后按旧版本手工口径截断到断点前，或整档废弃重建（新链从创世锚起）。`devices audit --verify` 人读输出 `✗` 并 exit 1 |
+
+判定口径：JSONL 纪律是单次 `write(line+'\n')`——文件不以 `'\n'` 结尾 ⇒ 末段未提交（torn_tail）；完整行之间的任何破损都是 broken_chain。撕裂即使碰巧是「完整 JSON 缺尾换行」也按未提交处理（与 AppendAudit 自愈口径一致）。
 
 ## 传输挂死：承载路径不一致
 
