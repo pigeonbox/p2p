@@ -1,6 +1,7 @@
 package client
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -206,5 +207,129 @@ func TestVerifyAuditLegacyPrefix(t *testing.T) {
 	_ = f.Close()
 	if vr, err := VerifyAuditFile(path); err != nil || vr.OK || !strings.Contains(vr.Reason, "未入链") {
 		t.Fatalf("链后未入链行应检出: vr=%+v err=%v", vr, err)
+	}
+}
+
+// TestAppendAuditSelfHealsTornTailNUL #170：存储层尾部撕裂（soak 实测形态：
+// 末条完整行后延展 ~461B NUL、无结尾换行）——AppendAudit 续链前自动移存截断，
+// 撕裂字节留证 audit.log.torn-*，链正常续上且 verify 恢复全绿。
+func TestAppendAuditSelfHealsTornTailNUL(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "audit.log")
+	base := []AuditEvent{
+		{Time: time.Date(2026, 12, 24, 19, 0, 1, 0, time.UTC), Event: "device_trusted", NodeID: testNodeID("torn"), Detail: "a"},
+		{Time: time.Date(2026, 12, 24, 19, 0, 2, 0, time.UTC), Event: "sync_completed", NodeID: testNodeID("torn"), Detail: "b"},
+	}
+	for _, ev := range base {
+		if err := AppendAudit(path, ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Write(bytes.Repeat([]byte{0}, 461)); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+
+	// verify 先分级 torn_tail（不误报篡改）
+	vr, err := VerifyAuditFile(path)
+	if err != nil || vr.OK || vr.Status != AuditStatusTornTail || vr.Checked != 2 || vr.FirstBrokenID != "line:3" {
+		t.Fatalf("撕裂应判 torn_tail: vr=%+v err=%v", vr, err)
+	}
+	if !strings.Contains(vr.Reason, "尾部撕裂") {
+		t.Fatalf("torn_tail reason 应点名撕裂: %q", vr.Reason)
+	}
+
+	// AppendAudit 自愈续链
+	if err := AppendAudit(path, AuditEvent{Time: time.Date(2026, 12, 24, 19, 0, 3, 0, time.UTC), Event: "sync_failed", NodeID: testNodeID("torn"), Detail: "c"}); err != nil {
+		t.Fatalf("撕裂后追加应自愈续链: %v", err)
+	}
+	torns, _ := filepath.Glob(path + ".torn-*")
+	if len(torns) != 1 {
+		t.Fatalf("撕裂字节应移存 torn-*: %v", torns)
+	}
+	tb, err := os.ReadFile(torns[0])
+	if err != nil || len(tb) != 461 {
+		t.Fatalf("移存撕裂字节不符: n=%d err=%v", len(tb), err)
+	}
+	evs := ReadAuditTail(path, 10)
+	if len(evs) != 3 || evs[2].Event != "sync_failed" {
+		t.Fatalf("自愈后续链异常: %+v", evs)
+	}
+	if vr, err := VerifyAuditFile(path); err != nil || !vr.OK || vr.Status != AuditStatusOK || vr.Checked != 3 {
+		t.Fatalf("自愈后 verify 应全绿: vr=%+v err=%v", vr, err)
+	}
+}
+
+// TestAppendAuditSelfHealsPartialJSONTornTail：撕裂形态为半行 JSON（无结尾换行）。
+func TestAppendAuditSelfHealsPartialJSONTornTail(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "audit.log")
+	if err := AppendAudit(path, AuditEvent{Time: time.Date(2026, 12, 24, 19, 0, 1, 0, time.UTC), Event: "device_trusted", NodeID: testNodeID("torn"), Detail: "a"}); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString(`{"time":"2026-12-24T19:01:00Z","event":"sync_fa`)
+	_ = f.Close()
+
+	if vr, err := VerifyAuditFile(path); err != nil || vr.Status != AuditStatusTornTail {
+		t.Fatalf("半行 JSON 应判 torn_tail: vr=%+v err=%v", vr, err)
+	}
+	if err := AppendAudit(path, AuditEvent{Time: time.Date(2026, 12, 24, 19, 0, 2, 0, time.UTC), Event: "sync_failed", NodeID: testNodeID("torn"), Detail: "b"}); err != nil {
+		t.Fatalf("半行撕裂后追加应自愈: %v", err)
+	}
+	if vr, err := VerifyAuditFile(path); err != nil || !vr.OK || vr.Checked != 2 {
+		t.Fatalf("自愈后 verify 应全绿: vr=%+v err=%v", vr, err)
+	}
+}
+
+// TestAppendAuditRefusesTornOnlyFile：整文件无任何完整行（未知形态）保守 fail-closed。
+func TestAppendAuditRefusesTornOnlyFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "audit.log")
+	if err := os.WriteFile(path, bytes.Repeat([]byte{0}, 100), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := AppendAudit(path, AuditEvent{Event: "device_trusted"}); err == nil ||
+		!strings.Contains(err.Error(), "拒绝自动修复") {
+		t.Fatalf("全文件无完整行应 fail-closed: %v", err)
+	}
+}
+
+// TestVerifyAuditGradesBrokenChainMiddle：完整行之间的 JSON 非法判 broken_chain
+// （疑似篡改，绝不自愈），即使文件另有尾部撕裂——撕裂分级不得掩盖链破坏。
+func TestVerifyAuditGradesBrokenChainMiddle(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "audit.log")
+	for i := 1; i <= 3; i++ {
+		if err := AppendAudit(path, AuditEvent{Time: time.Date(2026, 12, 24, 19, 0, i, 0, time.UTC), Event: "device_trusted", NodeID: testNodeID("torn"), Detail: "x"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.SplitN(strings.TrimSpace(string(raw)), "\n", 3)
+	corrupted := lines[0] + "\n" + "{garbage\n" + lines[2] + "\n" + strings.Repeat("\x00", 50)
+	if err := os.WriteFile(path, []byte(corrupted), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	vr, err := VerifyAuditFile(path)
+	if err != nil || vr.OK || vr.Status != AuditStatusBrokenChain || vr.FirstBrokenID != "line:2" {
+		t.Fatalf("完整行间破坏应判 broken_chain: vr=%+v err=%v", vr, err)
+	}
+	// AppendAudit 对尾部撕裂自愈，但绝不触碰完整行间的破坏：续链后 verify 仍 broken_chain
+	if err := AppendAudit(path, AuditEvent{Time: time.Date(2026, 12, 24, 19, 0, 9, 0, time.UTC), Event: "sync_failed", NodeID: testNodeID("torn"), Detail: "y"}); err != nil {
+		t.Fatalf("尾部撕裂自愈后应可续链: %v", err)
+	}
+	if vr, err := VerifyAuditFile(path); err != nil || vr.OK || vr.Status != AuditStatusBrokenChain {
+		t.Fatalf("链中破坏不得被自愈掩盖: vr=%+v err=%v", vr, err)
 	}
 }
