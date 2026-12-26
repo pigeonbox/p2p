@@ -210,7 +210,7 @@ func syncFolderCmd(args []string) {
 				"blocks_requested": stats.BlocksRequested, "blocks_received": stats.BlocksReceived,
 				"bytes_received": stats.BytesReceived, "wire_bytes_received": stats.WireBytesReceived,
 				"blocks_served": stats.BlocksServed, "bytes_served": stats.BytesServed, "wire_bytes_served": stats.WireBytesServed,
-				"conflicts": stats.Conflicts,
+				"conflicts": stats.Conflicts, "streams": stats.Streams,
 			})
 			return nil
 		}
@@ -257,6 +257,9 @@ func formatSyncHumanStats(stats client.SyncFolderTransferStats) string {
 	}
 	if saved > 0 {
 		line += fmt.Sprintf(" · 块压缩节省: %d 字节", saved)
+	}
+	if stats.Streams > 1 {
+		line += fmt.Sprintf(" · 并行段流: %d", stats.Streams)
 	}
 	return line
 }

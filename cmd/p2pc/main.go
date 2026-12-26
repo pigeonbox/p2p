@@ -203,6 +203,7 @@ func commonFlags(fs *flagSet) *client.Options {
 	fs.StringVar(&opt.NodeKeyPath, "key", "", "节点身份密钥路径(缺省:显式 --devices/env PB_P2P_DEVICES_FILE 时随其同目录,否则用户缓存目录)")
 	fs.StringVar(&opt.DevicesPath, "devices", "", "设备表路径(显式时 node.key 亦缺省同目录;否则随 --key 目录/env PB_P2P_DEVICES_FILE)")
 	fs.BoolVar(&opt.DisablePunch, "no-punch", false, "跳过打洞直接走中继")
+	fs.BoolVar(&opt.DisableSyncStreams, "no-sync-streams", envNoSyncStreams(), "禁用同步块并行段流（恒单流顺序；env PB_P2P_NO_SYNC_STREAMS）")
 	fs.BoolVar(&opt.NoRelay, "no-relay", false, "仅直连:跳过中继兜底,打洞失败即报错")
 	fs.BoolVar(&opt.Quiet, "quiet", false, "静默模式")
 	// 缺省读 PB_P2P_LOG_LEVEL(与 p2pd 的 log.level 同 env,一个变量管两端);
@@ -1130,4 +1131,10 @@ func finishRecvOut(files []string, err error, toStdout bool) {
 	if cerr != nil {
 		fail(fmt.Errorf("写标准输出: %w", cerr))
 	}
+}
+
+// envNoSyncStreams 读 PB_P2P_NO_SYNC_STREAMS（strconv.ParseBool 宽松解析，非法按 false）。
+func envNoSyncStreams() bool {
+	v, _ := strconv.ParseBool(strings.TrimSpace(os.Getenv("PB_P2P_NO_SYNC_STREAMS")))
+	return v
 }
