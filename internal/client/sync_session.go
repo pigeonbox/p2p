@@ -339,6 +339,10 @@ func (c *Client) runSyncOnChannel(ch *channel, session []byte, isSender bool, re
 		Client:     "p2pc-sync/1",
 		Folders:    map[string]*FolderIndex{fid: idx},
 		CheckPeer:  checkPeer,
+		SegOpen:    x.syncOpenSeg,
+		SegAccept:  x.syncAcceptSeg,
+
+		DisableSyncStreams: c.opt.DisableSyncStreams,
 	}, map[string]string{fid: root})
 	if err != nil {
 		return res, fmt.Errorf("可信同步会话: %w", err)

@@ -31,6 +31,7 @@ package client
 //   - 双方对合并结果 index_id/seq 双向确认；同版本不同内容显式失败不静默择一。
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -56,6 +57,10 @@ type SyncHello struct {
 	// BlockCompress 可选：本端支持 zstd 压缩块帧（MsgSyncResponse.Compressed）。
 	// 旧端忽略/不发送该字段时块帧保持原始明文（sv2 内向后兼容增量）。
 	BlockCompress bool `json:"block_compress,omitempty"`
+	// BlockStreams 可选：本端可并行的同步块段流数上限（v0.49，直连 QUIC 多流）。
+	// 协商取双方较小值，>1 且具备段流能力才启用并行拉块；旧端忽略/不发送该
+	// 字段时自然回退单流顺序（sv2 内向后兼容增量，wire 帧格式不变）。
+	BlockStreams int `json:"block_streams,omitempty"`
 }
 
 // SyncConfig 合并结果确认/索引状态（MsgSyncConfig 21）。
@@ -110,6 +115,14 @@ type SyncSessionOptions struct {
 	// OnMergePlan 可选：合并结果确定后、应用合并索引之前回调（RunSyncFileSession
 	// 用它在块交换前物化本地冲突副本/删除；nil=仅更新索引）。
 	OnMergePlan func(folderID string, plan *SyncFolderConflictPlan) error
+	// SegOpen/SegAccept 同步块并行段流工厂（v0.49，直连 QUIC 多流）。nil=不支持
+	// 多流（中继/测试/禁用开关），hello 不宣告 block_streams，块交换走单流顺序。
+	// 运行期任一 open/accept 失败自动回退单流顺序，不失败不降级。
+	SegOpen   func(ctx context.Context, seg int) (*wire.Conn, error)
+	SegAccept func(ctx context.Context, seg int) (*wire.Conn, error)
+	// DisableSyncStreams 显式禁用并行段流（运维开关；fleet 排障用）。true 时
+	// hello 不宣告 block_streams，始终单流顺序（等价旧端行为）。
+	DisableSyncStreams bool
 }
 
 // SyncFolderStats 单文件夹本轮同步统计。
@@ -134,6 +147,8 @@ type SyncSessionResult struct {
 	ConflictPlans map[string]*SyncFolderConflictPlan
 	// PeerBlockCompress 对端 hello 声明支持 zstd 压缩块帧（双方都声明才启用）。
 	PeerBlockCompress bool
+	// PeerBlockStreams 对端 hello 宣告的并行段流上限（协商=min(双方, 上限)，≤1 单流）。
+	PeerBlockStreams int
 }
 
 type syncSession struct {
@@ -336,6 +351,10 @@ func (s *syncSession) handshake() ([]string, error) {
 		SV: SyncSubprotocolVersion, NodeID: s.selfID, Folders: selfFolders,
 		Client: s.opt.Client, FolderDigests: digests, BlockCompress: true,
 	}
+	// v0.49 并行段流宣告：具备段流工厂且未显式禁用才宣告上限（旧端/中继不宣告）。
+	if s.opt.SegOpen != nil && s.opt.SegAccept != nil && !s.opt.DisableSyncStreams {
+		hello.BlockStreams = syncMaxBlockStreams
+	}
 	var body []byte
 	var err error
 	if s.initiator {
@@ -363,6 +382,7 @@ func (s *syncSession) handshake() ([]string, error) {
 		return nil, s.fail("", "peer_mismatch", "hello node_id 与预期可信设备不符")
 	}
 	s.res.PeerBlockCompress = peer.BlockCompress
+	s.res.PeerBlockStreams = peer.BlockStreams
 	out := make([]string, 0, len(peer.Folders))
 	seen := make(map[string]bool, len(peer.Folders))
 	for _, fid := range peer.Folders {

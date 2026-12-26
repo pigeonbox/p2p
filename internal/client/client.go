@@ -42,6 +42,9 @@ type Options struct {
 	// DisablePunch 禁用打洞：跳过首轮快打洞/兜底监听/后台升级，直接走中继
 	// （CLI --no-punch；与 NoRelay / RelayFallbackEnabled=false 冲突报错）。
 	DisablePunch bool
+	// DisableSyncStreams 禁用同步块并行段流（v0.49 运维开关；CLI --no-sync-streams /
+	// env PB_P2P_NO_SYNC_STREAMS）：hello 不宣告 block_streams，块交换恒单流顺序。
+	DisableSyncStreams bool
 	// DisableUpgrade 仅关闭「落中继后的后台直连升级」；打洞与兜底仍照常
 	// （测试用：防升级协程与测试注入竞态；CLI 不暴露）。
 	DisableUpgrade bool
