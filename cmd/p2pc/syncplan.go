@@ -400,7 +400,7 @@ func syncPlanCmd(args []string) {
 					"blocks_requested": stats.BlocksRequested, "blocks_received": stats.BlocksReceived,
 					"bytes_received": stats.BytesReceived, "wire_bytes_received": stats.WireBytesReceived,
 					"blocks_served": stats.BlocksServed, "bytes_served": stats.BytesServed, "wire_bytes_served": stats.WireBytesServed,
-					"conflicts": stats.Conflicts,
+					"conflicts": stats.Conflicts, "streams": stats.Streams,
 				})
 				return nil
 			}
