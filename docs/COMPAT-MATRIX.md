@@ -10,6 +10,7 @@
 | wire 传输协议 | **v6**（严格等值） | 文件/目录直传、文本/剪贴板（`MsgText` 12 / `MsgTextAck` 13）、同步控制/块帧（20–29） | v5/v4/v3 对端在版本协商层可读拒绝：`传输协议版本不兼容: 本端 v6,对端 v5——请升级较旧的一端`；更高版本同样拒绝（不降级、不冒充） |
 | 同步子协议 | **sv2**（独立 `sv` 字段） | `SyncHello` sv=2；完整快照交换 + 版本向量合并 + 冲突副本/墓碑物化 + 双向合并结果确认 | sv1 对端：`同步子协议 sv=1 不支持（本端 sv=2）`（`sv_unsupported`）；sv2 不保证与 sv1 互通 |
 | 同步无变化快速路径 | sv2 可选 `Hello.folder_digests`（v0.40+） | 双方摘要一致 → 跳过索引快照/合并（noop，0 索引帧）；P3 块修复照常执行 | v0.24–v0.39 端不发送/忽略该字段 → 自动回退完整合并交换（sv2 内兼容增量，不破坏旧端） |
+| 同步块并行段流 | sv2 可选 `Hello.block_streams`（v0.49+） | 协商 = min(双方宣告，0=未宣告/禁用 ⇒ 1)；仅直连 QUIC 生效（`sync-seg-<i>` 独立派生密钥），中继/旧端/`--no-sync-streams` 自动单流顺序；帧格式/相位哨兵（ctrl PullDone）不变 | v0.24–v0.48 端不发送/忽略该字段 → 自动单流顺序回退（sv2 内兼容增量，不破坏旧端） |
 | 同步块压缩 | sv2 可选 `Hello.block_compress`（v0.41+） | 双方均声明且压缩收益为正 → `MsgSyncResponse` 带 `compressed`/`wire_size`、负载为 zstd(原始块)；`size`/`sha256` 仍描述原始块；拉取端 16MiB 解压上限 + 长度/sha256 复验 | v0.24–v0.40 端不发送/忽略该字段 → 自动原始帧回退（sv2 内兼容增量，不破坏旧端）；未协商收到压缩帧可读拒绝 |
 | 同步消息类型 | wire v6 20–29 | `MsgSyncHello/Config/Index/IndexUpdate/NeedFull/Error`（20–25）+ `MsgSyncRequest/Response/Block/PullDone`（26–29） | 仅 v6 内有效；`MsgSyncIndexUpdate` 在 sv2 不再发送（类型保留解码） |
 | 注册中心 HTTP API | 当前版（v0.30+ 最新） | 节点注册**恒为扩展负载签名**（`node_id..ts|discoverable|public_url|box_pub`）；`/health` 必发 `relay_pool`；telemetry v2（`net`+`dur_ms`） | 旧八字段注册签名 → 401；`/health` 缺 `relay_pool` → 客户端明确报错（不再回退 `host:12347`）；telemetry v1 验签已删；`directory`/`mailbox` 的 `--json` 兼容旗标已删 |

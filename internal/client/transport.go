@@ -51,6 +51,11 @@ type xport struct {
 	// 按同序号派生即配对。
 	open   func(ctx context.Context, seg int) (*wire.Conn, error)
 	accept func(ctx context.Context, seg int) (*wire.Conn, error)
+	// syncOpenSeg/syncAcceptSeg 同步块并行段流工厂（v0.49，仅 QUIC 直传；中继为 nil）。
+	// 与 transfer data-seg 各自独立派生命名空间（sync-seg-<i>），两侧同序号配对。
+	// 同步相位里「拉方开、服务方收」且每相位对调，故两侧都具备开/收两种能力。
+	syncOpenSeg   func(ctx context.Context, seg int) (*wire.Conn, error)
+	syncAcceptSeg func(ctx context.Context, seg int) (*wire.Conn, error)
 	// direct 是否 QUIC 直传(多流可用)。
 	direct bool
 	// peerClosed 对端关闭连接的信号(QUIC 两侧都接)。
@@ -90,6 +95,10 @@ func (x *xport) finish(isSender bool) {
 
 // segKeyLabel 第 i 条数据流的派生标签。
 func segKeyLabel(i int) string { return "data-seg-" + strconv.Itoa(i) }
+
+// syncSegKeyLabel 同步块并行段流（v0.49）的派生标签——与 transfer 数据流独立
+// 命名空间，防未来同连接混用两种段流时密钥串线。
+func syncSegKeyLabel(i int) string { return "sync-seg-" + strconv.Itoa(i) }
 
 // relayToken 由会话密钥派生的中继信道凭据（无口令不可计算;窃取仅构成 DoS——
 // 传输层首帧 AEAD 认证,攻击者产不出合法帧）。
@@ -292,6 +301,23 @@ var establishQUICBudget = func(ctx context.Context, sock *net.UDPConn, session [
 			}
 			return wire.New(st, wire.DeriveKey(session, segKeyLabel(seg)), false)
 		}
+	}
+	// v0.49 同步块并行段流：QUIC 直传两侧都可开/收（同步相位里拉方开、服务方
+	// 收，发起方/响应方角色每相位对调）。段密钥独立命名空间；AEAD 方向标签
+	// opener=true/acceptor=false（请求先行的方向约定），与 ctrl 同机制防 nonce 重用。
+	x.syncOpenSeg = func(ctx context.Context, seg int) (*wire.Conn, error) {
+		st, err := qc.OpenStreamSync(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("quic 打开同步段流 seg%d: %w", seg, err)
+		}
+		return wire.New(st, wire.DeriveKey(session, syncSegKeyLabel(seg)), true)
+	}
+	x.syncAcceptSeg = func(ctx context.Context, seg int) (*wire.Conn, error) {
+		st, err := qc.AcceptStream(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("quic 接受同步段流 seg%d: %w", seg, err)
+		}
+		return wire.New(st, wire.DeriveKey(session, syncSegKeyLabel(seg)), false)
 	}
 	return x, nil
 }

@@ -302,3 +302,17 @@
 - **已知边界**：文本目前仅走普通口令会话（`--pair --text` 暂不支持，配对接收链路已具备
   `postGateRecv` 文本分流但发送侧未接配对铸码）；P5 文本子命令/网页文本展示后置。P2 sv2 版本向量合并
   已接入 P2/P3 与 CLI/daemon/p2pc-web 入口（含 `CheckPeer` 钩子）；直连多流块级并行/吞吐压测未做。
+
+## 11. 同步块并行段流（2026-12-26，v0.49.0）
+
+- **协商**：`Hello.block_streams`（sv2 内向后兼容增量，旧端忽略/不发送自然回退）宣告并行段流上限；
+  协商 = **min(双方)**，对端未宣告（0=旧端/禁用）⇒ 恒 1——任一侧不对称会相位互等挂死（测试实测）。
+  运维开关 `--no-sync-streams` / `PB_P2P_NO_SYNC_STREAMS`。
+- **承载**：仅直连 QUIC（`xport.syncOpenSeg/syncAcceptSeg`，独立派生命名空间 `sync-seg-<i>`，
+  opener=true/acceptor=false 与 ctrl 同机制防 nonce 重用）；**中继单管道自动回退单流顺序**。
+- **分区**：按**文件**分区（Size 降序稳定排序 round-robin）——每文件整文件归一条段流，杜绝跨流写同一
+  文件，`.sync-part` 续传状态仍单写者；拉方全流完成后才发 ctrl `PullDone`（**相位哨兵恒走 ctrl**——
+  并行路径漏发=服务侧永久挂等，测试实测）；服务侧每流一个 serve 协程，`PullDone` 后限时收尾，段流
+  统计各自累计最后合并；运行期任一段流打开失败 → 关闭已开段流整体回退单流顺序（幂等重拉）。
+- **压测**（loopback QUIC 直连，16×4MiB，`PB_P2P_SYNC_BENCH=1`）：单流 11.1 MB/s → 并行 13.9 MB/s
+  （**+25%**）；真网络收益更大（顺序路径每请求一个 RTT，回环无 RTT 可掩盖）。帧格式/密码学/sv2 不变。

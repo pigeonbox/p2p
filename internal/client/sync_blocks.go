@@ -15,6 +15,7 @@ package client
 //   - 每次拉/服前调用 CheckPeer（P1 撤销/信任 fresh 复查，防 TOCTOU）。
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -23,9 +24,14 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/klauspost/compress/zstd"
+	"github.com/oekit/concurrency/async"
 	"github.com/pigeonbox/p2p/internal/wire"
 )
 
@@ -145,6 +151,7 @@ type SyncFolderTransferStats struct {
 	BytesServed       int64
 	WireBytesReceived int64 // 块线上负载字节（压缩时 < BytesReceived；不含响应头）
 	WireBytesServed   int64 // 块线上负载字节（压缩时 < BytesServed）
+	Streams           int   // 块交换实际使用的段流数（1=单流顺序；>1=直连 QUIC 并行，v0.49）
 	Conflicts         int   // 合并阶段产生的并发冲突副本数（见 SyncFolderStats.Conflicts）
 }
 
@@ -397,6 +404,7 @@ func RunSyncFileSession(ctrl *wire.Conn, opt SyncSessionOptions, roots map[strin
 	}
 	initiator := selfID < peerID
 	compress := indexRes.PeerBlockCompress
+	pool := newSyncSegPool(indexRes.PeerBlockStreams, opt)
 	indexStats := make(map[string]SyncFolderStats, len(indexRes.Folders))
 	for _, fs := range indexRes.Folders {
 		indexStats[fs.FolderID] = fs
@@ -408,22 +416,22 @@ func RunSyncFileSession(ctrl *wire.Conn, opt SyncSessionOptions, roots map[strin
 			return res, fmt.Errorf("folder %s 索引缺失", fid)
 		}
 		root := normRoots[fid]
-		st := SyncFolderTransferStats{FolderID: fid, Conflicts: indexStats[fid].Conflicts}
+		st := SyncFolderTransferStats{FolderID: fid, Conflicts: indexStats[fid].Conflicts, Streams: pool.n}
 		if initiator {
-			if err := pullFolderBlocks(ctrl, fid, idx, root, opt.CheckPeer, &st, compress); err != nil {
+			if err := pullFolderBlocks(ctrl, fid, idx, root, opt.CheckPeer, &st, compress, pool); err != nil {
 				res.Folders = append(res.Folders, st)
 				return res, err
 			}
-			if err := serveFolderBlocks(ctrl, fid, idx, root, opt.CheckPeer, &st, compress); err != nil {
+			if err := serveFolderBlocks(ctrl, fid, idx, root, opt.CheckPeer, &st, compress, pool); err != nil {
 				res.Folders = append(res.Folders, st)
 				return res, err
 			}
 		} else {
-			if err := serveFolderBlocks(ctrl, fid, idx, root, opt.CheckPeer, &st, compress); err != nil {
+			if err := serveFolderBlocks(ctrl, fid, idx, root, opt.CheckPeer, &st, compress, pool); err != nil {
 				res.Folders = append(res.Folders, st)
 				return res, err
 			}
-			if err := pullFolderBlocks(ctrl, fid, idx, root, opt.CheckPeer, &st, compress); err != nil {
+			if err := pullFolderBlocks(ctrl, fid, idx, root, opt.CheckPeer, &st, compress, pool); err != nil {
 				res.Folders = append(res.Folders, st)
 				return res, err
 			}
@@ -433,11 +441,53 @@ func RunSyncFileSession(ctrl *wire.Conn, opt SyncSessionOptions, roots map[strin
 	return res, nil
 }
 
-func pullFolderBlocks(ctrl *wire.Conn, fid string, idx *FolderIndex, root string, checkPeer func() error, stats *SyncFolderTransferStats, compress bool) (retErr error) {
+// 同步块并行段流（v0.49）：协商取双方 hello 宣告的较小值；≤1 或缺段流工厂
+// 即单流顺序（中继/旧端/禁用开关/测试全走既有路径，wire 帧格式不变）。
+const (
+	syncMaxBlockStreams = 8
+	syncSegOpenBudget   = 10 * time.Second // 拉侧打开全部段流的预算
+	syncSegAcceptBudget = 30 * time.Second // 服务侧收段的预算（覆盖拉侧慢启动/回退）
+	syncSegDrainBudget  = 30 * time.Second // PullDone 后等待段流协程收尾
+)
+
+type syncSegPool struct {
+	n      int // 协商后的段流数（1=单流顺序）
+	open   func(ctx context.Context, seg int) (*wire.Conn, error)
+	accept func(ctx context.Context, seg int) (*wire.Conn, error)
+}
+
+func negotiatedSyncStreams(opt SyncSessionOptions, peerAdv int) int {
+	if opt.DisableSyncStreams || opt.SegOpen == nil || opt.SegAccept == nil {
+		return 1
+	}
+	// 协商=min(本端宣告, 对端宣告)；对端未宣告（0=旧端/对端禁用）⇒ 必须 1，
+	// 否则两侧不对称（一侧并行开流、另一侧永远不收）⇒ 相位互等挂死。
+	n := syncMaxBlockStreams
+	if peerAdv < n {
+		n = peerAdv
+	}
+	if n < 1 {
+		n = 1
+	}
+	return n
+}
+
+func newSyncSegPool(peerAdv int, opt SyncSessionOptions) *syncSegPool {
+	n := negotiatedSyncStreams(opt, peerAdv)
+	if n <= 1 {
+		return &syncSegPool{n: 1}
+	}
+	return &syncSegPool{n: n, open: opt.SegOpen, accept: opt.SegAccept}
+}
+
+func pullFolderBlocks(ctrl *wire.Conn, fid string, idx *FolderIndex, root string, checkPeer func() error, stats *SyncFolderTransferStats, compress bool, pool *syncSegPool) (retErr error) {
 	if err := syncCheckPeer(checkPeer, ctrl, fid); err != nil {
 		return err
 	}
+	// 本地预处理（无 wire）：空文件落盘/无块表条目跳过；其余进入「待拉文件」清单。
 	entries := idx.Snapshot()
+	type pullFile = SyncEntry
+	var files []pullFile
 	for _, e := range entries {
 		if e.Deleted {
 			continue
@@ -452,6 +502,18 @@ func pullFolderBlocks(ctrl *wire.Conn, fid string, idx *FolderIndex, root string
 		if len(e.Blocks) == 0 {
 			continue // 条目未带块表：本阶段不搬运（扫描器写入块表后可同步）
 		}
+		files = append(files, e)
+	}
+	if pool != nil && pool.n > 1 && len(files) > 1 {
+		if err := pullFolderBlocksParallel(ctrl, fid, root, checkPeer, stats, compress, pool, files); err == nil {
+			return sendSyncPullDone(ctrl, fid)
+		} else if !errors.Is(err, errSyncSegFallback) {
+			return err
+		}
+		// errSyncSegFallback：段流不可用（打开失败等），整体回退单流顺序重拉。
+		// 已被并行路径实际写过的文件在顺序路径里按块表校验自然跳过（幂等）。
+	}
+	for _, e := range files {
 		if err := pullOneFileBlocks(ctrl, fid, e, root, checkPeer, stats, compress); err != nil {
 			var le *syncLocalError
 			if errors.As(err, &le) {
@@ -460,11 +522,89 @@ func pullFolderBlocks(ctrl *wire.Conn, fid string, idx *FolderIndex, root string
 			return err
 		}
 	}
+	return sendSyncPullDone(ctrl, fid)
+}
+
+// sendSyncPullDone 相位哨兵：无论并行/顺序路径，PullDone 恒走 ctrl（服务侧相位
+// 结束唯一依据；漏发=服务侧永久挂等——测试实测过这个洞）。
+func sendSyncPullDone(ctrl *wire.Conn, fid string) error {
 	done, _ := json.Marshal(SyncPullDone{FolderID: fid, OK: true})
 	if err := ctrl.WriteMsg(wire.MsgSyncPullDone, done); err != nil {
 		return fmt.Errorf("同步拉取结束发送: %w", err)
 	}
 	return nil
+}
+
+// errSyncSegFallback 段流建立失败——回退单流顺序（幂等重拉）。
+var errSyncSegFallback = errors.New("sync seg fallback")
+
+// pullFolderBlocksParallel 按文件分区并行拉块（v0.49）：每文件整文件归一条段流
+// （杜绝跨流写同一文件；.sync-part 续传状态仍单写者），文件按 Size 降序、名字
+// 稳定排序后 round-robin 分配。任一段流打开失败 → 关闭已开段流并整体回退单流
+// 顺序（幂等，已写入文件按块表校验自然跳过）。全部段流结束后才发 ctrl PullDone
+// （相位边界不变；本函数只负责拉取，PullDone 由 pullFolderBlocks 发送）。
+func pullFolderBlocksParallel(ctrl *wire.Conn, fid, root string, checkPeer func() error, stats *SyncFolderTransferStats, compress bool, pool *syncSegPool, files []SyncEntry) error {
+	n := pool.n
+	if len(files) < n {
+		n = len(files)
+	}
+	ordered := append([]SyncEntry(nil), files...)
+	sort.SliceStable(ordered, func(i, j int) bool {
+		if ordered[i].Size != ordered[j].Size {
+			return ordered[i].Size > ordered[j].Size
+		}
+		return ordered[i].Name < ordered[j].Name
+	})
+	openCtx, openCancel := context.WithTimeout(context.Background(), syncSegOpenBudget)
+	conns := make([]*wire.Conn, 0, n)
+	for i := 0; i < n; i++ {
+		c, err := pool.open(openCtx, i)
+		if err != nil {
+			openCancel()
+			for _, oc := range conns {
+				_ = oc.Close() // EOF ⇒ 服务侧段协程自然收尾
+			}
+			return fmt.Errorf("%w: seg%d 打开失败: %v", errSyncSegFallback, i, err)
+		}
+		conns = append(conns, c)
+	}
+	openCancel()
+
+	var mu sync.Mutex
+	firstErr := error(nil)
+	var wg sync.WaitGroup
+	for i, c := range conns {
+		wg.Add(1)
+		async.GoSafeLabeled("sync-pull-seg"+strconv.Itoa(i), func() {
+			defer wg.Done()
+			st := SyncFolderTransferStats{FolderID: stats.FolderID, Streams: stats.Streams}
+			streamErr := error(nil)
+			for j := i; j < len(ordered); j += len(conns) {
+				if perr := pullOneFileBlocks(c, fid, ordered[j], root, checkPeer, &st, compress); perr != nil {
+					var le *syncLocalError
+					if errors.As(perr, &le) {
+						_ = sendSyncBlockError(c, fid, "pull_failed", le.Error())
+					}
+					streamErr = perr
+					break
+				}
+			}
+			_ = c.Close() // EOF ⇒ 服务侧段协程收尾
+			mu.Lock()
+			defer mu.Unlock()
+			stats.FilesUpdated += st.FilesUpdated
+			stats.FilesSkipped += st.FilesSkipped
+			stats.BlocksRequested += st.BlocksRequested
+			stats.BlocksReceived += st.BlocksReceived
+			stats.BytesReceived += st.BytesReceived
+			stats.WireBytesReceived += st.WireBytesReceived
+			if streamErr != nil && firstErr == nil {
+				firstErr = streamErr
+			}
+		})
+	}
+	wg.Wait()
+	return firstErr
 }
 
 func ensureEmptySyncedFile(root, name string, stats *SyncFolderTransferStats) error {
@@ -702,7 +842,99 @@ func requestBlockFromPeer(ctrl *wire.Conn, fid, name string, blk SyncBlock, comp
 	return data, nil
 }
 
-func serveFolderBlocks(ctrl *wire.Conn, fid string, idx *FolderIndex, root string, checkPeer func() error, stats *SyncFolderTransferStats, compress bool) error {
+func serveFolderBlocks(ctrl *wire.Conn, fid string, idx *FolderIndex, root string, checkPeer func() error, stats *SyncFolderTransferStats, compress bool, pool *syncSegPool) error {
+	// v0.49 并行段流：拉方开段流、本侧每流一个服务协程（段上只有请求/应答帧，
+	// 无 PullDone——拉方以关流=EOF 收尾）；ctrl 仍承载顺序回退请求与 PullDone
+	// 相位哨兵。段流服务错误不判相位失败（拉侧请求帧自会拿到错误应答）；
+	// PullDone 后限时收尾，段流统计各自累计最后合并（避免并发写共享统计）。
+	segCtx, segCancel := context.WithCancel(context.Background())
+	defer segCancel()
+	var segWG sync.WaitGroup
+	var segMu sync.Mutex
+	var segStats []SyncFolderTransferStats
+	if pool != nil && pool.n > 1 {
+		segWG.Add(1)
+		async.GoSafeLabeled("sync-serve-seg-acceptor", func() {
+			defer segWG.Done()
+			accCtx, accCancel := context.WithTimeout(segCtx, syncSegAcceptBudget)
+			defer accCancel()
+			for i := 0; i < pool.n; i++ {
+				c, err := pool.accept(accCtx, i)
+				if err != nil {
+					return // 预算内未到齐=拉侧回退单流/无可拉内容；静默退出（ctrl 顺序路径仍在）
+				}
+				segWG.Add(1)
+				seg := i
+				async.GoSafeLabeled("sync-serve-seg"+strconv.Itoa(seg), func() {
+					defer segWG.Done()
+					st := SyncFolderTransferStats{FolderID: stats.FolderID, Streams: stats.Streams}
+					serveFolderBlocksSeg(c, fid, idx, root, checkPeer, &st, compress)
+					segMu.Lock()
+					segStats = append(segStats, st)
+					segMu.Unlock()
+				})
+			}
+		})
+	}
+	err := serveFolderBlocksCtrl(ctrl, fid, idx, root, checkPeer, stats, compress)
+	segCancel() // 相位结束（含失败路径）：停掉未配齐的 accept
+	if waitWGTimeout(&segWG, syncSegDrainBudget) {
+		segMu.Lock()
+		for i := range segStats {
+			stats.BlocksServed += segStats[i].BlocksServed
+			stats.BytesServed += segStats[i].BytesServed
+			stats.WireBytesServed += segStats[i].WireBytesServed
+		}
+		segMu.Unlock()
+	}
+	return err
+}
+
+// waitWGTimeout 限时等待 WaitGroup（超时后等待协程自行滞留到实际收尾，调用方不再阻塞）。
+func waitWGTimeout(wg *sync.WaitGroup, d time.Duration) bool {
+	done := make(chan struct{})
+	async.GoSafeLabeled("sync-seg-drain-wait", func() {
+		wg.Wait()
+		close(done)
+	})
+	select {
+	case <-done:
+		return true
+	case <-time.After(d):
+		return false
+	}
+}
+
+// serveFolderBlocksSeg 单条段流的服务循环：只有请求/应答帧；EOF（拉方关流）=
+// 正常收尾；错误帧应答后收尾。段流错误不上抛（拉侧自会从请求应答拿到失败）。
+func serveFolderBlocksSeg(c *wire.Conn, fid string, idx *FolderIndex, root string, checkPeer func() error, stats *SyncFolderTransferStats, compress bool) {
+	for {
+		typ, body, err := c.ReadMsgWithDeadline(ctrlWaitBudget)
+		if err != nil {
+			return // EOF=拉方关流收尾；其它错误拉侧自会感知，静默退出
+		}
+		switch typ {
+		case wire.MsgSyncRequest:
+			var req SyncBlockRequest
+			if jerr := json.Unmarshal(body, &req); jerr != nil {
+				_ = sendSyncBlockError(c, fid, "bad_request", "块请求 JSON 非法")
+				return
+			}
+			if err := serveOneBlock(c, fid, idx, root, req, checkPeer, stats, compress); err != nil {
+				return
+			}
+		case wire.MsgSyncError:
+			return
+		default:
+			_ = sendSyncBlockError(c, fid, "unexpected_frame", fmt.Sprintf("段流期望 sync_request, 得到 type=%d", typ))
+			return
+		}
+	}
+}
+
+// serveFolderBlocksCtrl ctrl 流服务循环（顺序路径 + PullDone 相位哨兵；并行时
+// 段流承担请求/应答，ctrl 只见回退请求与哨兵）。
+func serveFolderBlocksCtrl(ctrl *wire.Conn, fid string, idx *FolderIndex, root string, checkPeer func() error, stats *SyncFolderTransferStats, compress bool) error {
 	for {
 		typ, body, err := ctrl.ReadMsgWithDeadline(ctrlWaitBudget)
 		if err != nil {

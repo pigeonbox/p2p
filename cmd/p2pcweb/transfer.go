@@ -78,6 +78,7 @@ type Event struct {
 	BytesServed       int64  `json:"bytes_served,omitempty"`
 	WireBytesReceived int64  `json:"wire_bytes_received,omitempty"`
 	WireBytesServed   int64  `json:"wire_bytes_served,omitempty"`
+	Streams           int    `json:"streams,omitempty"`
 }
 
 // Manager 单会话传输管理器。
