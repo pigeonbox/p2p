@@ -19,7 +19,9 @@ import (
 	"strings"
 	"time"
 
+	"encoding/json"
 	"github.com/oekit/pkg/stringx"
+
 	"github.com/pigeonbox/p2p/internal/wire"
 )
 
@@ -84,13 +86,16 @@ func (c *Client) SyncFolderCycle(peerID, folderID string, idx *FolderIndex, root
 	if err != nil {
 		return nil, err
 	}
-	scanned, err := ScanFolder(root, SyncScanOptions{DevicePrefix: prefix})
+	// 扫描-写入竞态（#176）：扫描期间文件被并发修改（真实用户「边改边同步」/
+	// soak churn 实证）时，UpdateFromScan 的一致性校验会拦下该轮（块表覆盖 ≠
+	// 文件大小等）。守卫本身正确（防脏索引），但每撞一次就出一个假失败事件。
+	// 处置：应用失败即**立即重扫一轮**再应用——重扫廉价且幂等，竞态窗口极窄，
+	// 文件稳定后自然通过；真损坏（超限/非法名等）重扫结果相同，照样 fail-closed。
+	scanRes, err := syncCycleScanApply(idx, prefix, root, func(uerr error) {
+		c.log.Warn("同步扫描与文件写入疑似竞态，立即重扫", "root", root, "err", uerr)
+	})
 	if err != nil {
-		return nil, fmt.Errorf("扫描失败: %w", err)
-	}
-	scanRes, err := idx.UpdateFromScan(prefix, scanned)
-	if err != nil {
-		return nil, fmt.Errorf("更新同步索引: %w", err)
+		return nil, err
 	}
 	if onScan != nil {
 		onScan(scanRes)
@@ -345,8 +350,58 @@ func (c *Client) runSyncOnChannel(ch *channel, session []byte, isSender bool, re
 		DisableSyncStreams: c.opt.DisableSyncStreams,
 	}, map[string]string{fid: root})
 	if err != nil {
+		// 失败侧拆除前 best-effort 告知对端可读中止原因（#177）：对端 serve 循环
+		// 收到 MsgSyncError 会报「对端中止: <原因>」而非裸 0x0 CONNECTION_CLOSE
+		//（拆除时序不变，发帧失败即放弃）。
+		notifySyncPeerAborted(x.ctrl, err)
 		return res, fmt.Errorf("可信同步会话: %w", err)
 	}
 	c.log.Info("可信同步完成", "peer", peer[:12], "folder", fid, "via", via)
 	return res, nil
+}
+
+// notifySyncPeerAborted 会话失败时 best-effort 告知对端（#177，见调用点注释）。
+func notifySyncPeerAborted(ctrl *wire.Conn, cause error) {
+	if ctrl == nil || cause == nil {
+		return
+	}
+	msg := cause.Error()
+	if len(msg) > 300 {
+		msg = msg[:300] // 帧有 1MiB 上限，冗长本地错误截断即可
+	}
+	body, jerr := json.Marshal(SyncError{Code: "peer_aborted", Message: "对端中止: " + msg})
+	if jerr != nil {
+		return
+	}
+	_ = ctrl.WriteMsg(wire.MsgSyncError, body)
+}
+
+// syncCycleScanApply 扫描→应用索引，带 #176 竞态重试（应用失败立即重扫一轮，
+// 再失败才 fail-closed）。单步可注入（syncCycleScanOnce）便于测试。
+func syncCycleScanApply(idx *FolderIndex, prefix, root string, onRaceRetry func(error)) (SyncScanUpdateResult, error) {
+	for attempt := 0; ; attempt++ {
+		upd, uerr := syncCycleScanOnce(idx, prefix, root)
+		if uerr == nil {
+			return upd, nil
+		}
+		if attempt >= 1 {
+			return SyncScanUpdateResult{}, uerr
+		}
+		if onRaceRetry != nil {
+			onRaceRetry(uerr)
+		}
+	}
+}
+
+// syncCycleScanOnce 单次扫描+应用（包内变量仅为测试注入；生产恒为真实实现）。
+var syncCycleScanOnce = func(idx *FolderIndex, prefix, root string) (SyncScanUpdateResult, error) {
+	scanned, serr := ScanFolder(root, SyncScanOptions{DevicePrefix: prefix})
+	if serr != nil {
+		return SyncScanUpdateResult{}, fmt.Errorf("扫描失败: %w", serr)
+	}
+	upd, uerr := idx.UpdateFromScan(prefix, scanned)
+	if uerr != nil {
+		return SyncScanUpdateResult{}, fmt.Errorf("更新同步索引: %w", uerr)
+	}
+	return upd, nil
 }
