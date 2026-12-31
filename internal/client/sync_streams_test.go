@@ -8,9 +8,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/json"
+	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -252,4 +256,110 @@ func TestSyncBlockStreamsThroughput(t *testing.T) {
 	total := int64(files * fileLen)
 	t.Logf("单流顺序:   %v (%.1f MB/s)", single, float64(total)/single.Seconds()/(1<<20))
 	t.Logf("并行段流:   %v (%.1f MB/s)", parallel, float64(total)/parallel.Seconds()/(1<<20))
+}
+
+// TestNotifySyncPeerAborted #177：会话失败侧 best-effort 告知对端可读中止原因——
+// 对端 serve 循环收 MsgSyncError 应得「对端中止: <原因>」而非裸 0x0；超长原因截断。
+func TestNotifySyncPeerAborted(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	type acceptedConn struct {
+		c net.Conn
+	}
+	acc := make(chan acceptedConn, 1)
+	go func() {
+		c, aerr := ln.Accept()
+		if aerr == nil {
+			acc <- acceptedConn{c}
+		}
+	}()
+	cli, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cli.Close() }()
+	server := <-acc
+	defer func() { _ = server.c.Close() }()
+
+	key := [32]byte{9}
+	sender, err := wire.New(cli, key, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	receiver, err := wire.New(server.c, key, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	long := strings.Repeat("炸", 400) // 800+ 字节，超 300 截断
+	go notifySyncPeerAborted(sender, fmt.Errorf("同步失败: %s", long))
+	typ, body, rerr := receiver.ReadMsgWithDeadline(5 * time.Second)
+	if rerr != nil {
+		t.Fatalf("对端未收到中止帧: %v", rerr)
+	}
+	if typ != wire.MsgSyncError {
+		t.Fatalf("帧类型应 MsgSyncError: %d", typ)
+	}
+	var se SyncError
+	if jerr := json.Unmarshal(body, &se); jerr != nil {
+		t.Fatal(jerr)
+	}
+	if se.Code != "peer_aborted" || !strings.Contains(se.Message, "对端中止") || len(se.Message) > 400 {
+		t.Fatalf("中止帧内容异常: code=%s len=%d", se.Code, len(se.Message))
+	}
+	if !strings.Contains(se.Message, "同步失败") {
+		t.Fatalf("中止帧应携带可读原因: %q", se.Message[:80])
+	}
+	// nil 安全
+	notifySyncPeerAborted(nil, fmt.Errorf("x"))
+	notifySyncPeerAborted(sender, nil)
+}
+
+// TestSyncCycleScanApplyRaceRetry #176：扫描-写入竞态导致应用失败时立即重扫
+// （第二次成功）；连续两次失败仍 fail-closed；注入扫描失败不重试直接上抛。
+func TestSyncCycleScanApplyRaceRetry(t *testing.T) {
+	dir := t.TempDir()
+	root := filepath.Join(dir, "root")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "a.txt"), []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	prefix := strings.Repeat("a", 16)
+	idx, err := OpenFolderIndex(filepath.Join(dir, "devices.json"), testSyncFolderID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	orig := syncCycleScanOnce
+	t.Cleanup(func() { syncCycleScanOnce = orig })
+
+	realScanApply := syncCycleScanOnce
+	attempts := 0
+	syncCycleScanOnce = func(idx *FolderIndex, prefix, root string) (SyncScanUpdateResult, error) {
+		attempts++
+		if attempts == 1 {
+			// 模拟竞态：应用阶段一致性失败（块表覆盖 ≠ 文件大小同类的拦截）
+			return SyncScanUpdateResult{}, fmt.Errorf(`更新同步索引: 同步条目 "x" 块表覆盖 100 ≠ 文件大小 67`)
+		}
+		return realScanApply(idx, prefix, root)
+	}
+	res, err := syncCycleScanApply(idx, prefix, root, func(error) {})
+	if err != nil || res.Added != 1 {
+		t.Fatalf("竞态重扫应成功: res=%+v err=%v", res, err)
+	}
+	if attempts != 2 {
+		t.Fatalf("应恰好重扫一次: attempts=%d", attempts)
+	}
+	// 连续两次失败 → fail-closed
+	attempts = 0
+	syncCycleScanOnce = func(*FolderIndex, string, string) (SyncScanUpdateResult, error) {
+		attempts++
+		return SyncScanUpdateResult{}, fmt.Errorf("更新同步索引: 持续失败")
+	}
+	if _, err := syncCycleScanApply(idx, prefix, root, nil); err == nil || attempts != 2 {
+		t.Fatalf("两次失败应上抛: err=%v attempts=%d", err, attempts)
+	}
 }
