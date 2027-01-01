@@ -351,17 +351,26 @@ func (c *Client) runSyncOnChannel(ch *channel, session []byte, isSender bool, re
 	}, map[string]string{fid: root})
 	if err != nil {
 		// 失败侧拆除前 best-effort 告知对端可读中止原因（#177）：对端 serve 循环
-		// 收到 MsgSyncError 会报「对端中止: <原因>」而非裸 0x0 CONNECTION_CLOSE
-		//（拆除时序不变，发帧失败即放弃）。
-		notifySyncPeerAborted(x.ctrl, err)
+		// 收到 MsgSyncError 会报「对端中止: <原因>」而非裸 0x0 CONNECTION_CLOSE。
+		// ⚠️ 发帧后必须**等对端关闭信号（上限 1.5s）再拆**：WriteMsg 只入队，
+		// 立刻 CloseWithError(0) 会把 CONNECTION_CLOSE 赶到中止帧前头（与 #164
+		// 「PullDone 被 CONNECTION_CLOSE 赶死」同一竞速；soak 0.49.2 实测该竞速
+		// 真实发生）。对端读到中止帧即退出关闭 → 本端 peerClosed 触发快速返回。
+		notifySyncPeerAborted(x.ctrl, x.peerClosed, err)
 		return res, fmt.Errorf("可信同步会话: %w", err)
 	}
 	c.log.Info("可信同步完成", "peer", peer[:12], "folder", fid, "via", via)
 	return res, nil
 }
 
+// syncAbortNotifyWait 中止帧投递等待上限：等待对端读到帧并关闭（读到即退出），
+// 超时则照常拆除（帧大概率已送达）。
+const syncAbortNotifyWait = 1500 * time.Millisecond
+
 // notifySyncPeerAborted 会话失败时 best-effort 告知对端（#177，见调用点注释）。
-func notifySyncPeerAborted(ctrl *wire.Conn, cause error) {
+// peerClosed 为本端收到的对端关闭信号（nil=无信号/测试）：发帧后等待它再返回，
+// 保证中止帧先于本端 CONNECTION_CLOSE 投递；上限 syncAbortNotifyWait。
+func notifySyncPeerAborted(ctrl *wire.Conn, peerClosed <-chan struct{}, cause error) {
 	if ctrl == nil || cause == nil {
 		return
 	}
@@ -373,7 +382,16 @@ func notifySyncPeerAborted(ctrl *wire.Conn, cause error) {
 	if jerr != nil {
 		return
 	}
-	_ = ctrl.WriteMsg(wire.MsgSyncError, body)
+	if werr := ctrl.WriteMsg(wire.MsgSyncError, body); werr != nil {
+		return // 承载已坏：帧发不出去，直接走拆除（对端本就会看到 0x0）
+	}
+	if peerClosed == nil {
+		return
+	}
+	select {
+	case <-peerClosed:
+	case <-time.After(syncAbortNotifyWait):
+	}
 }
 
 // syncCycleScanApply 扫描→应用索引，带 #176 竞态重试（应用失败立即重扫一轮，

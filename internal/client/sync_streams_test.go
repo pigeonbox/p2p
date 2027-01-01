@@ -294,7 +294,12 @@ func TestNotifySyncPeerAborted(t *testing.T) {
 		t.Fatal(err)
 	}
 	long := strings.Repeat("炸", 400) // 800+ 字节，超 300 截断
-	go notifySyncPeerAborted(sender, fmt.Errorf("同步失败: %s", long))
+	peerClosed := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		notifySyncPeerAborted(sender, peerClosed, fmt.Errorf("同步失败: %s", long))
+		close(done)
+	}()
 	typ, body, rerr := receiver.ReadMsgWithDeadline(5 * time.Second)
 	if rerr != nil {
 		t.Fatalf("对端未收到中止帧: %v", rerr)
@@ -312,9 +317,21 @@ func TestNotifySyncPeerAborted(t *testing.T) {
 	if !strings.Contains(se.Message, "同步失败") {
 		t.Fatalf("中止帧应携带可读原因: %q", se.Message[:80])
 	}
+	// 投递时序：notify 必须等对端关闭信号才返回（中止帧先于拆除投递）
+	select {
+	case <-done:
+		t.Fatal("notify 在对端关闭信号前返回（投递竞速未修）")
+	case <-time.After(200 * time.Millisecond):
+	}
+	close(peerClosed)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("关闭信号后 notify 未返回")
+	}
 	// nil 安全
-	notifySyncPeerAborted(nil, fmt.Errorf("x"))
-	notifySyncPeerAborted(sender, nil)
+	notifySyncPeerAborted(nil, nil, fmt.Errorf("x"))
+	notifySyncPeerAborted(sender, nil, nil)
 }
 
 // TestSyncCycleScanApplyRaceRetry #176：扫描-写入竞态导致应用失败时立即重扫
